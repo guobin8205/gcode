@@ -9,10 +9,15 @@ use crate::adapter::ModelFamily;
 use crate::anthropic::AnthropicProvider;
 use crate::openai::OpenAiCompatibleProvider;
 use crate::provider::ModelProvider;
+use crate::responses::OpenAiResponsesProvider;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiProtocol {
+    /// OpenAI Chat Completions (`/chat/completions`)
     OpenAiCompatible,
+    /// OpenAI Responses API (`/responses`，Codex / GPT-5 原生协议)
+    OpenAiResponses,
+    /// Anthropic Messages (`/v1/messages`)
     Anthropic,
 }
 
@@ -250,6 +255,9 @@ pub struct GcodeConfig {
     pub context_window: Option<usize>,
     #[serde(default)]
     pub profiles: BTreeMap<String, TomlProfile>,
+    /// 用户主动在界面中删除/隐藏的内置或 Claude 导入提供商（不破坏外部原文件）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_profiles: Vec<String>,
 }
 
 impl GcodeConfig {
@@ -265,6 +273,11 @@ impl GcodeConfig {
         }
         for (k, v) in other.profiles {
             self.profiles.insert(k, v);
+        }
+        for h in other.hidden_profiles {
+            if !self.hidden_profiles.contains(&h) {
+                self.hidden_profiles.push(h);
+            }
         }
     }
 
@@ -282,7 +295,8 @@ impl GcodeConfig {
             .or_else(|| std::env::var("GCODE_API_KEY").ok())
             .unwrap_or_default();
         let protocol = match p.protocol.as_deref().map(|s| s.to_lowercase()).as_deref() {
-            Some("anthropic") => ApiProtocol::Anthropic,
+            Some("anthropic") | Some("anthropic_messages") => ApiProtocol::Anthropic,
+            Some("responses") | Some("openai_responses") => ApiProtocol::OpenAiResponses,
             _ => ApiProtocol::OpenAiCompatible,
         };
         let base_url = if protocol == ApiProtocol::OpenAiCompatible {
@@ -337,9 +351,12 @@ pub fn save_global_gcode_config(cfg: &GcodeConfig) -> Result<PathBuf, ConfigErro
     Ok(path)
 }
 
-/// 新增或更新 `~/.gcode/config.toml` 中的自定义模型 Profile；若 `api_key` 为空且已存在旧配置则保留原 Key。
+/// 新增或更新 `~/.gcode/config.toml` 中的提供商配置：
+/// - 支持 `old_name` 改名（自动迁移原 Key 并隐藏旧名）；
+/// - 若 `api_key` 为空，自动从旧配置或 `~/.claude/settings_*.json` 继承原 Key，防止编辑时丢失密钥。
 pub fn upsert_global_profile(
     name: &str,
+    old_name: Option<&str>,
     mut profile: TomlProfile,
     set_default: bool,
 ) -> Result<PathBuf, ConfigError> {
@@ -348,14 +365,33 @@ pub fn upsert_global_profile(
         return Err(ConfigError::MissingField("profile name"));
     }
     let mut cfg = load_global_gcode_config();
+    let lookup_name = old_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(key);
+
     if profile
         .api_key
         .as_deref()
         .is_none_or(|s| s.trim().is_empty())
-        && let Some(existing) = cfg.profiles.get(key)
     {
-        profile.api_key = existing.api_key.clone();
+        if let Some(existing) = cfg.profiles.get(lookup_name) {
+            profile.api_key = existing.api_key.clone();
+        } else if let Ok(claude_cfg) = load_claude_profile(lookup_name)
+            && !claude_cfg.api_key.trim().is_empty()
+        {
+            profile.api_key = Some(claude_cfg.api_key);
+        }
     }
+
+    if let Some(old) = old_name.map(str::trim).filter(|s| !s.is_empty() && *s != key) {
+        cfg.profiles.remove(old);
+        if !cfg.hidden_profiles.iter().any(|h| h == old) {
+            cfg.hidden_profiles.push(old.to_string());
+        }
+        if cfg.default_profile.as_deref() == Some(old) {
+            cfg.default_profile = Some(key.to_string());
+        }
+    }
+
+    cfg.hidden_profiles.retain(|h| h != key);
     cfg.profiles.insert(key.to_string(), profile);
     if set_default {
         cfg.default_profile = Some(key.to_string());
@@ -363,17 +399,22 @@ pub fn upsert_global_profile(
     save_global_gcode_config(&cfg)
 }
 
-/// 从 `~/.gcode/config.toml` 中删除指定的自定义模型 Profile。
+/// 删除或隐藏指定的提供商配置：
+/// - 自定义配置直接从 `~/.gcode/config.toml` 移除；
+/// - 内置或 `~/.claude/settings_*.json` 导入的提供商则记录到 `hidden_profiles`，使其在界面中立即消失且不破坏原文件。
 pub fn delete_global_profile(name: &str) -> Result<bool, ConfigError> {
     let mut cfg = load_global_gcode_config();
     let removed = cfg.profiles.remove(name).is_some();
-    if removed {
-        if cfg.default_profile.as_deref() == Some(name) {
-            cfg.default_profile = None;
-        }
-        save_global_gcode_config(&cfg)?;
+    if cfg.default_profile.as_deref() == Some(name) {
+        cfg.default_profile = None;
     }
-    Ok(removed)
+    let is_external = matches!(name, "deepseek" | "kimi" | "zhipu" | "glm")
+        || load_claude_profile(name).is_ok();
+    if is_external && !cfg.hidden_profiles.iter().any(|h| h == name) {
+        cfg.hidden_profiles.push(name.to_string());
+    }
+    save_global_gcode_config(&cfg)?;
+    Ok(removed || is_external)
 }
 
 /// 解析指定提供商配置，并可选覆写该提供商下的具体模型 ID（支持两层 Provider -> Model 机制）。
@@ -448,6 +489,9 @@ pub fn list_available_profiles(workspace_root: &Path) -> Vec<String> {
             }
         }
     }
+    for hidden in &cfg.hidden_profiles {
+        names.remove(hidden);
+    }
     names.into_iter().collect()
 }
 
@@ -455,6 +499,9 @@ pub fn list_available_profiles(workspace_root: &Path) -> Vec<String> {
 pub fn build_provider(config: &ProviderConfig) -> Arc<dyn ModelProvider> {
     match config.protocol {
         ApiProtocol::OpenAiCompatible => Arc::new(OpenAiCompatibleProvider::new(config.clone())),
+        ApiProtocol::OpenAiResponses => {
+            Arc::new(OpenAiResponsesProvider::new(&config.base_url, &config.api_key))
+        }
         ApiProtocol::Anthropic => Arc::new(AnthropicProvider::new(config.clone())),
     }
 }

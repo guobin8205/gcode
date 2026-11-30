@@ -927,6 +927,8 @@ async fn post_reasoning(
 struct UpsertProfileReq {
     name: String,
     #[serde(default)]
+    old_name: Option<String>,
+    #[serde(default)]
     model_id: String,
     #[serde(default)]
     models: Vec<String>,
@@ -986,7 +988,8 @@ async fn post_upsert_profile(
         protocol: req.protocol.filter(|s| !s.trim().is_empty()),
     };
 
-    if let Err(e) = upsert_global_profile(&name, profile, req.set_default) {
+    if let Err(e) = upsert_global_profile(&name, req.old_name.as_deref(), profile, req.set_default)
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("保存配置失败: {e}") })),
@@ -1507,11 +1510,12 @@ fn collect_profile_items(workspace: &Path) -> (Vec<String>, Vec<ProfileItemDto>)
                         base_url: c.base_url,
                         protocol: match c.protocol {
                             ApiProtocol::Anthropic => "anthropic".to_string(),
+                            ApiProtocol::OpenAiResponses => "responses".to_string(),
                             ApiProtocol::OpenAiCompatible => "openai".to_string(),
                         },
                         has_api_key: !c.api_key.trim().is_empty(),
                         source: source.to_string(),
-                        editable,
+                        editable: true,
                     }
                 }
                 Err(_) => ProfileItemDto {
@@ -1522,7 +1526,7 @@ fn collect_profile_items(workspace: &Path) -> (Vec<String>, Vec<ProfileItemDto>)
                     protocol: "openai".to_string(),
                     has_api_key: false,
                     source: source.to_string(),
-                    editable,
+                    editable: true,
                 },
             }
         })

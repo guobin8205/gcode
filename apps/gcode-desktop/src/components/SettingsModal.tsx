@@ -85,14 +85,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [toolQuery, setToolQuery] = useState("");
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
 
-  // 自定义提供商新增/编辑表单状态（支持单提供商下多个模型）
+  // 自定义提供商新增/编辑表单状态（支持改名、单提供商下多模型、三种消息协议）
   const [formOpen, setFormOpen] = useState(false);
-  const [editingExisting, setEditingExisting] = useState(false);
+  const [editingOldName, setEditingOldName] = useState<string | null>(null);
   const [fName, setFName] = useState("");
   const [fModelsText, setFModelsText] = useState("");
   const [fBaseUrl, setFBaseUrl] = useState("");
   const [fApiKey, setFApiKey] = useState("");
-  const [fProtocol, setFProtocol] = useState<"openai" | "anthropic">("openai");
+  const [fProtocol, setFProtocol] = useState<"openai" | "responses" | "anthropic">("openai");
   const [fSetDefault, setFSetDefault] = useState(true);
   const [fSaving, setFSaving] = useState(false);
   const [fError, setFError] = useState<string | null>(null);
@@ -100,7 +100,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newModelDraft, setNewModelDraft] = useState("");
 
   const openAddForm = () => {
-    setEditingExisting(false);
+    setEditingOldName(null);
     setFName("");
     setFModelsText("deepseek-reasoner, deepseek-chat");
     setFBaseUrl("https://api.deepseek.com/v1");
@@ -112,7 +112,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const openEditForm = (item: ProfileItemDto) => {
-    setEditingExisting(true);
+    setEditingOldName(item.name);
     setFName(item.name);
     const list =
       item.models && item.models.length > 0
@@ -123,7 +123,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setFModelsText(list.join(", "));
     setFBaseUrl(item.base_url || "");
     setFApiKey("");
-    setFProtocol(item.protocol === "anthropic" ? "anthropic" : "openai");
+    setFProtocol(
+      item.protocol === "anthropic"
+        ? "anthropic"
+        : item.protocol === "responses"
+          ? "responses"
+          : "openai"
+    );
     setFSetDefault(false);
     setFError(null);
     setFormOpen(true);
@@ -147,6 +153,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       await onSaveProfile({
         name: fName.trim(),
+        old_name: editingOldName || undefined,
         model_id: models[0],
         models,
         base_url: fBaseUrl.trim(),
@@ -586,7 +593,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 {sourceLabel}
                               </span>
                               <span className="rounded bg-[var(--bg-primary)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]">
-                                {item.protocol || "openai"}
+                                {item.protocol === "anthropic"
+                                  ? "Anthropic Messages"
+                                  : item.protocol === "responses"
+                                    ? "Responses API"
+                                    : "Chat Completions"}
                               </span>
                             </div>
                             {item.base_url && (
@@ -604,15 +615,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             >
                               <Pencil className="h-3.5 w-3.5" />
                             </button>
-                            {item.editable && (
-                              <button
-                                onClick={() => void onDeleteProfile(item.name)}
-                                title="删除此提供商"
-                                className="rounded-md p-1.5 text-[var(--text-muted)] transition hover:bg-red-500/15 hover:text-red-400"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
+                            <button
+                              onClick={() => void onDeleteProfile(item.name)}
+                              title="删除/隐藏此提供商"
+                              className="rounded-md p-1.5 text-[var(--text-muted)] transition hover:bg-red-500/15 hover:text-red-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </div>
 
@@ -637,21 +646,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 >
                                   {m}
                                 </button>
-                                {item.editable && (
-                                  <button
-                                    onClick={() =>
-                                      void handleQuickRemoveModel(item, m)
-                                    }
-                                    title="移除此模型"
-                                    className={`pr-1.5 opacity-60 hover:opacity-100 ${
-                                      active
-                                        ? "text-[var(--bg-primary)]"
-                                        : "text-[var(--text-muted)] hover:text-red-400"
-                                    }`}
-                                  >
-                                    <X className="h-3 w-3" />
-                                  </button>
-                                )}
+                                <button
+                                  onClick={() =>
+                                    void handleQuickRemoveModel(item, m)
+                                  }
+                                  title="移除此模型"
+                                  className={`pr-1.5 opacity-60 hover:opacity-100 ${
+                                    active
+                                      ? "text-[var(--bg-primary)]"
+                                      : "text-[var(--text-muted)] hover:text-red-400"
+                                  }`}
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
                               </div>
                             );
                           })}
@@ -799,7 +806,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           >
             <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
               <span className="text-sm font-semibold text-[var(--text-primary)]">
-                {editingExisting ? `编辑提供商 · ${fName}` : "添加模型提供商"}
+                {editingOldName ? `编辑提供商 · ${editingOldName}` : "添加模型提供商"}
               </span>
               <button
                 type="button"
@@ -810,47 +817,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)]">
-                  提供商标识 (Provider ID)
-                </label>
-                <input
-                  value={fName}
-                  disabled={editingExisting}
-                  onChange={(e) => setFName(e.target.value)}
-                  placeholder="如 deepseek / ark / openrouter"
-                  className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] disabled:opacity-60"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)]">
-                  接口协议
-                </label>
-                <div className="mt-1.5 flex gap-1.5">
+            <div>
+              <label className="block text-xs text-[var(--text-secondary)]">
+                提供商标识 (Provider ID)
+              </label>
+              <input
+                value={fName}
+                onChange={(e) => setFName(e.target.value)}
+                placeholder="如 deepseek / ark / openrouter"
+                className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-[var(--text-secondary)]">
+                接口消息协议
+              </label>
+              <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: "openai", label: "Chat Completions" },
+                    { id: "responses", label: "Responses API" },
+                    { id: "anthropic", label: "Anthropic Messages" },
+                  ] as const
+                ).map((p) => (
                   <button
+                    key={p.id}
                     type="button"
-                    onClick={() => setFProtocol("openai")}
-                    className={`flex-1 rounded-lg border py-2 text-xs font-medium transition ${
-                      fProtocol === "openai"
+                    onClick={() => setFProtocol(p.id)}
+                    className={`rounded-lg border py-2 px-1 text-xs font-medium transition ${
+                      fProtocol === p.id
                         ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    OpenAI 兼容
+                    {p.label}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setFProtocol("anthropic")}
-                    className={`flex-1 rounded-lg border py-2 text-xs font-medium transition ${
-                      fProtocol === "anthropic"
-                        ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
-                    }`}
-                  >
-                    Anthropic
-                  </button>
-                </div>
+                ))}
               </div>
             </div>
 
@@ -881,13 +884,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div>
               <label className="block text-xs text-[var(--text-secondary)]">
-                API Key {editingExisting ? "（留空保留原 Key）" : ""}
+                API Key {editingOldName ? "（留空保留原 Key）" : ""}
               </label>
               <input
                 type="password"
                 value={fApiKey}
                 onChange={(e) => setFApiKey(e.target.value)}
-                placeholder={editingExisting ? "••••••••" : "sk-..."}
+                placeholder={editingOldName ? "••••••••" : "sk-..."}
                 className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
               />
             </div>

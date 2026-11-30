@@ -118,6 +118,7 @@ export const switchReasoningEffort = (effort: string) =>
 
 export interface SaveProfilePayload {
   name: string;
+  old_name?: string;
   model_id?: string;
   models?: string[];
   base_url: string;

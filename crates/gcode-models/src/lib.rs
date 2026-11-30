@@ -3,6 +3,7 @@ pub mod anthropic;
 pub mod config;
 pub mod openai;
 pub mod provider;
+pub mod responses;
 pub mod sse;
 
 pub use adapter::{ModelFamily, ModelProfile};
@@ -16,3 +17,4 @@ pub use config::{
 };
 pub use openai::OpenAiCompatibleProvider;
 pub use provider::{ModelError, ModelProvider, ModelRequest, ReasoningEffort, StreamChunk};
+pub use responses::OpenAiResponsesProvider;

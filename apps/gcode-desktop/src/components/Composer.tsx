@@ -280,7 +280,11 @@ export const Composer: React.FC<ComposerProps> = ({
                               {provider.name}
                             </span>
                             <span className="text-[11px]">
-                              {provider.protocol || "openai"}
+                              {provider.protocol === "anthropic"
+                                ? "Anthropic"
+                                : provider.protocol === "responses"
+                                  ? "Responses"
+                                  : "Chat"}
                             </span>
                           </div>
                           <div className="space-y-0.5">
