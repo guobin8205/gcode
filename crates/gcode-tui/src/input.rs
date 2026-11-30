@@ -178,6 +178,14 @@ impl InputState {
         self.pasted_blocks.clear();
     }
 
+    /// 用指定文本替换当前输入框内容并将光标移至末尾（用于斜杠命令补全）。
+    pub fn set_text(&mut self, text: &str) {
+        self.buf = text.to_string();
+        self.cursor = self.buf.chars().count();
+        self.history_idx = None;
+        self.pasted_blocks.clear();
+    }
+
     /// 提交当前输入：展开所有 `[Pasted text #...]` 粘贴块为原始全文，并记入历史。
     pub fn take_and_record(&mut self) -> String {
         let mut taken = std::mem::take(&mut self.buf);

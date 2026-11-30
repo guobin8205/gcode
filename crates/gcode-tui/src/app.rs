@@ -9,6 +9,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use gcode_core::compaction::estimate_text_tokens;
 use gcode_core::{AgentRuntime, ApprovalOutcome, ChannelApprovalHandler, PermissionMode};
 use gcode_protocol::{EventKind, ServerNotification, SessionEvent, TokenUsage, ToolCall};
 use ratatui::Terminal;
@@ -45,17 +46,59 @@ struct PendingApproval {
     summary: String,
 }
 
+struct SlashCommandDef {
+    cmd: &'static str,
+    args_hint: &'static str,
+    desc: &'static str,
+    needs_arg: bool,
+}
+
+const SLASH_COMMANDS: &[SlashCommandDef] = &[
+    SlashCommandDef { cmd: "/compact", args_hint: "", desc: "静默记忆落盘并压缩上下文", needs_arg: false },
+    SlashCommandDef { cmd: "/undo", args_hint: "", desc: "撤销上一轮对话并还原 Git 快照", needs_arg: false },
+    SlashCommandDef { cmd: "/turns", args_hint: "", desc: "查看活跃历史轮次与快照状态", needs_arg: false },
+    SlashCommandDef { cmd: "/fork", args_hint: "<轮次号>", desc: "回滚至指定轮次执行前", needs_arg: true },
+    SlashCommandDef { cmd: "/yolo", args_hint: "", desc: "切换为全自动免确认模式", needs_arg: false },
+    SlashCommandDef { cmd: "/mode", args_hint: "<auto|yolo|ask>", desc: "切换权限模式", needs_arg: true },
+    SlashCommandDef { cmd: "/copy", args_hint: "[all]", desc: "复制最后回复（或全部记录）到剪贴板", needs_arg: false },
+    SlashCommandDef { cmd: "/tools", args_hint: "", desc: "展开/折叠工具调用明细 (Ctrl+O)", needs_arg: false },
+    SlashCommandDef { cmd: "/thinking", args_hint: "", desc: "展开/折叠思考过程 (Tab)", needs_arg: false },
+    SlashCommandDef { cmd: "/mouse", args_hint: "", desc: "开关鼠标捕获 (F2)", needs_arg: false },
+    SlashCommandDef { cmd: "/clear", args_hint: "", desc: "清空当前屏幕显示", needs_arg: false },
+    SlashCommandDef { cmd: "/help", args_hint: "", desc: "查看全部命令与快捷键", needs_arg: false },
+    SlashCommandDef { cmd: "/quit", args_hint: "", desc: "退出 gcode", needs_arg: false },
+];
+
+/// 根据当前输入框文本筛选匹配的斜杠命令列表（仅当以 `/` 开头且为单行命令前缀时激活）。
+fn match_slash_commands(input: &str) -> Vec<&'static SlashCommandDef> {
+    if !input.starts_with('/') || input.contains('\n') || input.contains(' ') {
+        return Vec::new();
+    }
+    let query = input.to_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .filter(|c| c.cmd.starts_with(&query))
+        .collect()
+}
+
 struct TuiState {
     model_id: String,
-    workspace: String,
+    workspace_name: String,
+    auto_compact_threshold: usize,
     entries: Vec<TranscriptEntry>,
     input: InputState,
+    /// 斜杠命令补全菜单当前高亮索引。
+    slash_selected: usize,
     /// 当前排队或运行中的后台任务计数（`pending_tasks > 1` 表示有排队任务）。
     pending_tasks: usize,
     /// 等待依次执行的排队指令预览（独立渲染在底部状态区，不插入 `entries` 避免劈裂正在流式输出的回复）。
     queued_inputs: VecDeque<String>,
     /// 当前正在进行的实时活动描述与起始时间（用于渲染动态 Spinner 与耗时秒表）。
     activity: Option<(String, Instant)>,
+    /// 本次流式生成的起始时间与累计估算输出 Token（用于实时计算 tok/s）。
+    stream_started: Option<Instant>,
+    stream_est_tokens: usize,
+    last_tok_per_sec: f64,
     spinner_tick: usize,
     last_tick: Instant,
     show_thinking: bool,
@@ -82,10 +125,21 @@ impl TuiState {
         self.pending_tasks > 0
     }
 
+    fn current_tok_per_sec(&self) -> f64 {
+        if let Some(started) = self.stream_started {
+            let secs = started.elapsed().as_secs_f64();
+            if secs >= 0.15 && self.stream_est_tokens > 0 {
+                return self.stream_est_tokens as f64 / secs;
+            }
+        }
+        self.last_tok_per_sec
+    }
+
     fn from_store(
         store: &gcode_core::EventStore,
         model_id: String,
-        workspace: String,
+        workspace_name: String,
+        auto_compact_threshold: usize,
         permission_mode: PermissionMode,
     ) -> Self {
         let turn_counter = store.last_turn_id();
@@ -94,12 +148,17 @@ impl TuiState {
 
         Self {
             model_id,
-            workspace,
+            workspace_name,
+            auto_compact_threshold,
             entries,
             input: InputState::default(),
+            slash_selected: 0,
             pending_tasks: 0,
             queued_inputs: VecDeque::new(),
             activity: None,
+            stream_started: None,
+            stream_est_tokens: 0,
+            last_tok_per_sec: 0.0,
             spinner_tick: 0,
             last_tick: Instant::now(),
             show_thinking: false,
@@ -154,7 +213,7 @@ fn build_entries_from_events(
     show_resume_banner: bool,
 ) -> (Vec<TranscriptEntry>, TokenUsage) {
     let mut entries = vec![TranscriptEntry::SystemInfo(
-        "欢迎使用 gcode！回车发送；Tab 折叠思考；Esc 中断；输入 /help 查看全部命令与快捷键。".to_string(),
+        "gcode 就绪。输入任务开始，输入 / 查看可用命令。".to_string(),
     )];
     let mut last_usage = TokenUsage::default();
     let active_turns = events
@@ -248,10 +307,21 @@ pub async fn run_tui_with_runtime(
     mut notif_rx: mpsc::UnboundedReceiver<ServerNotification>,
 ) -> Result<()> {
     let model_id = runtime.profile.model_id.clone();
-    let workspace = runtime.workspace_root.display().to_string();
+    let workspace_name = runtime
+        .workspace_root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| runtime.workspace_root.display().to_string());
+    let auto_compact_threshold = runtime.auto_compact_threshold;
     let policy = runtime.policy.clone();
     let initial_mode = policy.mode();
-    let mut state = TuiState::from_store(&runtime.store, model_id, workspace, initial_mode);
+    let mut state = TuiState::from_store(
+        &runtime.store,
+        model_id,
+        workspace_name,
+        auto_compact_threshold,
+        initial_mode,
+    );
 
     let (task_tx, mut task_rx) = mpsc::unbounded_channel::<WorkerTask>();
     let runtime_notif_tx = notif_tx.clone();
@@ -429,11 +499,17 @@ pub async fn run_tui_with_runtime(
                     reasoning_delta,
                     ..
                 } => {
+                    if state.stream_started.is_none() {
+                        state.stream_started = Some(Instant::now());
+                        state.stream_est_tokens = 0;
+                    }
                     if let Some(r) = reasoning_delta {
+                        state.stream_est_tokens += estimate_text_tokens(&r);
                         state.set_activity("模型思考中…");
                         state.append_thinking_delta(&r);
                     }
                     if let Some(t) = text_delta {
+                        state.stream_est_tokens += estimate_text_tokens(&t);
                         state.set_activity("正在生成回复…");
                         state.append_text_delta(&t);
                     }
@@ -492,7 +568,23 @@ pub async fn run_tui_with_runtime(
                         for tc in tool_calls {
                             state.call_actions.insert(tc.id.clone(), summarize_tool_call(&tc));
                         }
-                        state.last_usage = usage;
+                        if let Some(started) = state.stream_started.take() {
+                            let secs = started.elapsed().as_secs_f64();
+                            if secs >= 0.05 {
+                                let out_toks = if usage.completion_tokens > 0 {
+                                    usage.completion_tokens as f64
+                                } else {
+                                    state.stream_est_tokens as f64
+                                };
+                                if out_toks > 0.0 {
+                                    state.last_tok_per_sec = out_toks / secs;
+                                }
+                            }
+                        }
+                        state.stream_est_tokens = 0;
+                        if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+                            state.last_usage = usage;
+                        }
                     }
                     EventKind::ToolResult {
                         call_id,
@@ -514,6 +606,8 @@ pub async fn run_tui_with_runtime(
                     EventKind::TurnFinished { aborted } => {
                         state.pending_tasks = state.pending_tasks.saturating_sub(1);
                         let _ = cancel_queue.pop_front();
+                        state.stream_started = None;
+                        state.stream_est_tokens = 0;
                         if state.pending_tasks == 0 {
                             state.activity = None;
                             state.queued_inputs.clear();
@@ -661,6 +755,11 @@ pub async fn run_tui_with_runtime(
                 continue;
             }
 
+            let slash_matches = match_slash_commands(state.input.text());
+            if !slash_matches.is_empty() && state.slash_selected >= slash_matches.len() {
+                state.slash_selected = slash_matches.len() - 1;
+            }
+
             match key.code {
                 KeyCode::Esc => {
                     if let Some(c) = cancel_queue.front() {
@@ -672,10 +771,21 @@ pub async fn run_tui_with_runtime(
                     } else if !state.input.is_empty() {
                         // 空闲状态下按 Esc 一键清空当前输入框（方便误粘贴大段文本时快速重来）
                         state.input.clear_all();
+                        state.slash_selected = 0;
                     }
                 }
                 KeyCode::Tab => {
-                    state.show_thinking = !state.show_thinking;
+                    if let Some(cmd) = slash_matches.get(state.slash_selected) {
+                        let filled = if cmd.needs_arg {
+                            format!("{} ", cmd.cmd)
+                        } else {
+                            cmd.cmd.to_string()
+                        };
+                        state.input.set_text(&filled);
+                        state.slash_selected = 0;
+                    } else {
+                        state.show_thinking = !state.show_thinking;
+                    }
                 }
                 KeyCode::F(2) => {
                     state.mouse_capture = !state.mouse_capture;
@@ -715,10 +825,22 @@ pub async fn run_tui_with_runtime(
                     state.scroll_offset = state.scroll_offset.saturating_add(2);
                 }
                 KeyCode::Up => {
-                    state.input.history_prev();
+                    if !slash_matches.is_empty() {
+                        state.slash_selected = if state.slash_selected == 0 {
+                            slash_matches.len() - 1
+                        } else {
+                            state.slash_selected - 1
+                        };
+                    } else {
+                        state.input.history_prev();
+                    }
                 }
                 KeyCode::Down => {
-                    state.input.history_next();
+                    if !slash_matches.is_empty() {
+                        state.slash_selected = (state.slash_selected + 1) % slash_matches.len();
+                    } else {
+                        state.input.history_next();
+                    }
                 }
                 KeyCode::PageUp => {
                     state.auto_scroll = false;
@@ -831,6 +953,18 @@ pub async fn run_tui_with_runtime(
                     if state.input.text().trim().is_empty() {
                         continue;
                     }
+                    // 若斜杠命令补全菜单处于激活态，回车直接选用当前高亮项
+                    if let Some(cmd) = slash_matches.get(state.slash_selected) {
+                        if cmd.needs_arg {
+                            state.input.set_text(&format!("{} ", cmd.cmd));
+                            state.slash_selected = 0;
+                            continue;
+                        }
+                        if state.input.text().trim() != cmd.cmd {
+                            state.input.set_text(cmd.cmd);
+                        }
+                    }
+                    state.slash_selected = 0;
                     let raw_input = state.input.take_and_record();
                     if matches!(raw_input.as_str(), "/quit" | "/exit") {
                         for c in cancel_queue.drain(..) {
@@ -1084,6 +1218,16 @@ fn set_mouse_capture<W: std::io::Write>(w: &mut W, enabled: bool) -> std::io::Re
 }
 
 fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
+    let slash_matches = if state.pending_approval.is_none() {
+        match_slash_commands(state.input.text())
+    } else {
+        Vec::new()
+    };
+    let slash_height = if slash_matches.is_empty() {
+        0
+    } else {
+        (slash_matches.len().min(7) as u16) + 2
+    };
     let bottom_height = if let Some(approval) = &state.pending_approval {
         let diff_lines = approval.summary.lines().count().min(8);
         (diff_lines as u16 + 4).clamp(6, 12)
@@ -1095,35 +1239,75 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(5),
+            Constraint::Length(slash_height),
             Constraint::Length(bottom_height),
         ])
         .split(frame.area());
 
+    let ctx_tokens = state.last_usage.prompt_tokens as usize;
+    let threshold = state.auto_compact_threshold.max(1);
+    let ctx_pct = ((ctx_tokens * 100) / threshold).min(999);
+    let ctx_color = if ctx_pct >= 85 {
+        Color::Red
+    } else if ctx_pct >= 65 {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+
     let total_prompt = state.last_usage.prompt_tokens.max(1);
     let cache_pct = (state.last_usage.cache_hit_tokens * 100) / total_prompt;
-    let status = if state.is_running() {
-        let queued = state.pending_tasks.saturating_sub(1);
-        if queued > 0 {
-            format!("运行中 (排队 {queued} 条)")
-        } else {
-            "运行中".to_string()
-        }
+    let tps = state.current_tok_per_sec();
+    let tps_text = if tps > 0.05 {
+        format!("{tps:.1} tok/s")
     } else {
-        "空闲".to_string()
+        "-- tok/s".to_string()
     };
-    let header_text = format!(
-        " 模型: {} | 权限: {} (Shift+Tab) | 状态: {} | 缓存: {}% ({}/{}) | 工作区: {}",
-        state.model_id,
-        state.permission_mode.label(),
-        status,
-        cache_pct,
-        state.last_usage.cache_hit_tokens,
-        state.last_usage.prompt_tokens,
-        state.workspace
-    );
-    let header = Paragraph::new(header_text)
-        .block(Block::default().title(" gcode ").borders(Borders::ALL))
-        .style(Style::default().fg(Color::Cyan));
+
+    let mode_color = match state.permission_mode {
+        PermissionMode::Yolo => Color::Yellow,
+        PermissionMode::Auto => Color::Green,
+        PermissionMode::Ask => Color::Cyan,
+    };
+
+    let header_line = Line::from(vec![
+        Span::styled(
+            format!(" {} ", state.model_id),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{} ", state.permission_mode.label()),
+            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        Span::styled("上下文 ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            format!(
+                "{}/{} ({ctx_pct}%) ",
+                format_compact_tokens(ctx_tokens),
+                format_compact_tokens(threshold)
+            ),
+            Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{tps_text} "),
+            Style::default().fg(Color::LightCyan),
+        ),
+        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("缓存 {cache_pct}% "),
+            Style::default().fg(Color::Gray),
+        ),
+        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            state.workspace_name.clone(),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]);
+    let header = Paragraph::new(header_line)
+        .block(Block::default().title(" gcode ").borders(Borders::ALL));
     frame.render_widget(header, chunks[0]);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
@@ -1251,7 +1435,7 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     };
 
     let transcript = Paragraph::new(lines)
-        .block(Block::default().title(" 对话与执行轨迹（左键拖拽自动复制 | 滚轮滚动） ").borders(Borders::ALL))
+        .block(Block::default().title(" 对话轨迹 ").borders(Borders::ALL))
         .wrap(Wrap { trim: false })
         .scroll((state.scroll_offset, 0));
     frame.render_widget(transcript, chunks[1]);
@@ -1263,6 +1447,56 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         highlight_selection(frame.buffer_mut(), state.transcript_inner, start, end);
     }
 
+    // 输入 `/` 时弹出斜杠命令自动补全提示面板
+    if !slash_matches.is_empty() && chunks[2].height >= 3 {
+        let selected = state.slash_selected.min(slash_matches.len() - 1);
+        let max_visible = (chunks[2].height.saturating_sub(2)) as usize;
+        let scroll_start = selected.saturating_sub(max_visible.saturating_sub(1));
+        let menu_lines: Vec<Line<'_>> = slash_matches
+            .iter()
+            .enumerate()
+            .skip(scroll_start)
+            .take(max_visible)
+            .map(|(idx, c)| {
+                let is_sel = idx == selected;
+                let cmd_col = if c.args_hint.is_empty() {
+                    format!("  {:<22}", c.cmd)
+                } else {
+                    format!("  {:<22}", format!("{} {}", c.cmd, c.args_hint))
+                };
+                if is_sel {
+                    Line::from(vec![
+                        Span::styled(
+                            cmd_col,
+                            Style::default()
+                                .fg(Color::White)
+                                .bg(Color::Blue)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" {} ", c.desc),
+                            Style::default().fg(Color::White).bg(Color::Blue),
+                        ),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled(cmd_col, Style::default().fg(Color::Cyan)),
+                        Span::styled(format!(" {}", c.desc), Style::default().fg(Color::Gray)),
+                    ])
+                }
+            })
+            .collect();
+
+        let menu = Paragraph::new(menu_lines).block(
+            Block::default()
+                .title(" 命令补全 (↑↓ 选择 / Tab 补全 / Enter 执行) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+        frame.render_widget(menu, chunks[2]);
+    }
+
+    let bottom_area = chunks[3];
     if let Some(approval) = &state.pending_approval {
         let max_diff = bottom_height.saturating_sub(4) as usize;
         let mut panel_lines = render_diff_lines(&approval.summary, max_diff.max(2));
@@ -1284,15 +1518,15 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
                     .border_style(Style::default().fg(Color::Yellow)),
             )
             .wrap(Wrap { trim: false });
-        frame.render_widget(panel, chunks[2]);
+        frame.render_widget(panel, bottom_area);
     } else {
         let input_title = if state.is_running() {
-            " 运行中 (Enter 排队 | Ctrl+Enter 或 `!指令` 立即打断 | Shift+Enter 换行 | Esc 中断) "
+            " 运行中 (Enter 排队 | Ctrl+Enter 打断) "
         } else {
-            " 输入指令 (Enter 发送 | Shift+Enter 换行 | 支持多行粘贴 | ↑/↓ 历史 | /help) "
+            " 输入 (/ 命令) "
         };
         let (cursor_row, cursor_col) = state.input.cursor_line_and_col();
-        let inner_rows = chunks[2].height.saturating_sub(2).max(1);
+        let inner_rows = bottom_area.height.saturating_sub(2).max(1);
         let input_scroll_y = cursor_row.saturating_sub(inner_rows.saturating_sub(1));
 
         let display_lines: Vec<Line<'_>> = state
@@ -1308,14 +1542,22 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         let input = Paragraph::new(display_lines)
             .block(Block::default().title(input_title).borders(Borders::ALL))
             .scroll((input_scroll_y, 0));
-        frame.render_widget(input, chunks[2]);
+        frame.render_widget(input, bottom_area);
 
         // 将终端硬件光标精准定位到多行输入中的当前编辑位置（+1 左边框，+2 "> "/"  " 前缀）
-        let max_x = chunks[2].x + chunks[2].width.saturating_sub(2);
-        let max_y = chunks[2].y + chunks[2].height.saturating_sub(2);
-        let cursor_x = (chunks[2].x + 3 + cursor_col).min(max_x);
-        let cursor_y = (chunks[2].y + 1 + cursor_row.saturating_sub(input_scroll_y)).min(max_y);
+        let max_x = bottom_area.x + bottom_area.width.saturating_sub(2);
+        let max_y = bottom_area.y + bottom_area.height.saturating_sub(2);
+        let cursor_x = (bottom_area.x + 3 + cursor_col).min(max_x);
+        let cursor_y = (bottom_area.y + 1 + cursor_row.saturating_sub(input_scroll_y)).min(max_y);
         frame.set_cursor_position((cursor_x, cursor_y));
+    }
+}
+
+fn format_compact_tokens(tokens: usize) -> String {
+    if tokens >= 1000 {
+        format!("{:.1}k", tokens as f64 / 1000.0)
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -1740,5 +1982,16 @@ mod tests {
         let area = Rect::new(1, 1, 18, 2);
         let text = extract_selected_text(&buf, area, (1, 1), (6, 2));
         assert_eq!(text, "hello 世界\nsecond");
+    }
+
+    #[test]
+    fn matches_slash_commands_by_prefix_only() {
+        assert_eq!(match_slash_commands("/").len(), SLASH_COMMANDS.len());
+        let co = match_slash_commands("/co");
+        assert_eq!(co.len(), 2);
+        assert!(co.iter().any(|c| c.cmd == "/compact"));
+        assert!(co.iter().any(|c| c.cmd == "/copy"));
+        assert!(match_slash_commands("/mode auto").is_empty());
+        assert!(match_slash_commands("hello").is_empty());
     }
 }
