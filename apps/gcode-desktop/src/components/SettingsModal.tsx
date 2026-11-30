@@ -387,21 +387,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   可用 Profile（点击热切换）
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                  {state.available_profiles.map((p) => {
-                    const active = state.current_profile === p;
+                  {(state.profile_items && state.profile_items.length > 0
+                    ? state.profile_items
+                    : state.available_profiles.map((name) => ({ name, model_id: "" }))
+                  ).map((item) => {
+                    const active = state.current_profile === item.name;
                     return (
                       <button
-                        key={p}
-                        onClick={() => onSwitchModel(p)}
+                        key={item.name}
+                        onClick={() => onSwitchModel(item.name)}
                         className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
                           active
                             ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
                             : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
                         }`}
                       >
-                        <div className="font-semibold">{p}</div>
-                        <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                          {active ? "当前使用中" : "点击切换"}
+                        <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                          {item.model_id || item.name}
+                        </div>
+                        <div className="mt-0.5 flex items-center justify-between text-xs text-[var(--text-muted)]">
+                          <span className="font-mono">{item.name}</span>
+                          <span>{active ? "当前使用中" : "点击切换"}</span>
                         </div>
                       </button>
                     );

@@ -65,6 +65,21 @@ impl OpenAiCompatibleProvider {
             body["tools"] = Value::Array(tools);
         }
 
+        if let Some(effort) = request.reasoning_effort {
+            match effort {
+                crate::provider::ReasoningEffort::Off => {}
+                crate::provider::ReasoningEffort::Low => {
+                    body["reasoning_effort"] = Value::String("low".to_string());
+                }
+                crate::provider::ReasoningEffort::Medium => {
+                    body["reasoning_effort"] = Value::String("medium".to_string());
+                }
+                crate::provider::ReasoningEffort::High => {
+                    body["reasoning_effort"] = Value::String("high".to_string());
+                }
+            }
+        }
+
         body
     }
 }

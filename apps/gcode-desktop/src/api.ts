@@ -113,6 +113,9 @@ export const switchModel = (profile: string) =>
 export const switchPermissionMode = (mode: string) =>
   postJson("/api/settings/mode", { mode });
 
+export const switchReasoningEffort = (effort: string) =>
+  postJson("/api/settings/reasoning", { effort });
+
 export const switchWorkspace = (path: string) =>
   postJson("/api/workspace", { path });
 

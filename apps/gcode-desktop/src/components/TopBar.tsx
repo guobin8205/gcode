@@ -1,14 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
-import {
-  PanelLeft,
-  Undo2,
-  Minimize2,
-  ChevronDown,
-  Check,
-  Minus,
-  Square,
-  X,
-} from "lucide-react";
+import React from "react";
+import { PanelLeft, Undo2, Minimize2, Minus, Square, X } from "lucide-react";
 import {
   isTauriEnv,
   windowClose,
@@ -21,25 +12,13 @@ interface TopBarProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   connected: boolean;
-  modelId: string;
-  currentProfile: string | null;
-  availableProfiles: string[];
-  permissionMode: string;
+  workspaceName: string;
   contextWindow: number;
   lastUsage: TokenUsage;
   isRunning: boolean;
-  onSwitchModel: (profile: string) => void;
-  onSwitchMode: (mode: string) => void;
   onCompact: () => void;
   onUndo: () => void;
 }
-
-const MODES = [
-  { id: "auto", label: "Auto", desc: "读免审 / 写与命令确认" },
-  { id: "yolo", label: "YOLO", desc: "全自动免确认" },
-  { id: "plan", label: "Plan", desc: "只读规划模式" },
-  { id: "ask", label: "Ask", desc: "所有操作均确认" },
-];
 
 function formatTokens(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
@@ -50,40 +29,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   sidebarOpen,
   onToggleSidebar,
   connected,
-  modelId,
-  currentProfile,
-  availableProfiles,
-  permissionMode,
+  workspaceName,
   contextWindow,
   lastUsage,
   isRunning,
-  onSwitchModel,
-  onSwitchMode,
   onCompact,
   onUndo,
 }) => {
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement | null>(null);
   const inTauri = isTauriEnv();
-
-  useEffect(() => {
-    if (!modelMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setModelMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setModelMenuOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [modelMenuOpen]);
-
   const ctxPct = Math.min(
     100,
     Math.round(((lastUsage.prompt_tokens || 0) * 100) / Math.max(1, contextWindow))
@@ -102,7 +55,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       }}
       className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-primary)] pl-2.5 pr-0 select-none"
     >
-      {/* 左侧：侧边栏开关 + 自定义模型 Popover + 极简权限分段 */}
+      {/* 左侧：侧边栏切换 + 工作区标题与连接状态 */}
       <div className="flex items-center gap-2">
         <button
           onClick={onToggleSidebar}
@@ -112,75 +65,16 @@ export const TopBar: React.FC<TopBarProps> = ({
           <PanelLeft className="h-4 w-4" />
         </button>
 
-        {/* 自定义模型浮层下拉（取代原生 select） */}
-        <div ref={menuRef} className="relative">
-          <button
-            onClick={() => setModelMenuOpen((v) => !v)}
-            className="flex h-8 items-center gap-2 rounded-md px-2.5 text-sm font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                connected ? "bg-emerald-400" : "bg-amber-400"
-              }`}
-            />
-            <span className="max-w-[220px] truncate">
-              {currentProfile ? `${currentProfile} · ${modelId}` : modelId}
-            </span>
-            <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          </button>
-
-          {modelMenuOpen && (
-            <div className="absolute left-0 top-full z-50 mt-1 w-60 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
-              <div className="px-2 py-1 text-xs font-medium text-[var(--text-muted)]">
-                切换模型 Profile
-              </div>
-              {availableProfiles.map((p) => {
-                const active = p === currentProfile;
-                return (
-                  <button
-                    key={p}
-                    onClick={() => {
-                      onSwitchModel(p);
-                      setModelMenuOpen(false);
-                    }}
-                    className={`flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-sm transition ${
-                      active
-                        ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <span className="truncate">{p}</span>
-                    {active && <Check className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <div className="mx-1 h-4 w-[1px] bg-[var(--border-subtle)] hidden md:block" />
-
-        {/* 极简中性权限模式分段 */}
-        <div className="hidden md:flex items-center rounded-md bg-[var(--bg-elevated)] p-0.5">
-          {MODES.map((m) => {
-            const active = permissionMode.toLowerCase() === m.id;
-            return (
-              <button
-                key={m.id}
-                onClick={() => onSwitchMode(m.id)}
-                title={m.desc}
-                className={`rounded-[5px] px-2.5 py-1 text-sm font-medium transition ${
-                  active
-                    ? m.id === "yolo"
-                      ? "bg-amber-500/20 text-amber-300"
-                      : "bg-[var(--bg-hover)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
-                }`}
-              >
-                {m.label}
-              </button>
-            );
-          })}
+        <div data-tauri-drag-region className="flex items-center gap-2 px-1">
+          <span
+            className={`h-2 w-2 rounded-full ${
+              connected ? "bg-emerald-400" : "bg-amber-400"
+            }`}
+            title={connected ? "已连接本地引擎" : "正在重连…"}
+          />
+          <span className="text-sm font-medium text-[var(--text-primary)] truncate max-w-[240px]">
+            {workspaceName}
+          </span>
         </div>
       </div>
 
@@ -230,7 +124,6 @@ export const TopBar: React.FC<TopBarProps> = ({
           <span className="hidden lg:inline">撤销</span>
         </button>
 
-        {/* Windows 原生风格窗口控制按钮（Tauri 桌面环境显示，浏览器预览自动隐藏） */}
         {inTauri && (
           <div className="ml-1 flex h-11 items-center border-l border-[var(--border-subtle)]">
             <button

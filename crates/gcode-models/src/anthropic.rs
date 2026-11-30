@@ -114,6 +114,21 @@ impl AnthropicProvider {
             "messages": anthropic_messages,
         });
 
+        if let Some(effort) = request.reasoning_effort {
+            let budget = match effort {
+                crate::provider::ReasoningEffort::Off => None,
+                crate::provider::ReasoningEffort::Low => Some(2048u64),
+                crate::provider::ReasoningEffort::Medium => Some(8192u64),
+                crate::provider::ReasoningEffort::High => Some(16384u64),
+            };
+            if let Some(budget_tokens) = budget {
+                body["thinking"] = json!({
+                    "type": "enabled",
+                    "budget_tokens": budget_tokens,
+                });
+            }
+        }
+
         if !system_parts.is_empty() {
             body["system"] = json!([{
                 "type": "text",

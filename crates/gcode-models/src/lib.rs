@@ -13,4 +13,4 @@ pub use config::{
     load_from_claude_settings_path, load_gcode_config, resolve_profile,
 };
 pub use openai::OpenAiCompatibleProvider;
-pub use provider::{ModelError, ModelProvider, ModelRequest, StreamChunk};
+pub use provider::{ModelError, ModelProvider, ModelRequest, ReasoningEffort, StreamChunk};

@@ -11,6 +11,7 @@ import {
   submitQuestion,
   switchModel,
   switchPermissionMode,
+  switchReasoningEffort,
   switchSession,
   switchWorkspace,
   undoLastTurn,
@@ -363,19 +364,10 @@ export default function App() {
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           connected={connected}
-          modelId={state.model_id}
-          currentProfile={state.current_profile}
-          availableProfiles={state.available_profiles}
-          permissionMode={state.permission_mode}
+          workspaceName={state.workspace_name}
           contextWindow={state.context_window}
           lastUsage={state.last_usage}
           isRunning={state.is_running}
-          onSwitchModel={(p) => {
-            void switchModel(p).then(refreshState);
-          }}
-          onSwitchMode={(m) => {
-            void switchPermissionMode(m).then(refreshState);
-          }}
           onCompact={() => {
             void compactContext();
           }}
@@ -406,6 +398,24 @@ export default function App() {
           pendingQuestion={state.pending_question}
           contentWidth={prefs.contentWidth}
           sendOnEnter={prefs.sendOnEnter}
+          modelId={state.model_id}
+          currentProfile={state.current_profile}
+          profileItems={
+            state.profile_items && state.profile_items.length > 0
+              ? state.profile_items
+              : state.available_profiles.map((name) => ({ name, model_id: "" }))
+          }
+          permissionMode={state.permission_mode}
+          reasoningEffort={state.reasoning_effort || "medium"}
+          onSwitchModel={(p) => {
+            void switchModel(p).then(refreshState);
+          }}
+          onSwitchMode={(m) => {
+            void switchPermissionMode(m).then(refreshState);
+          }}
+          onSwitchReasoning={(effort) => {
+            void switchReasoningEffort(effort).then(refreshState);
+          }}
           onSend={(p, interrupt) => {
             void handleSend(p, interrupt);
           }}

@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
-use gcode_models::{ModelError, ModelProfile, ModelProvider, ModelRequest, StreamChunk};
+use gcode_models::{
+    ModelError, ModelProfile, ModelProvider, ModelRequest, ReasoningEffort, StreamChunk,
+};
 use gcode_protocol::{EventKind, Message, Role, ServerNotification, TokenUsage};
 use gcode_tools::{ToolContext, ToolRegistry, discover_skills, format_skills_prompt};
 use tokio::sync::{RwLock, mpsc};
@@ -59,6 +61,8 @@ pub struct AgentRuntime {
     pub context_window: usize,
     pub micro_compact_threshold: usize,
     pub auto_compact_threshold: usize,
+    /// 可实时热切换的模型思考深度（off / low / medium / high）。
+    pub reasoning_effort: Arc<std::sync::RwLock<ReasoningEffort>>,
     active_cancel: Arc<RwLock<CancellationToken>>,
 }
 
@@ -91,6 +95,7 @@ impl AgentRuntime {
             context_window: DEFAULT_CONTEXT_WINDOW,
             micro_compact_threshold: DEFAULT_MICRO_COMPACT_THRESHOLD,
             auto_compact_threshold: DEFAULT_AUTO_COMPACT_THRESHOLD,
+            reasoning_effort: Arc::new(std::sync::RwLock::new(ReasoningEffort::Medium)),
             active_cancel: Arc::new(RwLock::new(CancellationToken::new())),
         }
     }
@@ -260,10 +265,12 @@ impl AgentRuntime {
             }];
             messages.extend(raw_history);
 
+            let current_effort = *self.reasoning_effort.read().unwrap();
             let req = ModelRequest {
                 model_id: self.profile.model_id.clone(),
                 messages,
                 tools: tool_defs.clone(),
+                reasoning_effort: Some(current_effort),
             };
 
             let Some(mut stream) = self
@@ -593,6 +600,7 @@ impl AgentRuntime {
                 },
             ],
             tools: Vec::new(),
+            reasoning_effort: Some(ReasoningEffort::Low),
         };
 
         let Some(mut stream) = self.stream_chat_with_retry(req, &cancel, tx).await? else {

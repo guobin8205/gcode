@@ -85,6 +85,11 @@ export interface PendingQuestionDto {
   options: string[];
 }
 
+export interface ProfileItemDto {
+  name: string;
+  model_id: string;
+}
+
 export interface AppStateSnapshot {
   workspace: string;
   workspace_name: string;
@@ -92,7 +97,9 @@ export interface AppStateSnapshot {
   model_id: string;
   current_profile: string | null;
   available_profiles: string[];
+  profile_items: ProfileItemDto[];
   permission_mode: string;
+  reasoning_effort: string;
   context_window: number;
   is_running: boolean;
   queued_count: number;

@@ -1,6 +1,21 @@
-import React, { useRef, useState } from "react";
-import { ArrowUp, Square, ShieldAlert, HelpCircle, Zap } from "lucide-react";
-import type { PendingApprovalDto, PendingQuestionDto } from "../types";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ArrowUp,
+  Square,
+  ShieldAlert,
+  HelpCircle,
+  Zap,
+  ChevronDown,
+  Check,
+  Cpu,
+  Brain,
+  Shield,
+} from "lucide-react";
+import type {
+  PendingApprovalDto,
+  PendingQuestionDto,
+  ProfileItemDto,
+} from "../types";
 
 interface ComposerProps {
   isRunning: boolean;
@@ -9,11 +24,35 @@ interface ComposerProps {
   pendingQuestion: PendingQuestionDto | null;
   contentWidth: "standard" | "wide" | "full";
   sendOnEnter: boolean;
+  modelId: string;
+  currentProfile: string | null;
+  profileItems: ProfileItemDto[];
+  permissionMode: string;
+  reasoningEffort: string;
+  onSwitchModel: (profile: string) => void;
+  onSwitchMode: (mode: string) => void;
+  onSwitchReasoning: (effort: string) => void;
   onSend: (prompt: string, interrupt?: boolean) => void;
   onAbort: () => void;
   onApprove: (callId: string, decision: "allow_once" | "allow_session" | "deny") => void;
   onAnswerQuestion: (callId: string, choice: string | null) => void;
 }
+
+const REASONING_OPTIONS = [
+  { id: "off", label: "关闭", short: "关", desc: "直接输出，不启用深度思考" },
+  { id: "low", label: "低", short: "低", desc: "轻量思考，响应更快" },
+  { id: "medium", label: "中", short: "中", desc: "均衡推理深度与速度（推荐）" },
+  { id: "high", label: "高", short: "高", desc: "深度推理，适合复杂架构与排错" },
+];
+
+const PERMISSION_OPTIONS = [
+  { id: "auto", label: "Auto", desc: "只读放行，写文件与命令需确认" },
+  { id: "yolo", label: "YOLO", desc: "全自动免确认执行" },
+  { id: "plan", label: "Plan", desc: "只读规划，禁止修改文件与执行命令" },
+  { id: "ask", label: "Ask", desc: "每次工具调用均需确认" },
+];
+
+type OpenPopover = "model" | "reasoning" | "mode" | null;
 
 export const Composer: React.FC<ComposerProps> = ({
   isRunning,
@@ -22,13 +61,41 @@ export const Composer: React.FC<ComposerProps> = ({
   pendingQuestion,
   contentWidth,
   sendOnEnter,
+  modelId,
+  currentProfile,
+  profileItems,
+  permissionMode,
+  reasoningEffort,
+  onSwitchModel,
+  onSwitchMode,
+  onSwitchReasoning,
   onSend,
   onAbort,
   onApprove,
   onAnswerQuestion,
 }) => {
   const [text, setText] = useState("");
+  const [openMenu, setOpenMenu] = useState<OpenPopover>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
+        setOpenMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenu(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [openMenu]);
 
   const handleSubmit = (interrupt = false) => {
     const trimmed = text.trim();
@@ -67,39 +134,46 @@ export const Composer: React.FC<ComposerProps> = ({
         ? "max-w-5xl"
         : "max-w-3xl";
 
+  const curReasoning =
+    REASONING_OPTIONS.find((r) => r.id === reasoningEffort.toLowerCase()) ||
+    REASONING_OPTIONS[2];
+  const curMode =
+    PERMISSION_OPTIONS.find((m) => m.id === permissionMode.toLowerCase()) ||
+    PERMISSION_OPTIONS[0];
+
   return (
     <div className="shrink-0 px-6 pt-2 pb-4">
       <div className={`mx-auto ${widthClass} space-y-2.5`}>
         {/* 红绿 Diff 权限审批面板 */}
         {pendingApproval && (
-          <div className="rounded-xl border border-amber-500/35 bg-[var(--bg-elevated)] p-3 shadow-lg">
+          <div className="rounded-xl border border-amber-500/35 bg-[var(--bg-elevated)] p-3.5 shadow-lg">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-medium text-amber-300">
-                <ShieldAlert className="h-3.5 w-3.5" />
+              <div className="flex items-center gap-2 text-sm font-medium text-amber-300">
+                <ShieldAlert className="h-4 w-4" />
                 <span>权限确认 · {pendingApproval.tool_name}</span>
               </div>
               <div className="flex items-center gap-1.5">
                 <button
                   onClick={() => onApprove(pendingApproval.call_id, "allow_once")}
-                  className="rounded-md bg-[var(--text-primary)] px-2.5 py-1 text-[11px] font-medium text-[var(--bg-primary)] transition hover:opacity-90"
+                  className="rounded-md bg-[var(--text-primary)] px-3 py-1 text-xs font-medium text-[var(--bg-primary)] transition hover:opacity-90"
                 >
                   允许一次
                 </button>
                 <button
                   onClick={() => onApprove(pendingApproval.call_id, "allow_session")}
-                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
                 >
                   本会话允许
                 </button>
                 <button
                   onClick={() => onApprove(pendingApproval.call_id, "deny")}
-                  className="rounded-md px-2.5 py-1 text-[11px] font-medium text-red-400 transition hover:bg-red-500/15"
+                  className="rounded-md px-3 py-1 text-xs font-medium text-red-400 transition hover:bg-red-500/15"
                 >
                   拒绝
                 </button>
               </div>
             </div>
-            <pre className="mt-2 max-h-44 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--code-bg)] p-2.5 font-mono text-[11.5px] leading-relaxed select-text">
+            <pre className="code-text mt-2.5 max-h-48 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--code-bg)] p-2.5 font-mono select-text">
               {pendingApproval.summary.split("\n").map((line, idx) => {
                 const cls = line.startsWith("+")
                   ? "text-emerald-400 bg-emerald-500/10 block"
@@ -118,17 +192,17 @@ export const Composer: React.FC<ComposerProps> = ({
 
         {/* ask_user 选择题卡片 */}
         {pendingQuestion && (
-          <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3 shadow-lg">
-            <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
-              <HelpCircle className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+          <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3.5 shadow-lg">
+            <div className="flex items-center gap-2 text-sm font-medium text-[var(--text-primary)]">
+              <HelpCircle className="h-4 w-4 text-[var(--text-secondary)]" />
               <span>{pendingQuestion.question}</span>
             </div>
-            <div className="mt-2.5 flex flex-wrap gap-1.5">
+            <div className="mt-2.5 flex flex-wrap gap-2">
               {pendingQuestion.options.map((opt, idx) => (
                 <button
                   key={idx}
                   onClick={() => onAnswerQuestion(pendingQuestion.call_id, opt)}
-                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
                 >
                   <span className="mr-1.5 text-[var(--text-muted)]">{idx + 1}.</span>
                   {opt}
@@ -136,7 +210,7 @@ export const Composer: React.FC<ComposerProps> = ({
               ))}
               <button
                 onClick={() => onAnswerQuestion(pendingQuestion.call_id, null)}
-                className="rounded-md px-2 py-1 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                className="rounded-md px-2.5 py-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
                 跳过
               </button>
@@ -144,8 +218,8 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
         )}
 
-        {/* Codex 风格纯中性输入框 */}
-        <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 transition focus-within:border-[var(--text-muted)]">
+        {/* Codex 风格输入框 + 底部集成模型/思考深度/权限选择器 */}
+        <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2.5 transition focus-within:border-[var(--text-muted)]">
           <textarea
             ref={textareaRef}
             rows={1}
@@ -162,13 +236,182 @@ export const Composer: React.FC<ComposerProps> = ({
             className="chat-user-text max-h-44 w-full resize-none bg-transparent py-1 text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none select-text"
           />
 
-          <div className="mt-1 flex items-center justify-between select-none">
-            <div className="text-[11px] text-[var(--text-muted)]">
-              {isRunning
-                ? `运行中${queuedCount > 0 ? ` · 队列 ${queuedCount}` : ""}`
-                : "Ctrl+N 新线程 · Ctrl+B 侧边栏 · Ctrl+/- 缩放 · Ctrl+, 设置"}
+          <div
+            ref={toolbarRef}
+            className="mt-2 flex items-center justify-between gap-2 select-none"
+          >
+            {/* 左侧：模型 / 思考深度 / 权限模式（与 Codex / Cursor / Claude 保持一致） */}
+            <div className="flex flex-wrap items-center gap-1">
+              {/* 1. 模型选择器（展示具体模型名 + Profile） */}
+              <div className="relative">
+                <button
+                  onClick={() =>
+                    setOpenMenu((v) => (v === "model" ? null : "model"))
+                  }
+                  className="flex h-8 items-center gap-1.5 rounded-md px-2 text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title={`当前模型: ${modelId}${currentProfile ? ` (${currentProfile})` : ""}`}
+                >
+                  <Cpu className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span className="max-w-[180px] truncate font-medium text-[var(--text-primary)]">
+                    {modelId}
+                  </span>
+                  <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                </button>
+
+                {openMenu === "model" && (
+                  <div className="absolute left-0 bottom-full z-50 mb-1.5 w-72 max-h-80 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
+                    <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">
+                      选择模型
+                    </div>
+                    {profileItems.map((item) => {
+                      const active = item.name === currentProfile;
+                      return (
+                        <button
+                          key={item.name}
+                          onClick={() => {
+                            onSwitchModel(item.name);
+                            setOpenMenu(null);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition ${
+                            active
+                              ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate text-sm font-medium text-[var(--text-primary)]">
+                              {item.model_id || item.name}
+                            </div>
+                            <div className="truncate text-xs text-[var(--text-muted)] font-mono">
+                              {item.name}
+                            </div>
+                          </div>
+                          {active && (
+                            <Check className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* 2. 思考深度选择器 */}
+              <div className="relative">
+                <button
+                  onClick={() =>
+                    setOpenMenu((v) => (v === "reasoning" ? null : "reasoning"))
+                  }
+                  className="flex h-8 items-center gap-1.5 rounded-md px-2 text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title={`思考深度: ${curReasoning.label} — ${curReasoning.desc}`}
+                >
+                  <Brain className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>思考: {curReasoning.short}</span>
+                  <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                </button>
+
+                {openMenu === "reasoning" && (
+                  <div className="absolute left-0 bottom-full z-50 mb-1.5 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
+                    <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">
+                      思考深度 (Reasoning)
+                    </div>
+                    {REASONING_OPTIONS.map((opt) => {
+                      const active = opt.id === curReasoning.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          onClick={() => {
+                            onSwitchReasoning(opt.id);
+                            setOpenMenu(null);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition ${
+                            active
+                              ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-[var(--text-primary)]">
+                              {opt.label}
+                            </div>
+                            <div className="text-xs text-[var(--text-muted)]">
+                              {opt.desc}
+                            </div>
+                          </div>
+                          {active && (
+                            <Check className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. 权限模式选择器 */}
+              <div className="relative">
+                <button
+                  onClick={() =>
+                    setOpenMenu((v) => (v === "mode" ? null : "mode"))
+                  }
+                  className={`flex h-8 items-center gap-1.5 rounded-md px-2 text-sm transition hover:bg-[var(--bg-hover)] ${
+                    curMode.id === "yolo"
+                      ? "text-amber-300"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                  title={`权限模式: ${curMode.label} — ${curMode.desc}`}
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                  <span>{curMode.label}</span>
+                  <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                </button>
+
+                {openMenu === "mode" && (
+                  <div className="absolute left-0 bottom-full z-50 mb-1.5 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
+                    <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">
+                      权限模式
+                    </div>
+                    {PERMISSION_OPTIONS.map((opt) => {
+                      const active = opt.id === curMode.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          onClick={() => {
+                            onSwitchMode(opt.id);
+                            setOpenMenu(null);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition ${
+                            active
+                              ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-[var(--text-primary)]">
+                              {opt.label}
+                            </div>
+                            <div className="text-xs text-[var(--text-muted)]">
+                              {opt.desc}
+                            </div>
+                          </div>
+                          {active && (
+                            <Check className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {isRunning && queuedCount > 0 && (
+                <span className="ml-1 text-xs text-[var(--text-muted)]">
+                  · 队列 {queuedCount}
+                </span>
+              )}
             </div>
 
+            {/* 右侧：打断 / 停止 / 发送按钮 */}
             <div className="flex items-center gap-1.5">
               {isRunning && (
                 <>
@@ -176,18 +419,18 @@ export const Composer: React.FC<ComposerProps> = ({
                     <button
                       onClick={() => handleSubmit(true)}
                       title="打断当前任务并立即执行"
-                      className="flex h-7 items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500/20"
+                      className="flex h-8 items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 text-xs font-medium text-amber-300 transition hover:bg-amber-500/20"
                     >
-                      <Zap className="h-3 w-3" />
+                      <Zap className="h-3.5 w-3.5" />
                       打断
                     </button>
                   )}
                   <button
                     onClick={onAbort}
                     title="停止当前执行"
-                    className="flex h-7 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+                    className="flex h-8 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
                   >
-                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <Square className="h-3 w-3 fill-current" />
                     停止
                   </button>
                 </>
@@ -196,10 +439,10 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 onClick={() => handleSubmit(false)}
                 disabled={!text.trim()}
-                className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--text-primary)] text-[var(--bg-primary)] transition hover:opacity-90 disabled:bg-[var(--bg-hover)] disabled:text-[var(--text-muted)]"
-                title="发送 (Enter)"
+                className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] transition hover:opacity-90 disabled:bg-[var(--bg-hover)] disabled:text-[var(--text-muted)]"
+                title="发送"
               >
-                <ArrowUp className="h-3.5 w-3.5" />
+                <ArrowUp className="h-4 w-4" />
               </button>
             </div>
           </div>

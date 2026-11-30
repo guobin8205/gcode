@@ -17,7 +17,7 @@ use gcode_core::{
     PermissionMode, PermissionPolicy, build_default_system_prompt,
 };
 use gcode_models::{
-    ApiProtocol, ModelProfile, ProviderConfig, build_provider, infer_model_family,
+    ApiProtocol, ModelProfile, ProviderConfig, ReasoningEffort, build_provider, infer_model_family,
     list_available_profiles, load_gcode_config, resolve_profile,
 };
 use gcode_protocol::{EventKind, ServerNotification, SessionEvent, TokenUsage};
@@ -56,6 +56,12 @@ pub struct PendingQuestionDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ProfileItemDto {
+    pub name: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AppStateSnapshot {
     pub workspace: String,
     pub workspace_name: String,
@@ -63,7 +69,9 @@ pub struct AppStateSnapshot {
     pub model_id: String,
     pub current_profile: Option<String>,
     pub available_profiles: Vec<String>,
+    pub profile_items: Vec<ProfileItemDto>,
     pub permission_mode: String,
+    pub reasoning_effort: String,
     pub context_window: usize,
     pub is_running: bool,
     pub queued_count: usize,
@@ -107,6 +115,7 @@ struct ServerState {
     approval_broker: Arc<ChannelApprovalHandler>,
     question_broker: Arc<ChannelQuestionHandler>,
     policy: Arc<PermissionPolicy>,
+    reasoning_effort: Arc<std::sync::RwLock<ReasoningEffort>>,
     broadcast_tx: broadcast::Sender<String>,
     snapshot: Arc<RwLock<AppStateSnapshot>>,
     cancel_queue: Mutex<VecDeque<CancellationToken>>,
@@ -134,6 +143,7 @@ pub async fn start_server(
     .await?;
 
     let policy = runtime.policy.clone();
+    let reasoning_effort = runtime.reasoning_effort.clone();
     let initial_turn = runtime.store.last_turn_id();
     let initial_snapshot = build_snapshot(
         &runtime,
@@ -150,6 +160,7 @@ pub async fn start_server(
         approval_broker: approval_broker.clone(),
         question_broker: question_broker.clone(),
         policy,
+        reasoning_effort,
         broadcast_tx: broadcast_tx.clone(),
         snapshot: snapshot.clone(),
         cancel_queue: Mutex::new(VecDeque::new()),
@@ -437,6 +448,7 @@ pub async fn start_server(
         .route("/api/question", post(post_question))
         .route("/api/settings/model", post(post_model))
         .route("/api/settings/mode", post(post_mode))
+        .route("/api/settings/reasoning", post(post_reasoning))
         .route("/api/workspace", post(post_workspace))
         .route("/api/sessions/new", post(post_new_session))
         .route("/api/sessions/switch", post(post_switch_session))
@@ -459,6 +471,7 @@ pub async fn start_server(
 async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     let mut snap = state.snapshot.read().await.clone();
     snap.permission_mode = state.policy.mode().label().to_string();
+    snap.reasoning_effort = state.reasoning_effort.read().unwrap().label().to_string();
     Json(snap)
 }
 
@@ -585,6 +598,27 @@ async fn post_mode(
         (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "invalid permission mode" })),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct ReasoningReq {
+    effort: String,
+}
+
+async fn post_reasoning(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ReasoningReq>,
+) -> impl IntoResponse {
+    if let Some(e) = ReasoningEffort::parse(&req.effort) {
+        *state.reasoning_effort.write().unwrap() = e;
+        state.snapshot.write().await.reasoning_effort = e.label().to_string();
+        (StatusCode::OK, Json(serde_json::json!({ "effort": e.label() })))
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid reasoning effort" })),
         )
     }
 }
@@ -809,14 +843,30 @@ fn build_snapshot(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| runtime.workspace_root.display().to_string());
 
+    let available_profiles = list_available_profiles(&runtime.workspace_root);
+    let profile_items: Vec<ProfileItemDto> = available_profiles
+        .iter()
+        .map(|name| {
+            let model_id = resolve_profile(&runtime.workspace_root, name)
+                .map(|c| c.model_id)
+                .unwrap_or_default();
+            ProfileItemDto {
+                name: name.clone(),
+                model_id,
+            }
+        })
+        .collect();
+
     AppStateSnapshot {
         workspace: runtime.workspace_root.display().to_string(),
         workspace_name,
         current_session_id,
         model_id: runtime.profile.model_id.clone(),
         current_profile,
-        available_profiles: list_available_profiles(&runtime.workspace_root),
+        available_profiles,
+        profile_items,
         permission_mode: runtime.policy.mode().label().to_string(),
+        reasoning_effort: runtime.reasoning_effort.read().unwrap().label().to_string(),
         context_window: runtime.context_window,
         is_running: false,
         queued_count: 0,
