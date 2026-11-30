@@ -101,9 +101,8 @@ html {
   margin: 0;
   overflow: hidden;
   font-size: var(--root-font-size, 16px);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
   -webkit-font-smoothing: antialiased;
-  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
 body,
@@ -112,7 +111,7 @@ body,
   width: 100%;
   margin: 0;
   overflow: hidden;
-  font-size: 0.875rem;
+  font-size: 14px;
 }
 
 .tabular-nums {
@@ -138,19 +137,19 @@ body,
 }
 
 .markdown-body {
-  font-size: var(--chat-font-size, 14px);
-  line-height: 1.68;
+  font-size: var(--chat-font-size, 15px);
+  line-height: 1.72;
   color: var(--text-primary);
 }
 
 .chat-user-text {
-  font-size: var(--chat-font-size, 14px);
-  line-height: 1.62;
+  font-size: var(--chat-font-size, 15px);
+  line-height: 1.65;
 }
 
 .code-text {
-  font-size: var(--code-font-size, 13px);
-  line-height: 1.55;
+  font-size: var(--code-font-size, 14px);
+  line-height: 1.6;
 }
 
 .markdown-body p {

@@ -53,9 +53,11 @@ const ALL_THEME_CLASSES = [
   "theme-warm",
 ];
 
+const PREFS_STORAGE_KEY = "gcode_desktop_prefs_v2";
+
 function loadPrefs(): UiPreferences {
   try {
-    const raw = localStorage.getItem("gcode_desktop_prefs");
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed.theme === "dark") parsed.theme = "obsidian";
@@ -122,7 +124,7 @@ export default function App() {
       );
     }
     try {
-      localStorage.setItem("gcode_desktop_prefs", JSON.stringify(prefs));
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
     } catch {
       // ignore
     }

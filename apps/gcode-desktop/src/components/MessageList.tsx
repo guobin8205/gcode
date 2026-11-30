@@ -164,17 +164,17 @@ const ThinkingRow: React.FC<{ text: string; defaultOpen: boolean }> = ({
     <div className="select-text">
       <button
         onClick={() => setOpen((v) => !v)}
-        className="group flex items-center gap-1.5 rounded-md py-1 pr-2 text-xs text-[var(--text-muted)] transition hover:text-[var(--text-secondary)] select-none"
+        className="group flex items-center gap-1.5 rounded-md py-1.5 pr-2 text-sm text-[var(--text-muted)] transition hover:text-[var(--text-secondary)] select-none"
       >
         {open ? (
-          <ChevronDown className="h-3.5 w-3.5" />
+          <ChevronDown className="h-4 w-4" />
         ) : (
-          <ChevronRight className="h-3.5 w-3.5" />
+          <ChevronRight className="h-4 w-4" />
         )}
         <span>已思考 · {text.length} 字</span>
       </button>
       {open && (
-        <div className="mt-1 ml-1.5 border-l border-[var(--border-strong)] pl-3 py-0.5 text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap max-h-72 overflow-auto">
+        <div className="mt-1 ml-2 border-l border-[var(--border-strong)] pl-3.5 py-1 text-sm leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap max-h-80 overflow-auto">
           {text}
         </div>
       )}
@@ -201,13 +201,13 @@ const ToolGroupRow: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = (
     <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 overflow-hidden">
       <button
         onClick={() => setExpandedAll((v) => !v)}
-        className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs transition hover:bg-[var(--bg-hover)]/50 select-none"
+        className="flex w-full items-center justify-between px-3.5 py-2 text-left text-sm transition hover:bg-[var(--bg-hover)]/50 select-none"
       >
-        <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+        <span className="flex items-center gap-2 text-[var(--text-secondary)]">
           {expandedAll ? (
-            <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
           )}
           <span className="font-medium text-[var(--text-primary)]">
             执行了 {items.length} 项工具
@@ -221,7 +221,7 @@ const ToolGroupRow: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = (
             </span>
           )}
         </span>
-        <span className="text-[11px] text-[var(--text-muted)]">
+        <span className="text-xs text-[var(--text-muted)]">
           {expandedAll ? "收起" : "展开全部"}
         </span>
       </button>
@@ -231,25 +231,25 @@ const ToolGroupRow: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = (
           const realIdx = hiddenCount + localIdx;
           const showBody = expandedAll || Boolean(openItems[realIdx]);
           return (
-            <div key={`${item.callId}-${realIdx}`} className="text-xs">
+            <div key={`${item.callId}-${realIdx}`} className="text-sm">
               <button
                 onClick={() => toggleItem(realIdx)}
-                className="flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left transition hover:bg-[var(--bg-hover)]/40 select-none"
+                className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left transition hover:bg-[var(--bg-hover)]/40 select-none"
               >
                 <span className="flex items-center gap-2 min-w-0">
                   {item.isError ? (
-                    <X className="h-3 w-3 shrink-0 text-red-400" />
+                    <X className="h-3.5 w-3.5 shrink-0 text-red-400" />
                   ) : (
-                    <Check className="h-3 w-3 shrink-0 text-emerald-400" />
+                    <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                   )}
-                  <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)] shrink-0">
+                  <span className="font-mono text-[13px] font-medium text-[var(--text-primary)] shrink-0">
                     {item.name}
                   </span>
-                  <span className="truncate font-mono text-[11.5px] text-[var(--text-muted)]">
+                  <span className="truncate font-mono text-[13px] text-[var(--text-muted)]">
                     {item.action || item.output.split("\n")[0]}
                   </span>
                 </span>
-                <span className="shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                <span className="shrink-0 text-xs text-[var(--text-muted)]">
                   {showBody ? "隐藏" : "详情"}
                 </span>
               </button>

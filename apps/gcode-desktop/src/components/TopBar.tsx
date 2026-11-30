@@ -100,38 +100,38 @@ export const TopBar: React.FC<TopBarProps> = ({
         if ((e.target as HTMLElement).closest("button")) return;
         void windowToggleMaximize();
       }}
-      className="flex h-[38px] shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-primary)] pl-2 pr-0 select-none"
+      className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-primary)] pl-2.5 pr-0 select-none"
     >
       {/* 左侧：侧边栏开关 + 自定义模型 Popover + 极简权限分段 */}
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-2">
         <button
           onClick={onToggleSidebar}
           title={sidebarOpen ? "收起侧边栏 (Ctrl+B)" : "展开侧边栏 (Ctrl+B)"}
-          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          <PanelLeft className="h-3.5 w-3.5" />
+          <PanelLeft className="h-4 w-4" />
         </button>
 
         {/* 自定义模型浮层下拉（取代原生 select） */}
         <div ref={menuRef} className="relative">
           <button
             onClick={() => setModelMenuOpen((v) => !v)}
-            className="flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+            className="flex h-8 items-center gap-2 rounded-md px-2.5 text-sm font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
           >
             <span
-              className={`h-1.5 w-1.5 rounded-full ${
+              className={`h-2 w-2 rounded-full ${
                 connected ? "bg-emerald-400" : "bg-amber-400"
               }`}
             />
-            <span className="max-w-[180px] truncate">
+            <span className="max-w-[220px] truncate">
               {currentProfile ? `${currentProfile} · ${modelId}` : modelId}
             </span>
-            <ChevronDown className="h-3 w-3 text-[var(--text-muted)]" />
+            <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           </button>
 
           {modelMenuOpen && (
-            <div className="absolute left-0 top-full z-50 mt-1 w-56 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-2xl">
-              <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <div className="absolute left-0 top-full z-50 mt-1 w-60 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
+              <div className="px-2 py-1 text-xs font-medium text-[var(--text-muted)]">
                 切换模型 Profile
               </div>
               {availableProfiles.map((p) => {
@@ -143,14 +143,14 @@ export const TopBar: React.FC<TopBarProps> = ({
                       onSwitchModel(p);
                       setModelMenuOpen(false);
                     }}
-                    className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition ${
+                    className={`flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-sm transition ${
                       active
                         ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     <span className="truncate">{p}</span>
-                    {active && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" />}
+                    {active && <Check className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />}
                   </button>
                 );
               })}
@@ -158,7 +158,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </div>
 
-        <div className="mx-1 h-3.5 w-[1px] bg-[var(--border-subtle)] hidden md:block" />
+        <div className="mx-1 h-4 w-[1px] bg-[var(--border-subtle)] hidden md:block" />
 
         {/* 极简中性权限模式分段 */}
         <div className="hidden md:flex items-center rounded-md bg-[var(--bg-elevated)] p-0.5">
@@ -169,7 +169,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 key={m.id}
                 onClick={() => onSwitchMode(m.id)}
                 title={m.desc}
-                className={`rounded-[5px] px-2 py-0.5 text-[11px] font-medium transition ${
+                className={`rounded-[5px] px-2.5 py-1 text-xs font-medium transition ${
                   active
                     ? m.id === "yolo"
                       ? "bg-amber-500/20 text-amber-300"
@@ -188,12 +188,12 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div data-tauri-drag-region className="flex-1 h-full" />
 
       {/* 右侧：上下文遥测 + 快捷操作 + 原生窗口控制按钮 */}
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-1.5">
         <div
-          className="hidden sm:flex items-center gap-2 px-2 text-[11px] text-[var(--text-muted)] tabular-nums"
+          className="hidden sm:flex items-center gap-2 px-2 text-xs text-[var(--text-muted)] tabular-nums"
           title={`上下文占用 ${ctxPct}% · 缓存命中率 ${cachePct}%`}
         >
-          <div className="h-1 w-14 overflow-hidden rounded-full bg-[var(--bg-hover)]">
+          <div className="h-1.5 w-16 overflow-hidden rounded-full bg-[var(--bg-hover)]">
             <div
               className={`h-full transition-all ${
                 ctxPct >= 80
@@ -214,9 +214,9 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={onCompact}
           disabled={isRunning}
           title="压缩上下文并写入长期记忆"
-          className="flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+          className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
         >
-          <Minimize2 className="h-3 w-3" />
+          <Minimize2 className="h-3.5 w-3.5" />
           <span className="hidden lg:inline">压缩</span>
         </button>
 
@@ -224,35 +224,35 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={onUndo}
           disabled={isRunning}
           title="撤销上一轮并还原 Git 快照"
-          className="flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+          className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
         >
-          <Undo2 className="h-3 w-3" />
+          <Undo2 className="h-3.5 w-3.5" />
           <span className="hidden lg:inline">撤销</span>
         </button>
 
         {/* Windows 原生风格窗口控制按钮（Tauri 桌面环境显示，浏览器预览自动隐藏） */}
         {inTauri && (
-          <div className="ml-1 flex h-[38px] items-center border-l border-[var(--border-subtle)]">
+          <div className="ml-1 flex h-11 items-center border-l border-[var(--border-subtle)]">
             <button
               onClick={() => void windowMinimize()}
               title="最小化"
               className="flex h-full w-11 items-center justify-center text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              <Minus className="h-3.5 w-3.5" />
+              <Minus className="h-4 w-4" />
             </button>
             <button
               onClick={() => void windowToggleMaximize()}
               title="最大化 / 还原"
               className="flex h-full w-11 items-center justify-center text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              <Square className="h-3 w-3" />
+              <Square className="h-3.5 w-3.5" />
             </button>
             <button
               onClick={() => void windowClose()}
               title="关闭"
               className="flex h-full w-11 items-center justify-center text-[var(--text-secondary)] transition hover:bg-[#c42b1c] hover:text-white"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="h-4 w-4" />
             </button>
           </div>
         )}
