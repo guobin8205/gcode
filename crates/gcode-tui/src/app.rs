@@ -890,22 +890,9 @@ pub async fn run_tui_with_runtime(
                                 clamp_x(mouse.column, state.transcript_inner),
                                 clamp_y(mouse.row, state.transcript_inner),
                             );
-                            if start == end {
-                                // 纯左键单击：若命中可折叠工具块或思考块，原地切换该块的展开/折叠状态
-                                if let Some(&target) = state.clickable_rows.get(&mouse.row) {
-                                    match target {
-                                        ClickTarget::ToolGroup(idx) => {
-                                            if !state.toggled_tool_groups.remove(&idx) {
-                                                state.toggled_tool_groups.insert(idx);
-                                            }
-                                        }
-                                        ClickTarget::ThinkingGroup(idx) => {
-                                            if !state.toggled_thinking_groups.remove(&idx) {
-                                                state.toggled_thinking_groups.insert(idx);
-                                            }
-                                        }
-                                    }
-                                }
+                            if start.1 == end.1 && start.0.abs_diff(end.0) <= 1 {
+                                // 纯左键单击（容忍同行 1 格防抖）：命中可折叠工具块或思考块则原地切换展开/折叠
+                                toggle_click_target_at(&mut state, end.1);
                             } else if let Some(buf) = &state.last_frame_buf {
                                 let selected = extract_selected_text(
                                     buf,
@@ -2585,10 +2572,179 @@ fn extract_selected_text(
     lines.join("\n")
 }
 
+fn toggle_click_target_at(state: &mut TuiState, row: u16) -> bool {
+    if let Some(&target) = state.clickable_rows.get(&row) {
+        match target {
+            ClickTarget::ToolGroup(idx) => {
+                if !state.toggled_tool_groups.remove(&idx) {
+                    state.toggled_tool_groups.insert(idx);
+                }
+            }
+            ClickTarget::ThinkingGroup(idx) => {
+                if !state.toggled_thinking_groups.remove(&idx) {
+                    state.toggled_thinking_groups.insert(idx);
+                }
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+
+    fn render_buffer_lines(buf: &Buffer, area: Rect) -> Vec<String> {
+        let mut out = Vec::new();
+        for y in area.y..area.y + area.height {
+            let mut row = String::new();
+            let mut x = area.x;
+            while x < area.x + area.width {
+                if let Some(cell) = buf.cell((x, y)) {
+                    let sym = cell.symbol();
+                    if !sym.is_empty() {
+                        row.push_str(sym);
+                        let w = Line::raw(sym).width().max(1) as u16;
+                        x = x.saturating_add(w);
+                        continue;
+                    }
+                }
+                x += 1;
+            }
+            out.push(row.trim_end().to_string());
+        }
+        out
+    }
+
+    fn make_test_state(entries: Vec<TranscriptEntry>) -> TuiState {
+        TuiState {
+            model_id: "glm-5.4".to_string(),
+            workspace_name: "gcode_test".to_string(),
+            context_window: 200_000,
+            entries,
+            input: InputState::default(),
+            slash_selected: 0,
+            pending_tasks: 0,
+            queued_inputs: VecDeque::new(),
+            activity: None,
+            stream_started: None,
+            stream_est_tokens: 0,
+            last_tok_per_sec: 0.0,
+            spinner_tick: 0,
+            last_tick: Instant::now(),
+            show_thinking: false,
+            show_tools: false,
+            toggled_tool_groups: HashSet::new(),
+            toggled_thinking_groups: HashSet::new(),
+            clickable_rows: HashMap::new(),
+            call_actions: HashMap::new(),
+            scroll_offset: 0,
+            auto_scroll: true,
+            last_usage: TokenUsage::default(),
+            pending_approval: None,
+            pending_question: None,
+            permission_mode: PermissionMode::Auto,
+            mouse_capture: true,
+            transcript_inner: Rect::default(),
+            last_frame_buf: None,
+            selection: None,
+            toast: None,
+            turn_counter: 1,
+        }
+    }
+
+    #[test]
+    fn click_toggles_tool_and_thinking_blocks_in_place() {
+        let mut state = make_test_state(vec![
+            TranscriptEntry::User("检查项目文件".to_string()),
+            TranscriptEntry::Thinking("先列出目录再读取关键文件。".to_string()),
+            TranscriptEntry::ToolResult {
+                name: "list_dir".to_string(),
+                action: Some(".".to_string()),
+                output: "Cargo.toml\nsrc/main.rs".to_string(),
+                is_error: false,
+            },
+            TranscriptEntry::ToolResult {
+                name: "read_file".to_string(),
+                action: Some("Cargo.toml".to_string()),
+                output: "[package]\nname = \"demo\"".to_string(),
+                is_error: false,
+            },
+            TranscriptEntry::ToolResult {
+                name: "grep".to_string(),
+                action: Some("\"main\"".to_string()),
+                output: "src/main.rs:1: fn main() {}".to_string(),
+                is_error: false,
+            },
+            TranscriptEntry::ToolResult {
+                name: "edit_file".to_string(),
+                action: Some("src/main.rs".to_string()),
+                output: "已更新 src/main.rs (+2 / -1 行)".to_string(),
+                is_error: false,
+            },
+            TranscriptEntry::ToolResult {
+                name: "shell".to_string(),
+                action: Some("cargo test".to_string()),
+                output: "[exit_code: 0]\ntest result: ok. 3 passed".to_string(),
+                is_error: false,
+            },
+            TranscriptEntry::Assistant("已检查完成。".to_string()),
+        ]);
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 28)).unwrap();
+
+        // 第 1 帧：默认折叠态（超过 3 项，折叠前 2 项并保留最近 3 项）
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        let frame1 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
+        let text1 = frame1.join("\n");
+        println!("=== 第 1 帧（默认折叠态） ===\n{text1}\n");
+        assert!(text1.contains("▸ 已折叠前面 已执行 2 项工具"));
+        assert!(text1.contains("grep"));
+        assert!(text1.contains("edit_file"));
+        assert!(text1.contains("shell"));
+        assert!(!text1.contains("▾ 工具调用明细"));
+        assert!(!text1.contains("name = \"demo\""));
+
+        // 找到折叠汇总行在屏幕上的真实 Y 坐标并单击
+        let collapsed_row_offset = frame1
+            .iter()
+            .position(|l| l.contains("▸ 已折叠前面"))
+            .expect("应找到折叠汇总行");
+        let click_y = state.transcript_inner.y + collapsed_row_offset as u16;
+        assert!(toggle_click_target_at(&mut state, click_y));
+
+        // 第 2 帧：点击后原地展开，显示全部 5 项工具与实际输出正文
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        let frame2 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
+        let text2 = frame2.join("\n");
+        println!("=== 第 2 帧（左键单击展开后） ===\n{text2}\n");
+        assert!(text2.contains("▾ 工具调用明细（共 5 项，单击收起）"));
+        assert!(text2.contains("list_dir"));
+        assert!(text2.contains("read_file"));
+        assert!(text2.contains("name = \"demo\""));
+        assert!(text2.contains("test result: ok. 3 passed"));
+
+        // 再次单击任意一行工具明细，验证原地收起
+        let header_row_offset = frame2
+            .iter()
+            .position(|l| l.contains("▾ 工具调用明细"))
+            .expect("应找到展开标题行");
+        let click_y2 = state.transcript_inner.y + header_row_offset as u16;
+        assert!(toggle_click_target_at(&mut state, click_y2));
+
+        // 第 3 帧：再次点击后重新折叠
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        let frame3 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
+        let text3 = frame3.join("\n");
+        println!("=== 第 3 帧（再次左键单击收起后） ===\n{text3}\n");
+        assert!(text3.contains("▸ 已折叠前面 已执行 2 项工具"));
+        assert!(!text3.contains("▾ 工具调用明细"));
+        assert!(!text3.contains("name = \"demo\""));
+    }
 
     #[test]
     fn extracts_selected_text_without_borders() {
