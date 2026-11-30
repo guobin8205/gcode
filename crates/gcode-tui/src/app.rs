@@ -2139,7 +2139,14 @@ fn render_execution_group(
                     output,
                     is_error,
                 } => {
-                    render_single_tool_line(name, action.as_deref(), output, *is_error, lines);
+                    render_single_tool_line(
+                        name,
+                        action.as_deref(),
+                        output,
+                        *is_error,
+                        show_tools,
+                        lines,
+                    );
                 }
                 _ => {}
             }
@@ -2160,7 +2167,7 @@ fn render_execution_group(
     }
 
     for &(name, action, output, is_error) in visible_tail {
-        render_single_tool_line(name, action, output, is_error, lines);
+        render_single_tool_line(name, action, output, is_error, false, lines);
     }
 }
 
@@ -2202,6 +2209,7 @@ fn render_single_tool_line(
     action: Option<&str>,
     output: &str,
     is_error: bool,
+    show_output: bool,
     lines: &mut Vec<Line<'static>>,
 ) {
     let (mark, color) = if is_error {
@@ -2234,7 +2242,27 @@ fn render_single_tool_line(
         Span::styled(detail, Style::default().fg(Color::Gray)),
     ]));
 
-    // 工具失败时，在下一行以暗红缩进展示首行真实错误内容，避免只看到 [exit_code: 1]
+    if show_output {
+        // 展开态下展示工具实际输出正文（最多前 15 行，超出提示剩余行数）
+        let out_lines: Vec<&str> = output.lines().collect();
+        let max_preview = 15usize;
+        let text_color = if is_error { Color::Red } else { Color::DarkGray };
+        for l in out_lines.iter().take(max_preview) {
+            lines.push(Line::from(vec![
+                Span::styled("  │   ", Style::default().fg(Color::DarkGray)),
+                Span::styled(truncate_chars(l, 120), Style::default().fg(text_color)),
+            ]));
+        }
+        if out_lines.len() > max_preview {
+            lines.push(Line::from(Span::styled(
+                format!("  │   …（共 {} 行，其余 {} 行已省略）", out_lines.len(), out_lines.len() - max_preview),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        return;
+    }
+
+    // 折叠态下，工具失败时在下一行以暗红缩进展示首行真实错误内容，避免只看到 [exit_code: 1]
     if is_error {
         let err_snippet = output
             .lines()
