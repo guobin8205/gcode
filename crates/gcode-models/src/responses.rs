@@ -90,7 +90,7 @@ impl OpenAiResponsesProvider {
 
         if let Some(effort) = request.reasoning_effort {
             match effort {
-                ReasoningEffort::Off => {}
+                ReasoningEffort::Auto | ReasoningEffort::Off => {}
                 ReasoningEffort::Low => {
                     body["reasoning"] = json!({ "effort": "low", "summary": "auto" });
                 }

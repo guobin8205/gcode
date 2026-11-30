@@ -39,9 +39,10 @@ interface ComposerProps {
 }
 
 const REASONING_OPTIONS = [
-  { id: "off", label: "关闭", short: "关", desc: "直接输出，不启用深度思考" },
+  { id: "auto", label: "自动", short: "自动", desc: "使用模型默认推理设置（最佳兼容）" },
+  { id: "off", label: "关闭", short: "关", desc: "不附加深度思考参数" },
   { id: "low", label: "低", short: "低", desc: "轻量思考，响应更快" },
-  { id: "medium", label: "中", short: "中", desc: "均衡推理深度与速度（推荐）" },
+  { id: "medium", label: "中", short: "中", desc: "均衡推理深度与速度" },
   { id: "high", label: "高", short: "高", desc: "深度推理，适合复杂架构与排错" },
 ];
 
@@ -136,7 +137,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const curReasoning =
     REASONING_OPTIONS.find((r) => r.id === reasoningEffort.toLowerCase()) ||
-    REASONING_OPTIONS[2];
+    REASONING_OPTIONS[0];
   const curMode =
     PERMISSION_OPTIONS.find((m) => m.id === permissionMode.toLowerCase()) ||
     PERMISSION_OPTIONS[0];

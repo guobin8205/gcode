@@ -8,9 +8,21 @@ use anyhow::{Context, Result, bail};
 
 static TEMP_INDEX_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// 创建隐藏控制台窗口的 `git` 子进程（防止在 Windows GUI 桌面端触发黑框闪烁）。
+fn git_cmd() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 /// 检测工作区是否位于有效的 Git 仓库工作树内。
 pub fn is_git_repo(workspace_root: &Path) -> bool {
-    Command::new("git")
+    git_cmd()
         .arg("-C")
         .arg(workspace_root)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -30,7 +42,7 @@ pub fn capture_tree_snapshot(workspace_root: &Path) -> Result<Option<String>> {
     let _guard = TempFileGuard(temp_index.clone());
 
     // 若存在 HEAD，先载入基线树（空仓库无 HEAD 时忽略）
-    let has_head = Command::new("git")
+    let has_head = git_cmd()
         .arg("-C")
         .arg(workspace_root)
         .args(["rev-parse", "--verify", "HEAD"])
@@ -39,7 +51,7 @@ pub fn capture_tree_snapshot(workspace_root: &Path) -> Result<Option<String>> {
         .unwrap_or(false);
 
     if has_head {
-        let out = Command::new("git")
+        let out = git_cmd()
             .arg("-C")
             .arg(workspace_root)
             .env("GIT_INDEX_FILE", &temp_index)
@@ -55,7 +67,7 @@ pub fn capture_tree_snapshot(workspace_root: &Path) -> Result<Option<String>> {
     }
 
     // 将工作区当前状态（含未跟踪文件，排除 .gcode/）写入临时索引；关闭 autocrlf 保证字节级保真
-    let add_out = Command::new("git")
+    let add_out = git_cmd()
         .arg("-C")
         .arg(workspace_root)
         .env("GIT_INDEX_FILE", &temp_index)
@@ -70,7 +82,7 @@ pub fn capture_tree_snapshot(workspace_root: &Path) -> Result<Option<String>> {
     }
 
     // 产出 Tree Hash
-    let tree_out = Command::new("git")
+    let tree_out = git_cmd()
         .arg("-C")
         .arg(workspace_root)
         .env("GIT_INDEX_FILE", &temp_index)
@@ -99,7 +111,7 @@ pub fn restore_tree_snapshot(workspace_root: &Path, tree_hash: &str) -> Result<(
     }
 
     // 1. 列出目标快照包含的所有文件路径
-    let ls_tree = Command::new("git")
+    let ls_tree = git_cmd()
         .arg("-C")
         .arg(workspace_root)
         .args(["ls-tree", "-r", "--name-only", "-z", tree_hash])
@@ -119,7 +131,7 @@ pub fn restore_tree_snapshot(workspace_root: &Path, tree_hash: &str) -> Result<(
         .collect();
 
     // 2. 列出当前工作区中所有已跟踪 + 未被忽略的未跟踪文件，删除不在快照内且非 .gcode/ 的文件
-    let cur_files = Command::new("git")
+    let cur_files = git_cmd()
         .arg("-C")
         .arg(workspace_root)
         .args([
@@ -150,7 +162,7 @@ pub fn restore_tree_snapshot(workspace_root: &Path, tree_hash: &str) -> Result<(
     let temp_index = alloc_temp_index_path();
     let _guard = TempFileGuard(temp_index.clone());
 
-    let read_out = Command::new("git")
+    let read_out = git_cmd()
         .arg("-C")
         .arg(workspace_root)
         .env("GIT_INDEX_FILE", &temp_index)
@@ -164,7 +176,7 @@ pub fn restore_tree_snapshot(workspace_root: &Path, tree_hash: &str) -> Result<(
         );
     }
 
-    let checkout_out = Command::new("git")
+    let checkout_out = git_cmd()
         .arg("-C")
         .arg(workspace_root)
         .env("GIT_INDEX_FILE", &temp_index)

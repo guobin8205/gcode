@@ -64,12 +64,14 @@ pub(crate) fn format_error_detail(body: &str) -> String {
     }
 }
 
-/// 模型思考深度级别（参考 Codex / Claude / OpenAI reasoning effort）。
+/// 模型思考深度级别（参考 Codex / Claude / OpenAI / DeepSeek）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReasoningEffort {
+    /// 自动：不强行附加厂商专有参数，使用模型默认思考行为（最高兼容性）
+    #[default]
+    Auto,
     Off,
     Low,
-    #[default]
     Medium,
     High,
 }
@@ -77,6 +79,7 @@ pub enum ReasoningEffort {
 impl ReasoningEffort {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
             "off" | "none" => Some(Self::Off),
             "low" => Some(Self::Low),
             "medium" | "med" => Some(Self::Medium),
@@ -87,6 +90,7 @@ impl ReasoningEffort {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Off => "off",
             Self::Low => "low",
             Self::Medium => "medium",

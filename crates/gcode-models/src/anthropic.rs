@@ -116,7 +116,9 @@ impl AnthropicProvider {
 
         if let Some(effort) = request.reasoning_effort {
             let budget = match effort {
-                crate::provider::ReasoningEffort::Off => None,
+                crate::provider::ReasoningEffort::Auto | crate::provider::ReasoningEffort::Off => {
+                    None
+                }
                 crate::provider::ReasoningEffort::Low => Some(2048u64),
                 crate::provider::ReasoningEffort::Medium => Some(8192u64),
                 crate::provider::ReasoningEffort::High => Some(16384u64),

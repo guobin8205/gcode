@@ -458,7 +458,7 @@ export default function App() {
               : state.available_profiles.map((name) => ({ name, model_id: "" }))
           }
           permissionMode={state.permission_mode}
-          reasoningEffort={state.reasoning_effort || "medium"}
+          reasoningEffort={state.reasoning_effort || "auto"}
           onSwitchModel={(p, m) => {
             void switchModel(p, m).then(refreshState);
           }}

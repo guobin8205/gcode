@@ -95,7 +95,7 @@ impl AgentRuntime {
             context_window: DEFAULT_CONTEXT_WINDOW,
             micro_compact_threshold: DEFAULT_MICRO_COMPACT_THRESHOLD,
             auto_compact_threshold: DEFAULT_AUTO_COMPACT_THRESHOLD,
-            reasoning_effort: Arc::new(std::sync::RwLock::new(ReasoningEffort::Medium)),
+            reasoning_effort: Arc::new(std::sync::RwLock::new(ReasoningEffort::Auto)),
             active_cancel: Arc::new(RwLock::new(CancellationToken::new())),
         }
     }

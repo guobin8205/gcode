@@ -169,6 +169,10 @@ fn build_shell_command(command: &str) -> Command {
     if cfg!(windows) {
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        #[cfg(windows)]
+        {
+            c.creation_flags(0x0800_0000);
+        }
         c
     } else {
         let mut c = Command::new("sh");
