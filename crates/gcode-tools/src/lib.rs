@@ -4,29 +4,35 @@ pub mod registry;
 pub mod shell;
 pub mod skills;
 pub mod todo;
+pub mod web;
 
 use std::sync::Arc;
 
 pub use fs::edit::EditFileTool;
+pub use fs::list::ListDirTool;
 pub use fs::read::ReadFileTool;
 pub use fs::search::{GlobTool, GrepTool};
 pub use fs::write::WriteFileTool;
 pub use hashline::{HashlineAnchor, HashlineError, apply_hashline_replace, format_with_hashlines};
 pub use registry::{Tool, ToolContext, ToolOutput, ToolRegistry};
-pub use shell::ShellTool;
+pub use shell::{BgTaskTool, ShellTool};
 pub use skills::{SkillMeta, discover_skills, format_skills_prompt};
 pub use todo::{TodoItem, TodoTool};
+pub use web::WebFetchTool;
 
-/// 构建包含核心编码工具的默认确定性注册表（7 个常驻核心工具）。
+/// 构建包含核心编码工具的默认确定性注册表（10 个常驻核心工具）。
 pub fn default_core_registry() -> ToolRegistry {
     let mut reg = ToolRegistry::default();
     reg.register(Arc::new(ReadFileTool));
     reg.register(Arc::new(EditFileTool));
     reg.register(Arc::new(WriteFileTool));
+    reg.register(Arc::new(ListDirTool));
     reg.register(Arc::new(GrepTool));
     reg.register(Arc::new(GlobTool));
     reg.register(Arc::new(ShellTool));
+    reg.register(Arc::new(BgTaskTool));
     reg.register(Arc::new(TodoTool));
+    reg.register(Arc::new(WebFetchTool::default()));
     reg
 }
 

@@ -7,7 +7,7 @@ pub mod snapshot;
 pub mod subagent;
 
 pub use compaction::CompactionReport;
-pub use event_store::EventStore;
+pub use event_store::{EventStore, SessionStats};
 pub use governance::{
     ApprovalHandler, ApprovalOutcome, AutoApproveHandler, ChannelApprovalHandler,
     PermissionDecision, PermissionMode, PermissionPolicy,

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -5,6 +6,19 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use chrono::Utc;
 use gcode_protocol::{EventKind, Message, Role, SessionEvent};
+
+/// 从事件流纯函数投影出的会话统计指标（供 `/stats` 命令展示）。
+#[derive(Debug, Clone, Default)]
+pub struct SessionStats {
+    pub active_turns: usize,
+    pub model_steps: usize,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_cache_hit_tokens: u64,
+    pub compactions: usize,
+    /// `tool_name -> (成功次数, 失败次数)`
+    pub tool_counts: BTreeMap<String, (usize, usize)>,
+}
 
 /// 作为会话唯一事实源的只追加（Append-Only）JSONL 事件存储。
 pub struct EventStore {
@@ -104,6 +118,37 @@ impl EventStore {
             }
             _ => None,
         })
+    }
+
+    /// 纯函数投影：统计当前活跃会话的轮次、Token 消耗、缓存命中与工具调用成功率。
+    pub fn compute_stats(&self) -> SessionStats {
+        let mut stats = SessionStats::default();
+        for ev in self.active_events() {
+            match ev.kind {
+                EventKind::TurnStarted { .. } => stats.active_turns += 1,
+                EventKind::AssistantMessage { usage, .. } => {
+                    stats.model_steps += 1;
+                    stats.total_prompt_tokens += usage.prompt_tokens;
+                    stats.total_completion_tokens += usage.completion_tokens;
+                    stats.total_cache_hit_tokens += usage.cache_hit_tokens;
+                }
+                EventKind::ToolResult {
+                    tool_name,
+                    is_error,
+                    ..
+                } => {
+                    let entry = stats.tool_counts.entry(tool_name).or_insert((0, 0));
+                    if is_error {
+                        entry.1 += 1;
+                    } else {
+                        entry.0 += 1;
+                    }
+                }
+                EventKind::CompactionPerformed { .. } => stats.compactions += 1,
+                _ => {}
+            }
+        }
+        stats
     }
 
     /// 返回当前事件流中最大的 `turn_id`（全局单调递增，避免分叉后 Turn ID 冲突）。

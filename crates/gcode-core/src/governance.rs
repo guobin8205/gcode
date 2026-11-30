@@ -28,6 +28,7 @@ pub enum ApprovalOutcome {
 /// 权限运行模式：
 /// - `Auto`（默认）：只读工具与工作区文件编辑自动放行（配合 Git 快照 `/undo` 兜底），仅 `shell` / `spawn_agent` 需确认
 /// - `Yolo`：所有工具全部自动放行，零打扰
+/// - `Plan`：只读规划模式，仅允许读取/搜索/联网查文档，禁止所有写文件与命令执行
 /// - `Ask`：严格模式，所有文件修改与命令执行均需确认
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +36,7 @@ pub enum PermissionMode {
     #[default]
     Auto,
     Yolo,
+    Plan,
     Ask,
 }
 
@@ -43,6 +45,7 @@ impl PermissionMode {
         match self {
             PermissionMode::Auto => "auto",
             PermissionMode::Yolo => "yolo",
+            PermissionMode::Plan => "plan",
             PermissionMode::Ask => "ask",
         }
     }
@@ -50,7 +53,8 @@ impl PermissionMode {
     pub fn cycle(self) -> Self {
         match self {
             PermissionMode::Auto => PermissionMode::Yolo,
-            PermissionMode::Yolo => PermissionMode::Ask,
+            PermissionMode::Yolo => PermissionMode::Plan,
+            PermissionMode::Plan => PermissionMode::Ask,
             PermissionMode::Ask => PermissionMode::Auto,
         }
     }
@@ -59,6 +63,7 @@ impl PermissionMode {
         match s.trim().to_lowercase().as_str() {
             "auto" => Some(PermissionMode::Auto),
             "yolo" => Some(PermissionMode::Yolo),
+            "plan" | "readonly" => Some(PermissionMode::Plan),
             "ask" | "strict" => Some(PermissionMode::Ask),
             _ => None,
         }
@@ -116,23 +121,38 @@ impl PermissionPolicy {
         if mode == PermissionMode::Yolo {
             return PermissionDecision::Allow;
         }
+        let is_readonly = matches!(
+            tool_name,
+            "read_file" | "grep" | "glob" | "list_dir" | "web_fetch" | "todo"
+        );
+        if mode == PermissionMode::Plan {
+            return if is_readonly {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny
+            };
+        }
         if let Ok(allowed) = self.session_allowed.lock()
             && allowed.contains(tool_name)
         {
             return PermissionDecision::Allow;
         }
         match mode {
-            PermissionMode::Auto => match tool_name {
-                "read_file" | "grep" | "glob" | "todo" | "edit_file" | "write_file" => {
+            PermissionMode::Auto => {
+                if is_readonly || matches!(tool_name, "edit_file" | "write_file" | "bg_task") {
                     PermissionDecision::Allow
+                } else {
+                    PermissionDecision::Ask
                 }
-                _ => PermissionDecision::Ask,
-            },
-            PermissionMode::Ask => match tool_name {
-                "read_file" | "grep" | "glob" | "todo" => PermissionDecision::Allow,
-                _ => PermissionDecision::Ask,
-            },
-            PermissionMode::Yolo => PermissionDecision::Allow,
+            }
+            PermissionMode::Ask => {
+                if is_readonly {
+                    PermissionDecision::Allow
+                } else {
+                    PermissionDecision::Ask
+                }
+            }
+            PermissionMode::Yolo | PermissionMode::Plan => unreachable!(),
         }
     }
 

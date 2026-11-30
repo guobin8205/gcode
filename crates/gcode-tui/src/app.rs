@@ -59,7 +59,9 @@ const SLASH_COMMANDS: &[SlashCommandDef] = &[
     SlashCommandDef { cmd: "/turns", args_hint: "", desc: "查看活跃历史轮次与快照状态", needs_arg: false },
     SlashCommandDef { cmd: "/fork", args_hint: "<轮次号>", desc: "回滚至指定轮次执行前", needs_arg: true },
     SlashCommandDef { cmd: "/yolo", args_hint: "", desc: "切换为全自动免确认模式", needs_arg: false },
-    SlashCommandDef { cmd: "/mode", args_hint: "<auto|yolo|ask>", desc: "切换权限模式", needs_arg: true },
+    SlashCommandDef { cmd: "/plan", args_hint: "", desc: "切换为只读规划模式（禁止改文件/跑命令）", needs_arg: false },
+    SlashCommandDef { cmd: "/mode", args_hint: "<auto|yolo|plan|ask>", desc: "切换权限模式", needs_arg: true },
+    SlashCommandDef { cmd: "/stats", args_hint: "", desc: "查看当前会话 Token、缓存与工具统计", needs_arg: false },
     SlashCommandDef { cmd: "/copy", args_hint: "[all]", desc: "复制最后回复（或全部记录）到剪贴板", needs_arg: false },
     SlashCommandDef { cmd: "/tools", args_hint: "", desc: "展开/折叠工具调用明细 (Ctrl+O)", needs_arg: false },
     SlashCommandDef { cmd: "/thinking", args_hint: "", desc: "展开/折叠思考过程 (Tab)", needs_arg: false },
@@ -297,6 +299,7 @@ enum WorkerTask {
         target_turn_id: u64,
     },
     ListTurns,
+    ShowStats,
 }
 
 /// 启动完整的 Ratatui 交互式终端界面，并与 `AgentRuntime` 异步联动。
@@ -456,6 +459,58 @@ pub async fn run_tui_with_runtime(
                         lines.join("\n")
                     };
                     let _ = runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
+                    let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
+                        event: gcode_protocol::SessionEvent {
+                            seq: 0,
+                            timestamp: chrono::Utc::now(),
+                            turn_id: 0,
+                            step_id: None,
+                            ignorable: true,
+                            kind: EventKind::TurnFinished { aborted: false },
+                        },
+                    });
+                }
+                WorkerTask::ShowStats => {
+                    let s = runtime.store.compute_stats();
+                    let hit_pct = if s.total_prompt_tokens > 0 {
+                        (s.total_cache_hit_tokens * 100) / s.total_prompt_tokens
+                    } else {
+                        0
+                    };
+                    let total_tools: usize = s.tool_counts.values().map(|(ok, err)| ok + err).sum();
+                    let ok_tools: usize = s.tool_counts.values().map(|(ok, _)| *ok).sum();
+                    let mut lines = vec![
+                        "── 当前会话统计 (/stats) ──".to_string(),
+                        format!(
+                            "  活跃轮次: {} | 模型推理步数: {} | 压缩次数: {}",
+                            s.active_turns, s.model_steps, s.compactions
+                        ),
+                        format!(
+                            "  累计输入: {} tokens | 累计输出: {} tokens | 缓存命中: {} ({hit_pct}%)",
+                            s.total_prompt_tokens, s.total_completion_tokens, s.total_cache_hit_tokens
+                        ),
+                    ];
+                    if total_tools > 0 {
+                        let ok_pct = (ok_tools * 100) / total_tools;
+                        lines.push(format!(
+                            "  工具调用: 共 {total_tools} 次（成功 {ok_tools}，成功率 {ok_pct}%）"
+                        ));
+                        let detail: Vec<String> = s
+                            .tool_counts
+                            .iter()
+                            .map(|(name, (ok, err))| {
+                                if *err > 0 {
+                                    format!("{name}({ok}✓/{err}✗)")
+                                } else {
+                                    format!("{name}({ok}✓)")
+                                }
+                            })
+                            .collect();
+                        lines.push(format!("  明细: {}", detail.join(", ")));
+                    }
+                    let _ = runtime_notif_tx.send(ServerNotification::StatusMessage {
+                        message: lines.join("\n"),
+                    });
                     let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
                         event: gcode_protocol::SessionEvent {
                             seq: 0,
@@ -806,7 +861,7 @@ pub async fn run_tui_with_runtime(
                     state.permission_mode = next;
                     policy.set_mode(next);
                     state.entries.push(TranscriptEntry::SystemInfo(format!(
-                        "已实时切换权限模式 → {}（auto=编辑免问 / yolo=全自动 / ask=严格询问）",
+                        "已实时切换权限模式 → {}（auto=编辑免问 / yolo=全自动 / plan=只读规划 / ask=严格询问）",
                         next.label()
                     )));
                     state.auto_scroll = true;
@@ -1079,6 +1134,15 @@ pub async fn run_tui_with_runtime(
                             state.auto_scroll = true;
                             continue;
                         }
+                        "/plan" => {
+                            state.permission_mode = PermissionMode::Plan;
+                            policy.set_mode(PermissionMode::Plan);
+                            state.entries.push(TranscriptEntry::SystemInfo(
+                                "已实时切换权限模式 → plan（只读规划模式：禁止修改文件与执行命令，确认方案后按 Shift+Tab 切回 auto/yolo）".to_string(),
+                            ));
+                            state.auto_scroll = true;
+                            continue;
+                        }
                         cmd if cmd.starts_with("/mode ") => {
                             let arg = cmd.split_whitespace().nth(1).unwrap_or("");
                             if let Some(m) = PermissionMode::parse(arg) {
@@ -1090,7 +1154,7 @@ pub async fn run_tui_with_runtime(
                                 )));
                             } else {
                                 state.entries.push(TranscriptEntry::SystemInfo(
-                                    "用法: /mode auto | yolo | ask".to_string(),
+                                    "用法: /mode auto | yolo | plan | ask".to_string(),
                                 ));
                             }
                             state.auto_scroll = true;
@@ -1156,6 +1220,12 @@ pub async fn run_tui_with_runtime(
                             state.pending_tasks += 1;
                             state.auto_scroll = true;
                             let _ = task_tx.send(WorkerTask::ListTurns);
+                        }
+                        "/stats" => {
+                            cancel_queue.push_back(CancellationToken::new());
+                            state.pending_tasks += 1;
+                            state.auto_scroll = true;
+                            let _ = task_tx.send(WorkerTask::ShowStats);
                         }
                         cmd if cmd.starts_with("/fork ") || cmd.starts_with("/rollback ") => {
                             let arg = cmd.split_whitespace().nth(1).unwrap_or("");
@@ -1278,6 +1348,7 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     let mode_color = match state.permission_mode {
         PermissionMode::Yolo => Color::Yellow,
         PermissionMode::Auto => Color::Green,
+        PermissionMode::Plan => Color::Magenta,
         PermissionMode::Ask => Color::Cyan,
     };
 
@@ -1595,12 +1666,27 @@ fn summarize_tool_call(tc: &ToolCall) -> String {
                 _ => path.to_string(),
             }
         }
-        "edit_file" | "write_file" => tc
+        "edit_file" | "write_file" | "list_dir" => tc
             .arguments
             .get("path")
             .and_then(|v| v.as_str())
-            .unwrap_or("?")
+            .unwrap_or(".")
             .to_string(),
+        "web_fetch" => tc
+            .arguments
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(|u| truncate_chars(u, 64))
+            .unwrap_or_default(),
+        "bg_task" => {
+            let act = tc.arguments.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            let tid = tc.arguments.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+            if tid.is_empty() {
+                act.to_string()
+            } else {
+                format!("{act} {tid}")
+            }
+        }
         "grep" => {
             let pat = tc.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
             format!("\"{}\"", truncate_chars(pat, 48))

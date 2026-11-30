@@ -349,6 +349,15 @@ impl AgentRuntime {
     ) -> (String, bool) {
         match self.policy.evaluate(&call.name) {
             PermissionDecision::Deny => {
+                if self.policy.mode() == crate::governance::PermissionMode::Plan {
+                    return (
+                        format!(
+                            "当前处于 plan 只读规划模式，禁止执行写入/命令工具 `{}`；请先完成调研并输出完整修改方案，待用户确认后切换为 auto/yolo 模式再实施。",
+                            call.name
+                        ),
+                        true,
+                    );
+                }
                 return (format!("权限策略拒绝执行工具 {}", call.name), true);
             }
             PermissionDecision::Ask => {
@@ -415,6 +424,9 @@ impl AgentRuntime {
             content.push('\n');
             content.push_str(&hook_note);
         }
+
+        // 工具输出过长时自动落盘至 `.gcode/outputs/<call_id>.log`，保留首尾摘要与文件路径指针（Overflow-to-File）
+        let content = spool_large_tool_output(&self.workspace_root, &call.id, content);
 
         (content, is_error)
     }
@@ -749,13 +761,70 @@ fn parse_anchor_line(anchor: &str) -> Option<usize> {
     anchor.split(':').next()?.trim().parse::<usize>().ok()
 }
 
+/// 工具输出超过此字符数时自动落盘到 `.gcode/outputs/`，上下文仅保留首尾摘要与文件路径。
+const TOOL_OUTPUT_OVERFLOW_CHARS: usize = 12_000;
+const TOOL_OUTPUT_PREVIEW_EDGE_CHARS: usize = 3_000;
+
+fn spool_large_tool_output(workspace_root: &Path, call_id: &str, content: String) -> String {
+    let char_count = content.chars().count();
+    if char_count <= TOOL_OUTPUT_OVERFLOW_CHARS {
+        return content;
+    }
+
+    let safe_id: String = call_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let file_name = if safe_id.is_empty() {
+        format!("out_{}.log", chrono::Utc::now().timestamp_millis())
+    } else {
+        format!("{safe_id}.log")
+    };
+    let rel_path = format!(".gcode/outputs/{file_name}");
+    let abs_path = workspace_root.join(".gcode").join("outputs").join(&file_name);
+
+    let saved = abs_path
+        .parent()
+        .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
+        && std::fs::write(&abs_path, &content).is_ok();
+
+    let line_count = content.lines().count();
+    let head: String = content.chars().take(TOOL_OUTPUT_PREVIEW_EDGE_CHARS).collect();
+    let tail: String = content
+        .chars()
+        .rev()
+        .take(TOOL_OUTPUT_PREVIEW_EDGE_CHARS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    if saved {
+        format!(
+            "{head}\n\n... [输出过长已自动落盘：共 {char_count} 字符 / {line_count} 行，完整输出已保存至 `{rel_path}`，可用 `read_file` 或 `grep` 按需查阅] ...\n\n{tail}"
+        )
+    } else {
+        format!(
+            "{head}\n\n... [输出过长已截断：共 {char_count} 字符 / {line_count} 行] ...\n\n{tail}"
+        )
+    }
+}
+
 /// 提取简洁的单行工具动作描述，用于 UI 实时状态指示器。
 fn summarize_tool_action(tool_name: &str, args: &serde_json::Value) -> String {
     let raw = match tool_name {
         "shell" => args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
-        "read_file" | "edit_file" | "write_file" => {
-            args.get("path").and_then(|v| v.as_str()).unwrap_or("")
+        "read_file" | "edit_file" | "write_file" | "list_dir" => {
+            args.get("path").and_then(|v| v.as_str()).unwrap_or(".")
         }
+        "web_fetch" => args.get("url").and_then(|v| v.as_str()).unwrap_or(""),
         "grep" | "glob" => args.get("pattern").and_then(|v| v.as_str()).unwrap_or(""),
         "spawn_agent" => args.get("task").and_then(|v| v.as_str()).unwrap_or(""),
         _ => "",
@@ -1057,6 +1126,24 @@ mod tests {
         assert!(!dir.join("demo.txt").exists());
         assert_eq!(std::fs::read_to_string(dir.join("base.txt")).unwrap(), "original\n");
         assert!(runtime.store.project_messages().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overflow_tool_output_spools_to_file_with_pointer() {
+        let dir = std::env::temp_dir().join(format!("gcode_spool_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let huge = format!("HEAD_MARKER\n{}\nTAIL_MARKER", "x".repeat(15_000));
+        let res = spool_large_tool_output(&dir, "call_42", huge.clone());
+        assert!(res.contains("HEAD_MARKER"));
+        assert!(res.contains("TAIL_MARKER"));
+        assert!(res.contains(".gcode/outputs/call_42.log"));
+
+        let on_disk = std::fs::read_to_string(dir.join(".gcode/outputs/call_42.log")).unwrap();
+        assert_eq!(on_disk, huge);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
