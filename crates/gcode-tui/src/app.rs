@@ -79,7 +79,8 @@ const SLASH_COMMANDS: &[SlashCommandDef] = &[
     SlashCommandDef { cmd: "/mcp", args_hint: "", desc: "查看已挂载的 MCP Server 与工具列表", needs_arg: false },
     SlashCommandDef { cmd: "/stats", args_hint: "", desc: "查看当前会话 Token、缓存与工具统计", needs_arg: false },
     SlashCommandDef { cmd: "/copy", args_hint: "[all]", desc: "复制最后回复（或全部记录）到剪贴板", needs_arg: false },
-    SlashCommandDef { cmd: "/tools", args_hint: "", desc: "列出当前已加载的所有可用工具（Ctrl+O 展开历史明细）", needs_arg: false },
+    SlashCommandDef { cmd: "/tools", args_hint: "", desc: "列出当前已加载的所有可用工具", needs_arg: false },
+    SlashCommandDef { cmd: "/expand", args_hint: "", desc: "展开/折叠历史工具调用与输出明细 (Ctrl+O / F3)", needs_arg: false },
     SlashCommandDef { cmd: "/thinking", args_hint: "", desc: "展开/折叠思考过程 (Tab)", needs_arg: false },
     SlashCommandDef { cmd: "/mouse", args_hint: "", desc: "开关鼠标捕获 (F2)", needs_arg: false },
     SlashCommandDef { cmd: "/clear", args_hint: "", desc: "清空当前屏幕显示", needs_arg: false },
@@ -138,6 +139,8 @@ struct TuiState {
     last_frame_buf: Option<ratatui::buffer::Buffer>,
     /// 鼠标左键拖拽选区 `(起点(x,y), 终点(x,y))`。
     selection: Option<((u16, u16), (u16, u16))>,
+    /// 短暂状态提示（显示在对话区标题栏，2.5 秒自动消失，不污染对话记录）。
+    toast: Option<(String, Instant)>,
     turn_counter: u64,
 }
 
@@ -195,6 +198,7 @@ impl TuiState {
             transcript_inner: Rect::default(),
             last_frame_buf: None,
             selection: None,
+            toast: None,
             turn_counter,
         }
     }
@@ -879,17 +883,19 @@ pub async fn run_tui_with_runtime(
                                     start,
                                     end,
                                 );
-                                if !selected.trim().is_empty() {
+                                let trimmed_sel = selected.trim();
+                                // 过滤误触单击抖动（至少选中 2 个非空白字符才复制），且通过标题栏短提示反馈，不污染对话流
+                                if trimmed_sel.chars().count() >= 2 {
                                     match copy_to_clipboard(&selected) {
-                                        Ok(()) => state.entries.push(TranscriptEntry::SystemInfo(
-                                            format!(
-                                                "已复制选中内容到剪贴板（{} 字）。",
-                                                selected.chars().count()
-                                            ),
-                                        )),
-                                        Err(e) => state.entries.push(TranscriptEntry::SystemInfo(
-                                            format!("复制选中内容失败: {e}"),
-                                        )),
+                                        Ok(()) => {
+                                            state.toast = Some((
+                                                format!("已复制 {} 字", selected.chars().count()),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            state.toast = Some((format!("复制失败: {e}"), Instant::now()));
+                                        }
                                     }
                                 }
                             }
@@ -978,7 +984,18 @@ pub async fn run_tui_with_runtime(
                         }
                         state.pending_approval = None;
                     }
-                    KeyCode::BackTab => {
+                    KeyCode::F(3) => {
+                    state.show_tools = !state.show_tools;
+                    state.toast = Some((
+                        if state.show_tools {
+                            "工具明细: 已展开".to_string()
+                        } else {
+                            "工具明细: 已折叠".to_string()
+                        },
+                        Instant::now(),
+                    ));
+                }
+                KeyCode::BackTab => {
                         let next = state.permission_mode.cycle();
                         state.permission_mode = next;
                         policy.set_mode(next);
@@ -1058,6 +1075,17 @@ pub async fn run_tui_with_runtime(
                     }
                     state.auto_scroll = true;
                 }
+                KeyCode::F(3) => {
+                    state.show_tools = !state.show_tools;
+                    state.toast = Some((
+                        if state.show_tools {
+                            "工具明细: 已展开".to_string()
+                        } else {
+                            "工具明细: 已折叠".to_string()
+                        },
+                        Instant::now(),
+                    ));
+                }
                 KeyCode::BackTab => {
                     let next = state.permission_mode.cycle();
                     state.permission_mode = next;
@@ -1136,8 +1164,16 @@ pub async fn run_tui_with_runtime(
                 KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.input.clear_to_end();
                 }
-                KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('o' | 'O') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.show_tools = !state.show_tools;
+                    state.toast = Some((
+                        if state.show_tools {
+                            "工具明细: 已展开".to_string()
+                        } else {
+                            "工具明细: 已折叠".to_string()
+                        },
+                        Instant::now(),
+                    ));
                 }
                 KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.input.history_prev();
@@ -1274,6 +1310,18 @@ pub async fn run_tui_with_runtime(
                             state.pending_tasks += 1;
                             state.auto_scroll = true;
                             let _ = task_tx.send(WorkerTask::ListTools);
+                            continue;
+                        }
+                        "/expand" => {
+                            state.show_tools = !state.show_tools;
+                            state.toast = Some((
+                                if state.show_tools {
+                                    "工具明细: 已展开".to_string()
+                                } else {
+                                    "工具明细: 已折叠".to_string()
+                                },
+                                Instant::now(),
+                            ));
                             continue;
                         }
                         "/copy" | "/copy all" => {
@@ -1751,8 +1799,18 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         height: chunks[1].height.saturating_sub(2),
     };
 
+    let active_toast = state
+        .toast
+        .as_ref()
+        .filter(|(_, ts)| ts.elapsed() < Duration::from_millis(2500))
+        .map(|(msg, _)| msg.as_str());
+    let transcript_title = match active_toast {
+        Some(msg) => format!(" 对话轨迹 │ {msg} "),
+        None => " 对话轨迹 ".to_string(),
+    };
+
     let transcript = Paragraph::new(lines)
-        .block(Block::default().title(" 对话轨迹 ").borders(Borders::ALL))
+        .block(Block::default().title(transcript_title).borders(Borders::ALL))
         .wrap(Wrap { trim: false })
         .scroll((state.scroll_offset, 0));
     frame.render_widget(transcript, chunks[1]);
