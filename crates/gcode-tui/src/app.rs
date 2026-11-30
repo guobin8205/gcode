@@ -1242,11 +1242,22 @@ pub async fn run_tui_with_runtime(
                         }
                         "/tools" => {
                             state.show_tools = !state.show_tools;
-                            state.entries.push(TranscriptEntry::SystemInfo(format!(
-                                "工具调用明细：{}（当前连续超过 3 项的工具块将随之{}）。",
-                                if state.show_tools { "已全部展开" } else { "已智能折叠" },
-                                if state.show_tools { "展开" } else { "收拢" }
-                            )));
+                            let foldable_groups = count_foldable_tool_groups(&state.entries);
+                            let msg = if foldable_groups == 0 {
+                                format!(
+                                    "工具调用明细：{}（当前会话暂无超过 3 项被折叠的工具块）。",
+                                    if state.show_tools { "已设为全部展开" } else { "已设为智能折叠" }
+                                )
+                            } else if state.show_tools {
+                                format!(
+                                    "工具调用明细：已展开全部 {foldable_groups} 处历史工具块（位于对应回复上方，向上滚动查看；按 Ctrl+O 可原地切换）。"
+                                )
+                            } else {
+                                format!(
+                                    "工具调用明细：已重新折叠 {foldable_groups} 处历史工具块（每块保留显示最近 3 项）。"
+                                )
+                            };
+                            state.entries.push(TranscriptEntry::SystemInfo(msg));
                             state.auto_scroll = true;
                             continue;
                         }
@@ -2039,6 +2050,37 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// 统计当前对话记录中有多少个包含超过 3 项工具调用的可折叠执行块。
+fn count_foldable_tool_groups(entries: &[TranscriptEntry]) -> usize {
+    let mut groups = 0usize;
+    let mut i = 0;
+    while i < entries.len() {
+        if matches!(
+            entries[i],
+            TranscriptEntry::Thinking(_) | TranscriptEntry::ToolResult { .. }
+        ) {
+            let mut tools = 0usize;
+            while i < entries.len()
+                && matches!(
+                    entries[i],
+                    TranscriptEntry::Thinking(_) | TranscriptEntry::ToolResult { .. }
+                )
+            {
+                if matches!(entries[i], TranscriptEntry::ToolResult { .. }) {
+                    tools += 1;
+                }
+                i += 1;
+            }
+            if tools > 3 {
+                groups += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    groups
 }
 
 /// 渲染一段连续的思考与工具执行轨迹：
