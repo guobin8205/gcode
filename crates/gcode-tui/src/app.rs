@@ -1703,9 +1703,11 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     let inner_width = chunks[1].width.saturating_sub(2).max(1) as usize;
     let total_visual_lines: usize = lines
         .iter()
-        .map(|l| l.width().max(1).div_ceil(inner_width))
+        .map(|l| count_wrapped_lines(l, inner_width))
         .sum();
-    let max_scroll = (total_visual_lines.min(u16::MAX as usize) as u16).saturating_sub(view_height);
+    // 额外预留 1 行呼吸余量，防止极端中英边界折行导致最底行被裁切在视口外
+    let max_scroll = (total_visual_lines.saturating_add(1).min(u16::MAX as usize) as u16)
+        .saturating_sub(view_height);
 
     if state.auto_scroll {
         state.scroll_offset = max_scroll;
@@ -1892,6 +1894,79 @@ fn format_compact_tokens(tokens: usize) -> String {
     } else {
         tokens.to_string()
     }
+}
+
+/// 精确估算单行在 Ratatui `Wrap { trim: false }`（按词折行）下的实际视觉行数，
+/// 解决长单词/文件路径提前换行导致 `max_scroll` 偏小、最底行被裁切不可见的问题。
+fn count_wrapped_lines(line: &Line<'_>, max_width: usize) -> usize {
+    if max_width == 0 {
+        return 1;
+    }
+    let full: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    if full.is_empty() {
+        return 1;
+    }
+
+    let mut rows = 1usize;
+    let mut cur_w = 0usize;
+    let mut chars = full.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            let w = Line::raw(ch.to_string()).width().max(1);
+            if cur_w + w > max_width {
+                rows += 1;
+                cur_w = w;
+            } else {
+                cur_w += w;
+            }
+            continue;
+        }
+
+        // 收集连续非空白词（中文等非 ASCII 字符可单字折行，ASCII 连续词按整词折行）
+        if !ch.is_ascii() {
+            chars.next();
+            let w = Line::raw(ch.to_string()).width().max(1);
+            if cur_w > 0 && cur_w + w > max_width {
+                rows += 1;
+                cur_w = w;
+            } else {
+                cur_w += w;
+            }
+            continue;
+        }
+
+        let mut word = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() || !c.is_ascii() {
+                break;
+            }
+            word.push(c);
+            chars.next();
+        }
+        let word_w = Line::raw(word.as_str()).width();
+        if cur_w == 0 {
+            if word_w > max_width {
+                rows += (word_w - 1) / max_width;
+                cur_w = ((word_w - 1) % max_width) + 1;
+            } else {
+                cur_w = word_w;
+            }
+        } else if cur_w + word_w <= max_width {
+            cur_w += word_w;
+        } else {
+            rows += 1;
+            if word_w > max_width {
+                rows += (word_w - 1) / max_width;
+                cur_w = ((word_w - 1) % max_width) + 1;
+            } else {
+                cur_w = word_w;
+            }
+        }
+    }
+
+    rows
 }
 
 /// 将 `ToolCall` 参数格式化为简洁可读的单行动作摘要（如 shell 命令、文件路径、搜索词）。
@@ -2337,5 +2412,15 @@ mod tests {
         assert!(co.iter().any(|c| c.cmd == "/copy"));
         assert!(match_slash_commands("/mode auto").is_empty());
         assert!(match_slash_commands("hello").is_empty());
+    }
+
+    #[test]
+    fn wrapped_line_count_accounts_for_word_wrap() {
+        // 宽 20：前面 12 格 + 空格 + 15 格长单词 → 按词折行应占 2 行（而非仅按总宽 28/20=2，再试临界值）
+        let line = Line::raw("prefix123456 very_long_token_abc");
+        assert_eq!(count_wrapped_lines(&line, 20), 2);
+        // 临界：宽 16，总宽 18，但 10 格 + 空格 + 10 格必须折成 2 行
+        let line2 = Line::raw("1234567890 abcdefghij");
+        assert_eq!(count_wrapped_lines(&line2, 16), 2);
     }
 }
