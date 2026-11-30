@@ -1005,10 +1005,21 @@ pub async fn run_tui_with_runtime(
                         }
                         "/thinking" => {
                             state.show_thinking = !state.show_thinking;
+                            state.entries.push(TranscriptEntry::SystemInfo(format!(
+                                "思考过程显示：{}。",
+                                if state.show_thinking { "已展开" } else { "已折叠" }
+                            )));
+                            state.auto_scroll = true;
                             continue;
                         }
                         "/tools" => {
                             state.show_tools = !state.show_tools;
+                            state.entries.push(TranscriptEntry::SystemInfo(format!(
+                                "工具调用明细：{}（当前连续超过 3 项的工具块将随之{}）。",
+                                if state.show_tools { "已全部展开" } else { "已智能折叠" },
+                                if state.show_tools { "展开" } else { "收拢" }
+                            )));
+                            state.auto_scroll = true;
                             continue;
                         }
                         "/copy" | "/copy all" => {
