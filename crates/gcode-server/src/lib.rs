@@ -19,7 +19,7 @@ use gcode_core::{
 use gcode_models::{
     ApiProtocol, ModelProfile, ProviderConfig, ReasoningEffort, TomlProfile, build_provider,
     delete_global_profile, infer_model_family, list_available_profiles, load_gcode_config,
-    load_global_gcode_config, resolve_profile, upsert_global_profile,
+    load_global_gcode_config, resolve_profile, resolve_provider_model, upsert_global_profile,
 };
 use gcode_protocol::{EventKind, ServerNotification, SessionEvent, TokenUsage};
 use gcode_tools::default_core_registry;
@@ -90,6 +90,7 @@ pub struct PendingQuestionDto {
 pub struct ProfileItemDto {
     pub name: String,
     pub model_id: String,
+    pub models: Vec<String>,
     pub base_url: String,
     pub protocol: String,
     pub has_api_key: bool,
@@ -138,6 +139,7 @@ enum ServerTask {
     },
     SwitchModel {
         profile: String,
+        model_id: Option<String>,
     },
     SwitchSession {
         session_id: String,
@@ -376,8 +378,12 @@ pub async fn start_server(
                     refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id).await;
                     emit_turn_finished(&worker_notif_tx);
                 }
-                ServerTask::SwitchModel { profile } => {
-                    match resolve_profile(&runtime.workspace_root, &profile) {
+                ServerTask::SwitchModel { profile, model_id } => {
+                    match resolve_provider_model(
+                        &runtime.workspace_root,
+                        &profile,
+                        model_id.as_deref(),
+                    ) {
                         Ok(cfg) => {
                             let new_id = cfg.model_id.clone();
                             runtime.switch_model(&cfg, &worker_notif_tx);
@@ -388,7 +394,7 @@ pub async fn start_server(
                                 snap.current_profile = cur_profile.clone();
                             }
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                                message: format!("已切换模型 → {new_id}（profile: {profile}）"),
+                                message: format!("已切换模型 → {profile} / {new_id}"),
                             });
                         }
                         Err(e) => {
@@ -860,15 +866,18 @@ async fn post_question(
 #[derive(Deserialize)]
 struct ModelReq {
     profile: String,
+    #[serde(default)]
+    model_id: Option<String>,
 }
 
 async fn post_model(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ModelReq>,
 ) -> impl IntoResponse {
-    let _ = state
-        .task_tx
-        .send(ServerTask::SwitchModel { profile: req.profile });
+    let _ = state.task_tx.send(ServerTask::SwitchModel {
+        profile: req.profile,
+        model_id: req.model_id.filter(|s| !s.trim().is_empty()),
+    });
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -917,7 +926,10 @@ async fn post_reasoning(
 #[derive(Deserialize)]
 struct UpsertProfileReq {
     name: String,
+    #[serde(default)]
     model_id: String,
+    #[serde(default)]
+    models: Vec<String>,
     base_url: String,
     #[serde(default)]
     api_key: Option<String>,
@@ -936,12 +948,32 @@ async fn post_upsert_profile(
     Json(req): Json<UpsertProfileReq>,
 ) -> impl IntoResponse {
     let name = req.name.trim().to_string();
-    let model = req.model_id.trim().to_string();
     let base_url = req.base_url.trim().to_string();
-    if name.is_empty() || model.is_empty() || base_url.is_empty() {
+
+    // 整理去重后的模型列表（支持单填 model_id 或多填 models）
+    let mut cleaned_models: Vec<String> = Vec::new();
+    for m in req.models {
+        let t = m.trim().to_string();
+        if !t.is_empty() && !cleaned_models.iter().any(|x| x == &t) {
+            cleaned_models.push(t);
+        }
+    }
+    let primary_model = if !req.model_id.trim().is_empty() {
+        let m = req.model_id.trim().to_string();
+        if !cleaned_models.iter().any(|x| x == &m) {
+            cleaned_models.insert(0, m.clone());
+        }
+        m
+    } else if let Some(first) = cleaned_models.first() {
+        first.clone()
+    } else {
+        String::new()
+    };
+
+    if name.is_empty() || primary_model.is_empty() || base_url.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "配置名称、模型 ID 和 Base URL 均不能为空" })),
+            Json(serde_json::json!({ "error": "提供商名称、至少一个模型 ID 和 Base URL 均不能为空" })),
         );
     }
 
@@ -949,7 +981,8 @@ async fn post_upsert_profile(
         base_url,
         api_key: req.api_key.filter(|s| !s.trim().is_empty()),
         api_key_env: req.api_key_env.filter(|s| !s.trim().is_empty()),
-        model,
+        model: primary_model.clone(),
+        models: cleaned_models,
         protocol: req.protocol.filter(|s| !s.trim().is_empty()),
     };
 
@@ -960,7 +993,7 @@ async fn post_upsert_profile(
         );
     }
 
-    // 刷新快照中的模型列表
+    // 刷新快照中的提供商与模型列表
     {
         let mut snap = state.snapshot.write().await;
         let ws = PathBuf::from(&snap.workspace);
@@ -972,6 +1005,7 @@ async fn post_upsert_profile(
     if req.switch_now {
         let _ = state.task_tx.send(ServerTask::SwitchModel {
             profile: name.clone(),
+            model_id: Some(primary_model),
         });
     }
 
@@ -1437,6 +1471,7 @@ async fn refresh_sessions_in_snapshot(
 
 fn collect_profile_items(workspace: &Path) -> (Vec<String>, Vec<ProfileItemDto>) {
     let global_cfg = load_global_gcode_config();
+    let merged_cfg = load_gcode_config(workspace);
     let available = list_available_profiles(workspace);
     let items = available
         .iter()
@@ -1449,22 +1484,40 @@ fn collect_profile_items(workspace: &Path) -> (Vec<String>, Vec<ProfileItemDto>)
             } else {
                 "claude_settings"
             };
+            let extra_models: Vec<String> = if let Some(tp) = merged_cfg.profiles.get(name) {
+                tp.all_models()
+            } else {
+                match name.as_str() {
+                    "deepseek" => vec!["deepseek-reasoner".into(), "deepseek-chat".into()],
+                    "zhipu" | "glm" => vec!["glm-5.4".into(), "glm-5".into()],
+                    "kimi" => vec!["kimi-k2".into()],
+                    _ => Vec::new(),
+                }
+            };
             match resolve_profile(workspace, name) {
-                Ok(c) => ProfileItemDto {
-                    name: name.clone(),
-                    model_id: c.model_id,
-                    base_url: c.base_url,
-                    protocol: match c.protocol {
-                        ApiProtocol::Anthropic => "anthropic".to_string(),
-                        ApiProtocol::OpenAiCompatible => "openai".to_string(),
-                    },
-                    has_api_key: !c.api_key.trim().is_empty(),
-                    source: source.to_string(),
-                    editable,
-                },
+                Ok(c) => {
+                    let mut models = extra_models;
+                    if !c.model_id.is_empty() && !models.iter().any(|m| m == &c.model_id) {
+                        models.insert(0, c.model_id.clone());
+                    }
+                    ProfileItemDto {
+                        name: name.clone(),
+                        model_id: c.model_id,
+                        models,
+                        base_url: c.base_url,
+                        protocol: match c.protocol {
+                            ApiProtocol::Anthropic => "anthropic".to_string(),
+                            ApiProtocol::OpenAiCompatible => "openai".to_string(),
+                        },
+                        has_api_key: !c.api_key.trim().is_empty(),
+                        source: source.to_string(),
+                        editable,
+                    }
+                }
                 Err(_) => ProfileItemDto {
                     name: name.clone(),
-                    model_id: String::new(),
+                    model_id: extra_models.first().cloned().unwrap_or_default(),
+                    models: extra_models,
                     base_url: String::new(),
                     protocol: "openai".to_string(),
                     has_api_key: false,

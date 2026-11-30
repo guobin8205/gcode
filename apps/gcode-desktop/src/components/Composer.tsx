@@ -29,7 +29,7 @@ interface ComposerProps {
   profileItems: ProfileItemDto[];
   permissionMode: string;
   reasoningEffort: string;
-  onSwitchModel: (profile: string) => void;
+  onSwitchModel: (profile: string, modelId?: string) => void;
   onSwitchMode: (mode: string) => void;
   onSwitchReasoning: (effort: string) => void;
   onSend: (prompt: string, interrupt?: boolean) => void;
@@ -242,16 +242,21 @@ export const Composer: React.FC<ComposerProps> = ({
           >
             {/* 左侧：模型 / 思考深度 / 权限模式（与 Codex / Cursor / Claude 保持一致） */}
             <div className="flex flex-wrap items-center gap-1">
-              {/* 1. 模型选择器（展示具体模型名 + Profile） */}
+              {/* 1. 模型选择器（两层分组：提供商 -> 具体模型） */}
               <div className="relative">
                 <button
                   onClick={() =>
                     setOpenMenu((v) => (v === "model" ? null : "model"))
                   }
                   className="flex h-8 items-center gap-1.5 rounded-md px-2 text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  title={`当前模型: ${modelId}${currentProfile ? ` (${currentProfile})` : ""}`}
+                  title={`当前模型: ${currentProfile ? `${currentProfile} / ` : ""}${modelId}`}
                 >
                   <Cpu className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  {currentProfile && (
+                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs font-mono text-[var(--text-muted)]">
+                      {currentProfile}
+                    </span>
+                  )}
                   <span className="max-w-[180px] truncate font-medium text-[var(--text-primary)]">
                     {modelId}
                   </span>
@@ -259,37 +264,51 @@ export const Composer: React.FC<ComposerProps> = ({
                 </button>
 
                 {openMenu === "model" && (
-                  <div className="absolute left-0 bottom-full z-50 mb-1.5 w-72 max-h-80 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
-                    <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">
-                      选择模型
-                    </div>
-                    {profileItems.map((item) => {
-                      const active = item.name === currentProfile;
+                  <div className="absolute left-0 bottom-full z-50 mb-1.5 w-80 max-h-96 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl space-y-1.5">
+                    {profileItems.map((provider) => {
+                      const models =
+                        provider.models && provider.models.length > 0
+                          ? provider.models
+                          : [provider.model_id || provider.name];
                       return (
-                        <button
-                          key={item.name}
-                          onClick={() => {
-                            onSwitchModel(item.name);
-                            setOpenMenu(null);
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition ${
-                            active
-                              ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                          }`}
+                        <div
+                          key={provider.name}
+                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)]/40 p-1"
                         >
-                          <div className="min-w-0">
-                            <div className="truncate text-sm font-medium text-[var(--text-primary)]">
-                              {item.model_id || item.name}
-                            </div>
-                            <div className="truncate text-xs text-[var(--text-muted)] font-mono">
-                              {item.name}
-                            </div>
+                          <div className="flex items-center justify-between px-2 py-1 text-xs text-[var(--text-muted)]">
+                            <span className="font-mono font-semibold text-[var(--text-secondary)]">
+                              {provider.name}
+                            </span>
+                            <span className="text-[11px]">
+                              {provider.protocol || "openai"}
+                            </span>
                           </div>
-                          {active && (
-                            <Check className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
-                          )}
-                        </button>
+                          <div className="space-y-0.5">
+                            {models.map((m) => {
+                              const active =
+                                provider.name === currentProfile && m === modelId;
+                              return (
+                                <button
+                                  key={`${provider.name}::${m}`}
+                                  onClick={() => {
+                                    onSwitchModel(provider.name, m);
+                                    setOpenMenu(null);
+                                  }}
+                                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-sm transition ${
+                                    active
+                                      ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
+                                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                                  }`}
+                                >
+                                  <span className="truncate">{m}</span>
+                                  {active && (
+                                    <Check className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                       );
                     })}
                   </div>

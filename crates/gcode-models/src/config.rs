@@ -213,9 +213,30 @@ pub struct TomlProfile {
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(default)]
     pub model: String,
+    /// 该提供商下可用的模型列表（两层架构：Provider -> Models）；若为空则自动回退到 `model`。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+}
+
+impl TomlProfile {
+    /// 返回该提供商去重后的全部可用模型列表。
+    pub fn all_models(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.model.trim().is_empty() {
+            out.push(self.model.trim().to_string());
+        }
+        for m in &self.models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
 }
 
 /// `gcode` 独立配置文件结构（支持 `~/.gcode/config.toml` 全局 + `<workspace>/.gcode/config.toml` 项目级覆盖）。
@@ -353,6 +374,20 @@ pub fn delete_global_profile(name: &str) -> Result<bool, ConfigError> {
         save_global_gcode_config(&cfg)?;
     }
     Ok(removed)
+}
+
+/// 解析指定提供商配置，并可选覆写该提供商下的具体模型 ID（支持两层 Provider -> Model 机制）。
+pub fn resolve_provider_model(
+    workspace_root: &Path,
+    provider_name: &str,
+    model_override: Option<&str>,
+) -> Result<ProviderConfig, ConfigError> {
+    let mut cfg = resolve_profile(workspace_root, provider_name)?;
+    if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.model_id = m.to_string();
+        cfg.family = infer_model_family(&cfg.model_id, &cfg.base_url);
+    }
+    Ok(cfg)
 }
 
 /// 加载并合并 `~/.gcode/config.toml`（全局）与 `<workspace>/.gcode/config.toml`（项目级覆盖）。

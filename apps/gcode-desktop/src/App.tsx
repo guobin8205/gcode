@@ -459,8 +459,8 @@ export default function App() {
           }
           permissionMode={state.permission_mode}
           reasoningEffort={state.reasoning_effort || "medium"}
-          onSwitchModel={(p) => {
-            void switchModel(p).then(refreshState);
+          onSwitchModel={(p, m) => {
+            void switchModel(p, m).then(refreshState);
           }}
           onSwitchMode={(m) => {
             void switchPermissionMode(m).then(refreshState);
@@ -498,8 +498,8 @@ export default function App() {
         prefs={prefs}
         onClose={() => setSettingsOpen(false)}
         onUpdatePrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
-        onSwitchModel={(p) => {
-          void switchModel(p).then(refreshState);
+        onSwitchModel={(p, m) => {
+          void switchModel(p, m).then(refreshState);
         }}
         onSwitchMode={(m) => {
           void switchPermissionMode(m).then(refreshState);

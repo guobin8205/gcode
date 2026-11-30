@@ -107,8 +107,8 @@ export const submitApproval = (
 export const submitQuestion = (call_id: string, choice: string | null) =>
   postJson("/api/question", { call_id, choice });
 
-export const switchModel = (profile: string) =>
-  postJson("/api/settings/model", { profile });
+export const switchModel = (profile: string, model_id?: string) =>
+  postJson("/api/settings/model", model_id ? { profile, model_id } : { profile });
 
 export const switchPermissionMode = (mode: string) =>
   postJson("/api/settings/mode", { mode });
@@ -118,7 +118,8 @@ export const switchReasoningEffort = (effort: string) =>
 
 export interface SaveProfilePayload {
   name: string;
-  model_id: string;
+  model_id?: string;
+  models?: string[];
   base_url: string;
   api_key?: string;
   api_key_env?: string;
