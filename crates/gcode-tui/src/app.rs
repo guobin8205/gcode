@@ -117,6 +117,8 @@ struct TuiState {
     mouse_capture: bool,
     /// 当前对话区内容矩形（不含四周边框），用于精准划选与自动剥离边框。
     transcript_inner: Rect,
+    /// 最近一帧渲染后的完整屏幕缓冲区快照（Ratatui `draw()` 结束后会 swap 并清空 `current_buffer`，因此必须保存快照供选区提取）。
+    last_frame_buf: Option<ratatui::buffer::Buffer>,
     /// 鼠标左键拖拽选区 `(起点(x,y), 终点(x,y))`。
     selection: Option<((u16, u16), (u16, u16))>,
     turn_counter: u64,
@@ -173,6 +175,7 @@ impl TuiState {
             permission_mode,
             mouse_capture: true,
             transcript_inner: Rect::default(),
+            last_frame_buf: None,
             selection: None,
             turn_counter,
         }
@@ -715,23 +718,32 @@ pub async fn run_tui_with_runtime(
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some((start, end)) = state.selection.take()
-                            && start != end
-                        {
-                            let selected = extract_selected_text(
-                                terminal.current_buffer_mut(),
-                                state.transcript_inner,
-                                start,
-                                end,
+                        if let Some((start, _)) = state.selection.take() {
+                            let end = (
+                                clamp_x(mouse.column, state.transcript_inner),
+                                clamp_y(mouse.row, state.transcript_inner),
                             );
-                            if !selected.trim().is_empty() {
-                                match copy_to_clipboard(&selected) {
-                                    Ok(()) => state.entries.push(TranscriptEntry::SystemInfo(
-                                        format!("已复制选中内容到剪贴板（{} 字）。", selected.chars().count()),
-                                    )),
-                                    Err(e) => state.entries.push(TranscriptEntry::SystemInfo(
-                                        format!("复制选中内容失败: {e}"),
-                                    )),
+                            if start != end
+                                && let Some(buf) = &state.last_frame_buf
+                            {
+                                let selected = extract_selected_text(
+                                    buf,
+                                    state.transcript_inner,
+                                    start,
+                                    end,
+                                );
+                                if !selected.trim().is_empty() {
+                                    match copy_to_clipboard(&selected) {
+                                        Ok(()) => state.entries.push(TranscriptEntry::SystemInfo(
+                                            format!(
+                                                "已复制选中内容到剪贴板（{} 字）。",
+                                                selected.chars().count()
+                                            ),
+                                        )),
+                                        Err(e) => state.entries.push(TranscriptEntry::SystemInfo(
+                                            format!("复制选中内容失败: {e}"),
+                                        )),
+                                    }
                                 }
                             }
                         }
@@ -1521,6 +1533,9 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         .wrap(Wrap { trim: false })
         .scroll((state.scroll_offset, 0));
     frame.render_widget(transcript, chunks[1]);
+
+    // 保存未加选区高亮前的纯净帧缓冲区，供鼠标松开时提取选中文字
+    state.last_frame_buf = Some(frame.buffer_mut().clone());
 
     // 实时高亮鼠标左键拖拽选区
     if let Some((start, end)) = state.selection
