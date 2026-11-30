@@ -11,7 +11,21 @@ import {
   Sun,
   Moon,
 } from "lucide-react";
-import type { AppStateSnapshot, UiPreferences } from "../types";
+import type { AppStateSnapshot, ThemeId, UiPreferences } from "../types";
+
+const THEME_PRESETS: {
+  id: ThemeId;
+  name: string;
+  desc: string;
+  swatches: [string, string, string];
+}[] = [
+  { id: "obsidian", name: "Codex 曜石黑", desc: "纯中性深炭黑", swatches: ["#0b0b0d", "#16161a", "#ededef"] },
+  { id: "midnight", name: "Midnight 深蓝", desc: "冷峻深邃蓝灰", swatches: ["#0b1018", "#151d2b", "#e6edf5"] },
+  { id: "graphite", name: "Graphite 暖石墨", desc: "柔和微暖暗灰", swatches: ["#141312", "#211f1d", "#f0ede8"] },
+  { id: "forest", name: "Forest 墨绿", desc: "护眼暗翡翠绿", swatches: ["#0c1210", "#16221d", "#e5efe9"] },
+  { id: "light", name: "Paper 纯净白", desc: "极简清爽浅色", swatches: ["#ffffff", "#f1f1f3", "#141416"] },
+  { id: "warm", name: "Warm 暖纸宣", desc: "米白护眼阅读", swatches: ["#faf8f4", "#ebe6de", "#26221c"] },
+];
 
 export type SettingsTab = "general" | "models" | "permissions" | "tools";
 
@@ -131,37 +145,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="flex-1 overflow-y-auto p-5 space-y-5">
             {tab === "general" && (
               <div className="space-y-3">
-                {/* 界面主题 */}
-                <div className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
-                  <div>
-                    <div className="text-xs font-semibold text-[var(--text-primary)]">
-                      界面主题
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                      切换 Codex 深邃炭黑或清爽浅色模式
-                    </div>
+                {/* 主题外观（6 套 Codex 精选配色） */}
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    主题外观
                   </div>
-                  <div className="flex gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] p-0.5">
-                    <button
-                      onClick={() => onUpdatePrefs({ theme: "dark" })}
-                      className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs ${
-                        prefs.theme === "dark"
-                          ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                          : "text-[var(--text-muted)]"
-                      }`}
-                    >
-                      <Moon className="h-3.5 w-3.5" /> 深色
-                    </button>
-                    <button
-                      onClick={() => onUpdatePrefs({ theme: "light" })}
-                      className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs ${
-                        prefs.theme === "light"
-                          ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                          : "text-[var(--text-muted)]"
-                      }`}
-                    >
-                      <Sun className="h-3.5 w-3.5" /> 浅色
-                    </button>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    选择适合当前光线与编码习惯的桌面配色
+                  </div>
+                  <div className="mt-3 grid grid-cols-3 gap-2">
+                    {THEME_PRESETS.map((t) => {
+                      const active = prefs.theme === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          onClick={() => onUpdatePrefs({ theme: t.id })}
+                          className={`flex flex-col rounded-lg border p-2.5 text-left transition ${
+                            active
+                              ? "border-[var(--text-primary)] bg-[var(--bg-hover)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-primary)] hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5">
+                            {t.swatches.map((color, idx) => (
+                              <span
+                                key={idx}
+                                className="h-3.5 w-3.5 rounded-full border border-white/15"
+                                style={{ backgroundColor: color }}
+                              />
+                            ))}
+                          </div>
+                          <div className="mt-2 text-xs font-semibold text-[var(--text-primary)]">
+                            {t.name}
+                          </div>
+                          <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+                            {t.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 

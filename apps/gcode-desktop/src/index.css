@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
-:root {
+:root,
+html.theme-obsidian {
   --bg-primary: #0b0b0d;
   --bg-sidebar: #111114;
   --bg-elevated: #16161a;
@@ -15,7 +16,52 @@
   --code-bg: #111115;
 }
 
-html.light {
+html.theme-midnight {
+  --bg-primary: #0b1018;
+  --bg-sidebar: #101622;
+  --bg-elevated: #151d2b;
+  --bg-surface: #1b2536;
+  --bg-hover: #222e42;
+  --border-subtle: rgba(180, 205, 245, 0.08);
+  --border-strong: rgba(180, 205, 245, 0.15);
+  --text-primary: #e6edf5;
+  --text-secondary: #93a4bc;
+  --text-muted: #61738c;
+  --user-bubble: #151e2e;
+  --code-bg: #0e1420;
+}
+
+html.theme-graphite {
+  --bg-primary: #141312;
+  --bg-sidebar: #1a1917;
+  --bg-elevated: #211f1d;
+  --bg-surface: #282522;
+  --bg-hover: #302d29;
+  --border-subtle: rgba(245, 238, 228, 0.075);
+  --border-strong: rgba(245, 238, 228, 0.14);
+  --text-primary: #f0ede8;
+  --text-secondary: #a8a196;
+  --text-muted: #736d64;
+  --user-bubble: #201e1c;
+  --code-bg: #171614;
+}
+
+html.theme-forest {
+  --bg-primary: #0c1210;
+  --bg-sidebar: #111a16;
+  --bg-elevated: #16221d;
+  --bg-surface: #1c2b24;
+  --bg-hover: #23352d;
+  --border-subtle: rgba(190, 235, 210, 0.08);
+  --border-strong: rgba(190, 235, 210, 0.15);
+  --text-primary: #e5efe9;
+  --text-secondary: #93aba0;
+  --text-muted: #5f766b;
+  --user-bubble: #15211c;
+  --code-bg: #0f1714;
+}
+
+html.theme-light {
   --bg-primary: #ffffff;
   --bg-sidebar: #f6f6f7;
   --bg-elevated: #f1f1f3;
@@ -28,6 +74,21 @@ html.light {
   --text-muted: #71717a;
   --user-bubble: #f3f3f5;
   --code-bg: #f6f6f8;
+}
+
+html.theme-warm {
+  --bg-primary: #faf8f4;
+  --bg-sidebar: #f2efe9;
+  --bg-elevated: #ebe6de;
+  --bg-surface: #e4ded4;
+  --bg-hover: #ddd6cb;
+  --border-subtle: rgba(45, 36, 24, 0.085);
+  --border-strong: rgba(45, 36, 24, 0.15);
+  --text-primary: #26221c;
+  --text-secondary: #5c5449;
+  --text-muted: #857b6e;
+  --user-bubble: #f0ece4;
+  --code-bg: #f3efe8;
 }
 
 * {

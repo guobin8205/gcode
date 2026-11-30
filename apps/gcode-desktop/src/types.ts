@@ -136,8 +136,16 @@ export type ServerNotification =
   | { type: "session_rebuilt"; events: SessionEvent[] }
   | { type: "model_switched"; model_id: string };
 
+export type ThemeId =
+  | "obsidian"
+  | "midnight"
+  | "graphite"
+  | "forest"
+  | "light"
+  | "warm";
+
 export interface UiPreferences {
-  theme: "dark" | "light";
+  theme: ThemeId;
   /** 界面全局缩放百分比（85 ~ 140，默认 100） */
   uiScale: number;
   /** 对话正文字号（px，默认 14） */

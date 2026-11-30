@@ -30,7 +30,7 @@ function detectRecommendedScale(): number {
 }
 
 const DEFAULT_PREFS: UiPreferences = {
-  theme: "dark",
+  theme: "obsidian",
   uiScale: detectRecommendedScale(),
   fontSize: 14,
   codeFontSize: 13,
@@ -40,10 +40,25 @@ const DEFAULT_PREFS: UiPreferences = {
   defaultExpandThinking: false,
 };
 
+const ALL_THEME_CLASSES = [
+  "dark",
+  "light",
+  "theme-obsidian",
+  "theme-midnight",
+  "theme-graphite",
+  "theme-forest",
+  "theme-light",
+  "theme-warm",
+];
+
 function loadPrefs(): UiPreferences {
   try {
     const raw = localStorage.getItem("gcode_desktop_prefs");
-    if (raw) return { ...DEFAULT_PREFS, ...JSON.parse(raw) };
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed.theme === "dark") parsed.theme = "obsidian";
+      return { ...DEFAULT_PREFS, ...parsed };
+    }
   } catch {
     // ignore
   }
@@ -77,8 +92,13 @@ export default function App() {
   // 主题、界面缩放比例与字号 CSS 变量实时同步
   useEffect(() => {
     const html = document.documentElement;
-    html.classList.remove("dark", "light");
-    html.classList.add(prefs.theme);
+    html.classList.remove(...ALL_THEME_CLASSES);
+    html.classList.add(`theme-${prefs.theme}`);
+    if (prefs.theme === "light" || prefs.theme === "warm") {
+      html.classList.add("light");
+    } else {
+      html.classList.add("dark");
+    }
     const rootPx = (16 * prefs.uiScale) / 100;
     const scaleFactor = prefs.uiScale / 100;
     html.style.setProperty("--root-font-size", `${rootPx.toFixed(2)}px`);
