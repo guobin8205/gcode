@@ -130,8 +130,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="flex-1 overflow-y-auto p-5 space-y-5">
             {tab === "general" && (
-              <>
-                <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+              <div className="space-y-3">
+                {/* 界面主题 */}
+                <div className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
                   <div>
                     <div className="text-xs font-semibold text-[var(--text-primary)]">
                       界面主题
@@ -140,10 +141,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       切换 Codex 深邃炭黑或清爽浅色模式
                     </div>
                   </div>
-                  <div className="flex gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)] p-0.5">
+                  <div className="flex gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] p-0.5">
                     <button
                       onClick={() => onUpdatePrefs({ theme: "dark" })}
-                      className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
+                      className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs ${
                         prefs.theme === "dark"
                           ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
                           : "text-[var(--text-muted)]"
@@ -153,7 +154,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                     <button
                       onClick={() => onUpdatePrefs({ theme: "light" })}
-                      className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
+                      className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs ${
                         prefs.theme === "light"
                           ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
                           : "text-[var(--text-muted)]"
@@ -164,7 +165,149 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                {/* 全局界面缩放（高分屏适配 + 快捷键 Ctrl +/-/0） */}
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">
+                        界面缩放比例 (UI Scale)
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        适配 2K / 4K 高分屏，随时可用 Ctrl + / Ctrl - / Ctrl 0 快捷缩放
+                      </div>
+                    </div>
+                    <span className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                      {prefs.uiScale}%
+                    </span>
+                  </div>
+                  <div className="mt-2.5 flex items-center gap-2">
+                    {[90, 100, 110, 120, 130].map((val) => (
+                      <button
+                        key={val}
+                        onClick={() => onUpdatePrefs({ uiScale: val })}
+                        className={`flex-1 rounded-md border py-1 text-xs font-medium tabular-nums transition ${
+                          prefs.uiScale === val
+                            ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                        }`}
+                      >
+                        {val}%
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 对话正文字号 & 代码字号 */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[var(--text-primary)]">对话正文字号</span>
+                      <span className="font-mono text-[var(--text-secondary)] tabular-nums">
+                        {prefs.fontSize}px
+                      </span>
+                    </div>
+                    <div className="mt-2 flex gap-1">
+                      {[13, 14, 15, 16, 18].map((sz) => (
+                        <button
+                          key={sz}
+                          onClick={() => onUpdatePrefs({ fontSize: sz })}
+                          className={`flex-1 rounded border py-1 text-[11px] tabular-nums transition ${
+                            prefs.fontSize === sz
+                              ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {sz}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[var(--text-primary)]">代码与工具字号</span>
+                      <span className="font-mono text-[var(--text-secondary)] tabular-nums">
+                        {prefs.codeFontSize}px
+                      </span>
+                    </div>
+                    <div className="mt-2 flex gap-1">
+                      {[12, 13, 14, 15].map((sz) => (
+                        <button
+                          key={sz}
+                          onClick={() => onUpdatePrefs({ codeFontSize: sz })}
+                          className={`flex-1 rounded border py-1 text-[11px] tabular-nums transition ${
+                            prefs.codeFontSize === sz
+                              ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {sz}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 内容区宽度 & 发送快捷键 */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      对话区宽度
+                    </div>
+                    <div className="mt-2 flex gap-1">
+                      {(
+                        [
+                          { id: "standard", label: "标准" },
+                          { id: "wide", label: "宽屏" },
+                          { id: "full", label: "全宽" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          onClick={() => onUpdatePrefs({ contentWidth: opt.id })}
+                          className={`flex-1 rounded border py-1 text-[11px] transition ${
+                            prefs.contentWidth === opt.id
+                              ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      发送快捷键
+                    </div>
+                    <div className="mt-2 flex gap-1">
+                      <button
+                        onClick={() => onUpdatePrefs({ sendOnEnter: true })}
+                        className={`flex-1 rounded border py-1 text-[11px] transition ${
+                          prefs.sendOnEnter
+                            ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-muted)]"
+                        }`}
+                      >
+                        Enter
+                      </button>
+                      <button
+                        onClick={() => onUpdatePrefs({ sendOnEnter: false })}
+                        className={`flex-1 rounded border py-1 text-[11px] transition ${
+                          !prefs.sendOnEnter
+                            ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-muted)]"
+                        }`}
+                      >
+                        Ctrl+Enter
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 默认展开偏好 */}
+                <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
                   <div>
                     <div className="text-xs font-semibold text-[var(--text-primary)]">
                       默认展开所有工具调用输出
@@ -179,17 +322,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) =>
                       onUpdatePrefs({ defaultExpandTools: e.target.checked })
                     }
-                    className="h-4 w-4 accent-blue-600"
+                    className="h-4 w-4 accent-neutral-200"
                   />
                 </label>
 
-                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
                   <div>
                     <div className="text-xs font-semibold text-[var(--text-primary)]">
                       默认展开思考过程 (Reasoning)
                     </div>
                     <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                      关闭时思考链以折叠卡片显示，单击即可原地展开
+                      关闭时思考链以折叠条显示，单击即可原地展开
                     </div>
                   </div>
                   <input
@@ -198,10 +341,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) =>
                       onUpdatePrefs({ defaultExpandThinking: e.target.checked })
                     }
-                    className="h-4 w-4 accent-blue-600"
+                    className="h-4 w-4 accent-neutral-200"
                   />
                 </label>
-              </>
+              </div>
             )}
 
             {tab === "models" && (

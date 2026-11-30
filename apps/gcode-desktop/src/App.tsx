@@ -22,8 +22,20 @@ import { Composer } from "./components/Composer";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import type { AppStateSnapshot, ServerNotification, UiPreferences } from "./types";
 
+function detectRecommendedScale(): number {
+  if (typeof window === "undefined") return 100;
+  // 高分屏（如 2K/4K 逻辑像素宽 >= 2000）默认自动放大至 110%，提升舒适度
+  if (window.screen.width >= 2200) return 110;
+  return 100;
+}
+
 const DEFAULT_PREFS: UiPreferences = {
   theme: "dark",
+  uiScale: detectRecommendedScale(),
+  fontSize: 14,
+  codeFontSize: 13,
+  contentWidth: "standard",
+  sendOnEnter: true,
   defaultExpandTools: false,
   defaultExpandThinking: false,
 };
@@ -62,11 +74,22 @@ export default function App() {
     }, 3000);
   }, []);
 
-  // 主题同步
+  // 主题、界面缩放比例与字号 CSS 变量实时同步
   useEffect(() => {
     const html = document.documentElement;
     html.classList.remove("dark", "light");
     html.classList.add(prefs.theme);
+    const rootPx = (16 * prefs.uiScale) / 100;
+    const scaleFactor = prefs.uiScale / 100;
+    html.style.setProperty("--root-font-size", `${rootPx.toFixed(2)}px`);
+    html.style.setProperty(
+      "--chat-font-size",
+      `${(prefs.fontSize * scaleFactor).toFixed(2)}px`
+    );
+    html.style.setProperty(
+      "--code-font-size",
+      `${(prefs.codeFontSize * scaleFactor).toFixed(2)}px`
+    );
     try {
       localStorage.setItem("gcode_desktop_prefs", JSON.stringify(prefs));
     } catch {
@@ -95,6 +118,26 @@ export default function App() {
       } else if (mod && e.key.toLowerCase() === "n") {
         e.preventDefault();
         void createNewSession().then(refreshState);
+      } else if (mod && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        setPrefs((prev) => {
+          const next = Math.min(140, prev.uiScale + 10);
+          showToast(`界面缩放: ${next}%`);
+          return { ...prev, uiScale: next };
+        });
+      } else if (mod && e.key === "-") {
+        e.preventDefault();
+        setPrefs((prev) => {
+          const next = Math.max(85, prev.uiScale - 10);
+          showToast(`界面缩放: ${next}%`);
+          return { ...prev, uiScale: next };
+        });
+      } else if (mod && e.key === "0") {
+        e.preventDefault();
+        setPrefs((prev) => {
+          showToast("界面缩放已重置为 100%");
+          return { ...prev, uiScale: 100 };
+        });
       } else if (e.key === "Escape" && settingsOpen) {
         setSettingsOpen(false);
       }
@@ -339,6 +382,8 @@ export default function App() {
           queuedCount={state.queued_count}
           pendingApproval={state.pending_approval}
           pendingQuestion={state.pending_question}
+          contentWidth={prefs.contentWidth}
+          sendOnEnter={prefs.sendOnEnter}
           onSend={(p, interrupt) => {
             void handleSend(p, interrupt);
           }}

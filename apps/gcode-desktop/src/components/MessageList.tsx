@@ -259,7 +259,7 @@ const ToolGroupRow: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = (
                     <CopyButton text={item.output} />
                   </div>
                   <pre
-                    className={`max-h-60 overflow-auto pr-7 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all ${
+                    className={`code-text max-h-60 overflow-auto pr-7 font-mono whitespace-pre-wrap break-all ${
                       item.isError ? "text-red-300" : "text-[var(--text-secondary)]"
                     }`}
                   >
@@ -326,9 +326,16 @@ export const MessageList: React.FC<MessageListProps> = ({
     );
   }
 
+  const containerWidthClass =
+    prefs.contentWidth === "full"
+      ? "max-w-none"
+      : prefs.contentWidth === "wide"
+        ? "max-w-5xl"
+        : "max-w-3xl";
+
   return (
     <div className="flex-1 overflow-y-auto px-6 py-5 select-text">
-      <div className="mx-auto max-w-3xl space-y-4">
+      <div className={`mx-auto ${containerWidthClass} space-y-4`}>
         {blocks.map((block) => {
           // Codex 风格：用户消息统一左对齐中性暗块，不再使用蓝色右对齐聊天气泡
           if (block.kind === "user") {
@@ -338,7 +345,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                 className="group rounded-lg border border-[var(--border-subtle)] bg-[var(--user-bubble)] px-3.5 py-2.5"
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-[var(--text-primary)]">
+                  <div className="chat-user-text whitespace-pre-wrap text-[var(--text-primary)]">
                     {block.text}
                   </div>
                   <div className="flex shrink-0 items-center gap-1 opacity-0 transition group-hover:opacity-100 select-none">
@@ -419,7 +426,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                           <span className="font-mono">{lang || "text"}</span>
                           <CopyButton text={codeText} />
                         </div>
-                        <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-relaxed">
+                        <pre className="code-text overflow-x-auto p-3 font-mono">
                           <code>{codeText}</code>
                         </pre>
                       </div>

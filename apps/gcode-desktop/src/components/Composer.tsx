@@ -7,6 +7,8 @@ interface ComposerProps {
   queuedCount: number;
   pendingApproval: PendingApprovalDto | null;
   pendingQuestion: PendingQuestionDto | null;
+  contentWidth: "standard" | "wide" | "full";
+  sendOnEnter: boolean;
   onSend: (prompt: string, interrupt?: boolean) => void;
   onAbort: () => void;
   onApprove: (callId: string, decision: "allow_once" | "allow_session" | "deny") => void;
@@ -18,6 +20,8 @@ export const Composer: React.FC<ComposerProps> = ({
   queuedCount,
   pendingApproval,
   pendingQuestion,
+  contentWidth,
+  sendOnEnter,
   onSend,
   onAbort,
   onApprove,
@@ -37,9 +41,15 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    const mod = e.ctrlKey || e.metaKey;
+    if (sendOnEnter) {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        handleSubmit(mod);
+      }
+    } else if (e.key === "Enter" && mod) {
       e.preventDefault();
-      handleSubmit(e.ctrlKey || e.metaKey);
+      handleSubmit(e.shiftKey);
     }
   };
 
@@ -50,9 +60,16 @@ export const Composer: React.FC<ComposerProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   };
 
+  const widthClass =
+    contentWidth === "full"
+      ? "max-w-none"
+      : contentWidth === "wide"
+        ? "max-w-5xl"
+        : "max-w-3xl";
+
   return (
     <div className="shrink-0 px-6 pt-2 pb-4">
-      <div className="mx-auto max-w-3xl space-y-2.5">
+      <div className={`mx-auto ${widthClass} space-y-2.5`}>
         {/* 红绿 Diff 权限审批面板 */}
         {pendingApproval && (
           <div className="rounded-xl border border-amber-500/35 bg-[var(--bg-elevated)] p-3 shadow-lg">
@@ -138,16 +155,18 @@ export const Composer: React.FC<ComposerProps> = ({
             placeholder={
               isRunning
                 ? "执行中… Enter 加入队列，Ctrl+Enter 立即打断"
-                : "输入任务指令… (Enter 发送，Shift+Enter 换行)"
+                : sendOnEnter
+                  ? "输入任务指令… (Enter 发送，Shift+Enter 换行)"
+                  : "输入任务指令… (Ctrl+Enter 发送，Enter 换行)"
             }
-            className="max-h-44 w-full resize-none bg-transparent py-1 text-[13.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none select-text"
+            className="chat-user-text max-h-44 w-full resize-none bg-transparent py-1 text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none select-text"
           />
 
           <div className="mt-1 flex items-center justify-between select-none">
             <div className="text-[11px] text-[var(--text-muted)]">
               {isRunning
                 ? `运行中${queuedCount > 0 ? ` · 队列 ${queuedCount}` : ""}`
-                : "Ctrl+N 新线程 · Ctrl+B 侧边栏 · Ctrl+, 设置"}
+                : "Ctrl+N 新线程 · Ctrl+B 侧边栏 · Ctrl+/- 缩放 · Ctrl+, 设置"}
             </div>
 
             <div className="flex items-center gap-1.5">

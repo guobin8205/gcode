@@ -138,6 +138,16 @@ export type ServerNotification =
 
 export interface UiPreferences {
   theme: "dark" | "light";
+  /** 界面全局缩放百分比（85 ~ 140，默认 100） */
+  uiScale: number;
+  /** 对话正文字号（px，默认 14） */
+  fontSize: number;
+  /** 代码与工具输出字号（px，默认 13） */
+  codeFontSize: number;
+  /** 对话内容区最大宽度 */
+  contentWidth: "standard" | "wide" | "full";
+  /** 发送快捷键模式：true 为 Enter 发送，false 为 Ctrl+Enter 发送 */
+  sendOnEnter: boolean;
   defaultExpandTools: boolean;
   defaultExpandThinking: boolean;
 }
