@@ -11,6 +11,7 @@ import {
   fetchAppState,
   forkTurn,
   openSession,
+  pickWorkspaceFolder,
   pinSession,
   removeProject,
   renameSession,
@@ -25,6 +26,7 @@ import {
   switchWorkspace,
   undoLastTurn,
 } from "./api";
+import { TitleMenuBar } from "./components/TitleMenuBar";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { MessageList } from "./components/MessageList";
@@ -330,8 +332,75 @@ export default function App() {
     );
   }
 
+  const currentSessionMeta = state.sessions.find(
+    (s) => s.session_id === state.current_session_id
+  );
+  const currentSessionTitle =
+    currentSessionMeta?.title || currentSessionMeta?.preview || "新对话";
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-primary)]">
+    <div className="flex h-screen w-screen flex-col overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-primary)]">
+      {/* 顶部全局菜单栏（文件/编辑/视图/会话 + 最小化/最大化/关闭） */}
+      <TitleMenuBar
+        onNewSession={() => {
+          void createNewSession(state.workspace).then(refreshState);
+        }}
+        onOpenFolder={() => {
+          void pickWorkspaceFolder().then((picked) => {
+            if (picked) void switchWorkspace(picked).then(refreshState);
+          });
+        }}
+        onOpenSettings={(tab = "general") => {
+          setSettingsTab(tab);
+          setSettingsOpen(true);
+        }}
+        onUndo={() => {
+          void undoLastTurn();
+        }}
+        onCompact={() => {
+          void compactContext();
+        }}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onZoomIn={() => {
+          setPrefs((prev) => {
+            const next = Math.min(175, prev.uiScale + 10);
+            showToast(`界面缩放: ${next}%`);
+            return { ...prev, uiScale: next };
+          });
+        }}
+        onZoomOut={() => {
+          setPrefs((prev) => {
+            const next = Math.max(80, prev.uiScale - 10);
+            showToast(`界面缩放: ${next}%`);
+            return { ...prev, uiScale: next };
+          });
+        }}
+        onZoomReset={() => {
+          setPrefs((prev) => {
+            showToast("界面缩放已重置为 100%");
+            return { ...prev, uiScale: 100 };
+          });
+        }}
+        onCopyTranscript={() => {
+          void exportSessionMarkdown(state.workspace, state.current_session_id).then(
+            ({ markdown }) => {
+              if (markdown) {
+                void navigator.clipboard.writeText(markdown);
+                showToast("已复制完整对话 (Markdown) 到剪贴板");
+              } else {
+                showToast("当前会话暂无对话内容");
+              }
+            }
+          );
+        }}
+        onCopySessionId={() => {
+          void navigator.clipboard.writeText(state.current_session_id);
+          showToast(`已复制会话 ID: ${state.current_session_id}`);
+        }}
+      />
+
+      {/* 下方主工作区：左侧栏 + 右侧内容页 */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
       {sidebarOpen && (
         <>
           <Sidebar
@@ -417,6 +486,7 @@ export default function App() {
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           connected={connected}
           workspaceName={state.workspace_name}
+          sessionTitle={currentSessionTitle}
           contextWindow={state.context_window}
           lastUsage={state.last_usage}
           isRunning={state.is_running}
@@ -483,6 +553,7 @@ export default function App() {
             void submitQuestion(callId, choice);
           }}
         />
+      </div>
       </div>
 
       {toast && (

@@ -227,21 +227,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
       style={{ width }}
       className="flex h-full shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none"
     >
-      {/* 与右侧 TopBar 齐平的 44px 可拖拽顶部栏 */}
-      <div
-        data-tauri-drag-region
-        className="flex h-11 shrink-0 items-center justify-between px-3.5 border-b border-[var(--border-subtle)]"
-      >
-        <div data-tauri-drag-region className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--text-primary)] text-xs font-bold text-[var(--bg-primary)]">
-            G
-          </div>
-          <span className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-            gcode
-          </span>
+      {/* 侧边栏顶部工具栏（与右侧内容页导航栏严格 44px 齐平）：按项目/最近切换 + 添加项目 + 新建对话 */}
+      <div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-2.5">
+        <div className="flex items-center rounded-md bg-[var(--bg-elevated)] p-0.5">
+          <button
+            onClick={() => setView("projects")}
+            className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
+              view === "projects"
+                ? "bg-[var(--bg-hover)] text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            <span>项目</span>
+          </button>
+          <button
+            onClick={() => setView("recent")}
+            className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
+              view === "recent"
+                ? "bg-[var(--bg-hover)] text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+            }`}
+          >
+            <Clock className="h-3.5 w-3.5" />
+            <span>最近</span>
+          </button>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           <button
             onClick={() => void handleAddProject()}
             title="打开 / 添加项目文件夹"
@@ -286,36 +299,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
-      {/* Codex 风格双栏切换：按项目 | 最近 */}
-      <div className="px-2.5 pt-2.5 pb-2">
-        <div className="grid grid-cols-2 rounded-lg bg-[var(--bg-elevated)] p-0.5">
-          <button
-            onClick={() => setView("projects")}
-            className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium transition ${
-              view === "projects"
-                ? "bg-[var(--bg-hover)] text-[var(--text-primary)] shadow-xs"
-                : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
-            }`}
-          >
-            <Layers className="h-3.5 w-3.5" />
-            <span>按项目</span>
-          </button>
-          <button
-            onClick={() => setView("recent")}
-            className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium transition ${
-              view === "recent"
-                ? "bg-[var(--bg-hover)] text-[var(--text-primary)] shadow-xs"
-                : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
-            }`}
-          >
-            <Clock className="h-3.5 w-3.5" />
-            <span>最近</span>
-          </button>
-        </div>
-      </div>
-
       {/* 列表主区 */}
-      <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-1">
+      <div className="flex-1 overflow-y-auto px-2 pt-2 pb-2 space-y-1">
         {view === "projects" ? (
           effectiveProjects.map((proj) => {
             const isCurrentProj = proj.path === workspace;

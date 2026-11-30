@@ -1,11 +1,5 @@
 import React from "react";
-import { PanelLeft, Undo2, Minimize2, Minus, Square, X } from "lucide-react";
-import {
-  isTauriEnv,
-  windowClose,
-  windowMinimize,
-  windowToggleMaximize,
-} from "../api";
+import { PanelLeft, Undo2, Minimize2, ChevronRight } from "lucide-react";
 import type { TokenUsage } from "../types";
 
 interface TopBarProps {
@@ -13,6 +7,7 @@ interface TopBarProps {
   onToggleSidebar: () => void;
   connected: boolean;
   workspaceName: string;
+  sessionTitle: string;
   contextWindow: number;
   lastUsage: TokenUsage;
   isRunning: boolean;
@@ -25,18 +20,19 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
+/** 右侧内容页导航栏（与左侧栏顶部工具栏严格 44px 齐平）：展示项目 / 当前会话面包屑、上下文遥测与快捷操作。 */
 export const TopBar: React.FC<TopBarProps> = ({
   sidebarOpen,
   onToggleSidebar,
   connected,
   workspaceName,
+  sessionTitle,
   contextWindow,
   lastUsage,
   isRunning,
   onCompact,
   onUndo,
 }) => {
-  const inTauri = isTauriEnv();
   const ctxPct = Math.min(
     100,
     Math.round(((lastUsage.prompt_tokens || 0) * 100) / Math.max(1, contextWindow))
@@ -47,42 +43,39 @@ export const TopBar: React.FC<TopBarProps> = ({
       : 0;
 
   return (
-    <header
-      data-tauri-drag-region
-      onDoubleClick={(e) => {
-        if ((e.target as HTMLElement).closest("button")) return;
-        void windowToggleMaximize();
-      }}
-      className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-primary)] pl-2.5 pr-0 select-none"
-    >
-      {/* 左侧：侧边栏切换 + 工作区标题与连接状态 */}
-      <div className="flex items-center gap-2">
+    <header className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-primary)] px-3 select-none">
+      {/* 左侧：侧边栏开关 + 项目 / 会话面包屑导航 */}
+      <div className="flex items-center gap-2 min-w-0">
         <button
           onClick={onToggleSidebar}
           title={sidebarOpen ? "收起侧边栏 (Ctrl+B)" : "展开侧边栏 (Ctrl+B)"}
-          className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <PanelLeft className="h-4 w-4" />
         </button>
 
-        <div data-tauri-drag-region className="flex items-center gap-2 px-1">
+        <div className="flex items-center gap-1.5 min-w-0 text-sm">
           <span
-            className={`h-2 w-2 rounded-full ${
+            className={`h-2 w-2 shrink-0 rounded-full ${
               connected ? "bg-emerald-400" : "bg-amber-400"
             }`}
             title={connected ? "已连接本地引擎" : "正在重连…"}
           />
-          <span className="text-sm font-medium text-[var(--text-primary)] truncate max-w-[240px]">
+          <span className="shrink-0 font-medium text-[var(--text-secondary)]">
             {workspaceName}
+          </span>
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <span
+            className="truncate font-medium text-[var(--text-primary)]"
+            title={sessionTitle}
+          >
+            {sessionTitle}
           </span>
         </div>
       </div>
 
-      {/* 中间可拖拽留白区 */}
-      <div data-tauri-drag-region className="flex-1 h-full" />
-
-      {/* 右侧：上下文遥测 + 快捷操作 + 原生窗口控制按钮 */}
-      <div className="flex items-center gap-1.5">
+      {/* 右侧：上下文遥测 + 快捷操作 */}
+      <div className="flex shrink-0 items-center gap-1.5">
         <div
           className="hidden sm:flex items-center gap-2 px-2 text-xs text-[var(--text-muted)] tabular-nums"
           title={`上下文占用 ${ctxPct}% · 缓存命中率 ${cachePct}%`}
@@ -123,32 +116,6 @@ export const TopBar: React.FC<TopBarProps> = ({
           <Undo2 className="h-3.5 w-3.5" />
           <span className="hidden lg:inline">撤销</span>
         </button>
-
-        {inTauri && (
-          <div className="ml-1 flex h-11 items-center border-l border-[var(--border-subtle)]">
-            <button
-              onClick={() => void windowMinimize()}
-              title="最小化"
-              className="flex h-full w-11 items-center justify-center text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <Minus className="h-4 w-4" />
-            </button>
-            <button
-              onClick={() => void windowToggleMaximize()}
-              title="最大化 / 还原"
-              className="flex h-full w-11 items-center justify-center text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <Square className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={() => void windowClose()}
-              title="关闭"
-              className="flex h-full w-11 items-center justify-center text-[var(--text-secondary)] transition hover:bg-[#c42b1c] hover:text-white"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        )}
       </div>
     </header>
   );
