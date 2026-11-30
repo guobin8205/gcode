@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -206,6 +206,141 @@ pub fn load_claude_profile(profile: &str) -> Result<ProviderConfig, ConfigError>
     Err(ConfigError::UnknownProfile(profile.to_string()))
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TomlProfile {
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    pub model: String,
+    #[serde(default)]
+    pub protocol: Option<String>,
+}
+
+/// `gcode` 独立配置文件结构（支持 `~/.gcode/config.toml` 全局 + `<workspace>/.gcode/config.toml` 项目级覆盖）。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GcodeConfig {
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default)]
+    pub default_mode: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<usize>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, TomlProfile>,
+}
+
+impl GcodeConfig {
+    fn merge_from(&mut self, other: GcodeConfig) {
+        if other.default_profile.is_some() {
+            self.default_profile = other.default_profile;
+        }
+        if other.default_mode.is_some() {
+            self.default_mode = other.default_mode;
+        }
+        if other.context_window.is_some() {
+            self.context_window = other.context_window;
+        }
+        for (k, v) in other.profiles {
+            self.profiles.insert(k, v);
+        }
+    }
+
+    pub fn get_profile(&self, name: &str) -> Option<ProviderConfig> {
+        let p = self.profiles.get(name)?;
+        let api_key = p
+            .api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                p.api_key_env
+                    .as_deref()
+                    .and_then(|env_name| std::env::var(env_name).ok())
+            })
+            .or_else(|| std::env::var("GCODE_API_KEY").ok())
+            .unwrap_or_default();
+        let protocol = match p.protocol.as_deref().map(|s| s.to_lowercase()).as_deref() {
+            Some("anthropic") => ApiProtocol::Anthropic,
+            _ => ApiProtocol::OpenAiCompatible,
+        };
+        let base_url = if protocol == ApiProtocol::OpenAiCompatible {
+            map_anthropic_url_to_openai(&p.base_url)
+        } else {
+            p.base_url.clone()
+        };
+        let family = infer_model_family(&p.model, &base_url);
+        Some(ProviderConfig {
+            base_url,
+            api_key,
+            model_id: p.model.clone(),
+            family,
+            protocol,
+        })
+    }
+}
+
+/// 加载并合并 `~/.gcode/config.toml`（全局）与 `<workspace>/.gcode/config.toml`（项目级覆盖）。
+pub fn load_gcode_config(workspace_root: &Path) -> GcodeConfig {
+    let mut merged = GcodeConfig::default();
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        let global_path = home.join(".gcode").join("config.toml");
+        if let Ok(raw) = std::fs::read_to_string(&global_path)
+            && let Ok(parsed) = toml::from_str::<GcodeConfig>(&raw)
+        {
+            merged.merge_from(parsed);
+        }
+    }
+    let project_path = workspace_root.join(".gcode").join("config.toml");
+    if let Ok(raw) = std::fs::read_to_string(&project_path)
+        && let Ok(parsed) = toml::from_str::<GcodeConfig>(&raw)
+    {
+        merged.merge_from(parsed);
+    }
+    merged
+}
+
+/// 按优先级解析指定 profile：`config.toml` → `~/.claude/settings_<profile>.json` → 内置 profile。
+pub fn resolve_profile(workspace_root: &Path, profile: &str) -> Result<ProviderConfig, ConfigError> {
+    let cfg = load_gcode_config(workspace_root);
+    if let Some(p) = cfg.get_profile(profile) {
+        return Ok(p);
+    }
+    load_claude_profile(profile)
+}
+
+/// 列出当前工作区下所有可用的 profile 名称（汇总 `config.toml`、`~/.claude/settings_*.json` 与内置 profile）。
+pub fn list_available_profiles(workspace_root: &Path) -> Vec<String> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for builtin in ["deepseek", "kimi", "zhipu", "glm"] {
+        names.insert(builtin.to_string());
+    }
+    let cfg = load_gcode_config(workspace_root);
+    for k in cfg.profiles.keys() {
+        names.insert(k.clone());
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        && let Ok(entries) = std::fs::read_dir(home.join(".claude"))
+    {
+        for entry in entries.flatten() {
+            if let Some(fname) = entry.file_name().to_str()
+                && let Some(stem) = fname
+                    .strip_prefix("settings_")
+                    .and_then(|s| s.strip_suffix(".json"))
+                && !stem.is_empty()
+            {
+                names.insert(stem.to_string());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// 根据协议类型构建对应的 `ModelProvider` 实例。
 pub fn build_provider(config: &ProviderConfig) -> Arc<dyn ModelProvider> {
     match config.protocol {
@@ -308,5 +443,38 @@ mod tests {
         // aicoding.dobest.com 应识别为 GLM 家族
         let f = infer_model_family("glm-5.2-local", "https://aicoding.dobest.com");
         assert_eq!(f, ModelFamily::Glm);
+    }
+
+    #[test]
+    fn parses_project_gcode_config_toml_profile() {
+        let dir = std::env::temp_dir().join(format!("gcode_toml_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".gcode")).unwrap();
+        std::fs::write(
+            dir.join(".gcode").join("config.toml"),
+            r#"
+default_profile = "my-custom"
+default_mode = "yolo"
+context_window = 256000
+
+[profiles.my-custom]
+base_url = "https://api.deepseek.com/v1"
+api_key = "sk-test-local"
+model = "deepseek-reasoner"
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_gcode_config(&dir);
+        assert_eq!(cfg.default_profile.as_deref(), Some("my-custom"));
+        assert_eq!(cfg.default_mode.as_deref(), Some("yolo"));
+        assert_eq!(cfg.context_window, Some(256_000));
+
+        let resolved = resolve_profile(&dir, "my-custom").unwrap();
+        assert_eq!(resolved.model_id, "deepseek-reasoner");
+        assert_eq!(resolved.family, ModelFamily::DeepSeek);
+        assert_eq!(resolved.protocol, ApiProtocol::OpenAiCompatible);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

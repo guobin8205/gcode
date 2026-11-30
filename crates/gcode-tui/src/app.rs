@@ -10,7 +10,11 @@ use crossterm::event::{
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use gcode_core::compaction::estimate_text_tokens;
-use gcode_core::{AgentRuntime, ApprovalOutcome, ChannelApprovalHandler, PermissionMode};
+use gcode_core::{
+    AgentRuntime, ApprovalOutcome, ChannelApprovalHandler, ChannelQuestionHandler, EventStore,
+    PermissionMode,
+};
+use gcode_models::{list_available_profiles, resolve_profile};
 use gcode_protocol::{EventKind, ServerNotification, SessionEvent, TokenUsage, ToolCall};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -46,6 +50,14 @@ struct PendingApproval {
     summary: String,
 }
 
+#[derive(Debug, Clone)]
+struct PendingQuestion {
+    call_id: String,
+    question: String,
+    options: Vec<String>,
+    selected: usize,
+}
+
 struct SlashCommandDef {
     cmd: &'static str,
     args_hint: &'static str,
@@ -61,6 +73,10 @@ const SLASH_COMMANDS: &[SlashCommandDef] = &[
     SlashCommandDef { cmd: "/yolo", args_hint: "", desc: "切换为全自动免确认模式", needs_arg: false },
     SlashCommandDef { cmd: "/plan", args_hint: "", desc: "切换为只读规划模式（禁止改文件/跑命令）", needs_arg: false },
     SlashCommandDef { cmd: "/mode", args_hint: "<auto|yolo|plan|ask>", desc: "切换权限模式", needs_arg: true },
+    SlashCommandDef { cmd: "/model", args_hint: "[profile]", desc: "查看可用模型配置或热切换模型", needs_arg: false },
+    SlashCommandDef { cmd: "/sessions", args_hint: "[id]", desc: "查看历史会话列表或热切换会话", needs_arg: false },
+    SlashCommandDef { cmd: "/resume", args_hint: "<id>", desc: "按 ID 热切换到历史会话", needs_arg: true },
+    SlashCommandDef { cmd: "/mcp", args_hint: "", desc: "查看已挂载的 MCP Server 与工具列表", needs_arg: false },
     SlashCommandDef { cmd: "/stats", args_hint: "", desc: "查看当前会话 Token、缓存与工具统计", needs_arg: false },
     SlashCommandDef { cmd: "/copy", args_hint: "[all]", desc: "复制最后回复（或全部记录）到剪贴板", needs_arg: false },
     SlashCommandDef { cmd: "/tools", args_hint: "", desc: "展开/折叠工具调用明细 (Ctrl+O)", needs_arg: false },
@@ -112,6 +128,7 @@ struct TuiState {
     auto_scroll: bool,
     last_usage: TokenUsage,
     pending_approval: Option<PendingApproval>,
+    pending_question: Option<PendingQuestion>,
     permission_mode: PermissionMode,
     /// 是否捕获鼠标用于滚轮滚动与原生左键划选复制。
     mouse_capture: bool,
@@ -172,6 +189,7 @@ impl TuiState {
             auto_scroll: true,
             last_usage,
             pending_approval: None,
+            pending_question: None,
             permission_mode,
             mouse_capture: true,
             transcript_inner: Rect::default(),
@@ -303,12 +321,16 @@ enum WorkerTask {
     },
     ListTurns,
     ShowStats,
+    ModelCmd(Option<String>),
+    SessionsCmd(Option<String>),
+    ShowMcp,
 }
 
 /// 启动完整的 Ratatui 交互式终端界面，并与 `AgentRuntime` 异步联动。
 pub async fn run_tui_with_runtime(
     mut runtime: AgentRuntime,
     approval_broker: Option<Arc<ChannelApprovalHandler>>,
+    question_broker: Option<Arc<ChannelQuestionHandler>>,
     notif_tx: mpsc::UnboundedSender<ServerNotification>,
     mut notif_rx: mpsc::UnboundedReceiver<ServerNotification>,
 ) -> Result<()> {
@@ -525,6 +547,86 @@ pub async fn run_tui_with_runtime(
                         },
                     });
                 }
+                WorkerTask::ModelCmd(target) => {
+                    let msg = match target {
+                        None => {
+                            let profiles = list_available_profiles(&runtime.workspace_root);
+                            format!(
+                                "当前模型: {}\n可用 profile（输入 `/model <名称>` 实时切换）：\n  {}",
+                                runtime.profile.model_id,
+                                profiles.join("  ")
+                            )
+                        }
+                        Some(name) => match resolve_profile(&runtime.workspace_root, &name) {
+                            Ok(cfg) => {
+                                let new_id = cfg.model_id.clone();
+                                runtime.switch_model(&cfg, &runtime_notif_tx);
+                                format!("已热切换模型 → {new_id}（profile: {name}）")
+                            }
+                            Err(e) => format!("切换模型失败: {e}"),
+                        },
+                    };
+                    let _ = runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
+                    let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
+                        event: gcode_protocol::SessionEvent {
+                            seq: 0,
+                            timestamp: chrono::Utc::now(),
+                            turn_id: 0,
+                            step_id: None,
+                            ignorable: true,
+                            kind: EventKind::TurnFinished { aborted: false },
+                        },
+                    });
+                }
+                WorkerTask::SessionsCmd(target) => {
+                    let msg = match target {
+                        None => match EventStore::list_sessions(&runtime.workspace_root) {
+                            Ok(list) if list.is_empty() => "当前工作区暂无历史会话记录。".to_string(),
+                            Ok(list) => {
+                                let mut lines = vec![
+                                    "历史会话列表（输入 `/resume <ID>` 热切换）：".to_string(),
+                                ];
+                                for s in list.into_iter().take(12) {
+                                    lines.push(format!(
+                                        "  {}  ({} 轮)  {}",
+                                        s.session_id, s.turns, s.preview
+                                    ));
+                                }
+                                lines.join("\n")
+                            }
+                            Err(e) => format!("读取会话列表失败: {e}"),
+                        },
+                        Some(sid) => match runtime.switch_session(&sid, &runtime_notif_tx) {
+                            Ok(turns) => format!("已切换至历史会话 `{sid}`（共 {turns} 轮）。"),
+                            Err(e) => format!("切换会话失败: {e}"),
+                        },
+                    };
+                    let _ = runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
+                    let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
+                        event: gcode_protocol::SessionEvent {
+                            seq: 0,
+                            timestamp: chrono::Utc::now(),
+                            turn_id: 0,
+                            step_id: None,
+                            ignorable: true,
+                            kind: EventKind::TurnFinished { aborted: false },
+                        },
+                    });
+                }
+                WorkerTask::ShowMcp => {
+                    let msg = runtime.mcp_manager.format_status();
+                    let _ = runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
+                    let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
+                        event: gcode_protocol::SessionEvent {
+                            seq: 0,
+                            timestamp: chrono::Utc::now(),
+                            turn_id: 0,
+                            step_id: None,
+                            ignorable: true,
+                            kind: EventKind::TurnFinished { aborted: false },
+                        },
+                    });
+                }
             }
         }
     });
@@ -595,6 +697,22 @@ pub async fn run_tui_with_runtime(
                         tool_name,
                         summary,
                     });
+                }
+                ServerNotification::QuestionRequired {
+                    call_id,
+                    question,
+                    options,
+                } => {
+                    state.set_activity("等待用户选择方案…");
+                    state.pending_question = Some(PendingQuestion {
+                        call_id,
+                        question,
+                        options,
+                        selected: 0,
+                    });
+                }
+                ServerNotification::ModelSwitched { model_id } => {
+                    state.model_id = model_id;
                 }
                 ServerNotification::StatusMessage { message } => {
                     for line in message.lines() {
@@ -766,6 +884,49 @@ pub async fn run_tui_with_runtime(
                     c.cancel();
                 }
                 break Ok(());
+            }
+
+            if let Some(mut q) = state.pending_question.clone() {
+                match key.code {
+                    KeyCode::Up => {
+                        q.selected = if q.selected == 0 {
+                            q.options.len().saturating_sub(1)
+                        } else {
+                            q.selected - 1
+                        };
+                        state.pending_question = Some(q);
+                    }
+                    KeyCode::Down => {
+                        if !q.options.is_empty() {
+                            q.selected = (q.selected + 1) % q.options.len();
+                        }
+                        state.pending_question = Some(q);
+                    }
+                    KeyCode::Char(c) if ('1'..='6').contains(&c) => {
+                        let idx = (c as usize) - ('1' as usize);
+                        if let Some(choice) = q.options.get(idx).cloned() {
+                            if let Some(qb) = &question_broker {
+                                qb.resolve(&q.call_id, Some(choice));
+                            }
+                            state.pending_question = None;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let choice = q.options.get(q.selected).cloned();
+                        if let Some(qb) = &question_broker {
+                            qb.resolve(&q.call_id, choice);
+                        }
+                        state.pending_question = None;
+                    }
+                    KeyCode::Esc => {
+                        if let Some(qb) = &question_broker {
+                            qb.resolve(&q.call_id, None);
+                        }
+                        state.pending_question = None;
+                    }
+                    _ => {}
+                }
+                continue;
             }
 
             if let Some(approval) = state.pending_approval.clone() {
@@ -1239,6 +1400,38 @@ pub async fn run_tui_with_runtime(
                             state.auto_scroll = true;
                             let _ = task_tx.send(WorkerTask::ShowStats);
                         }
+                        "/mcp" => {
+                            cancel_queue.push_back(CancellationToken::new());
+                            state.pending_tasks += 1;
+                            state.auto_scroll = true;
+                            let _ = task_tx.send(WorkerTask::ShowMcp);
+                        }
+                        "/model" => {
+                            cancel_queue.push_back(CancellationToken::new());
+                            state.pending_tasks += 1;
+                            state.auto_scroll = true;
+                            let _ = task_tx.send(WorkerTask::ModelCmd(None));
+                        }
+                        cmd if cmd.starts_with("/model ") => {
+                            let arg = cmd.split_whitespace().nth(1).map(str::to_string);
+                            cancel_queue.push_back(CancellationToken::new());
+                            state.pending_tasks += 1;
+                            state.auto_scroll = true;
+                            let _ = task_tx.send(WorkerTask::ModelCmd(arg));
+                        }
+                        "/sessions" => {
+                            cancel_queue.push_back(CancellationToken::new());
+                            state.pending_tasks += 1;
+                            state.auto_scroll = true;
+                            let _ = task_tx.send(WorkerTask::SessionsCmd(None));
+                        }
+                        cmd if cmd.starts_with("/sessions ") || cmd.starts_with("/resume ") => {
+                            let arg = cmd.split_whitespace().nth(1).map(str::to_string);
+                            cancel_queue.push_back(CancellationToken::new());
+                            state.pending_tasks += 1;
+                            state.auto_scroll = true;
+                            let _ = task_tx.send(WorkerTask::SessionsCmd(arg));
+                        }
                         cmd if cmd.starts_with("/fork ") || cmd.starts_with("/rollback ") => {
                             let arg = cmd.split_whitespace().nth(1).unwrap_or("");
                             match arg.trim_start_matches('#').parse::<u64>() {
@@ -1311,7 +1504,7 @@ fn set_mouse_capture<W: std::io::Write>(w: &mut W, enabled: bool) -> std::io::Re
 }
 
 fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
-    let slash_matches = if state.pending_approval.is_none() {
+    let slash_matches = if state.pending_approval.is_none() && state.pending_question.is_none() {
         match_slash_commands(state.input.text())
     } else {
         Vec::new()
@@ -1321,7 +1514,9 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     } else {
         (slash_matches.len().min(7) as u16) + 2
     };
-    let bottom_height = if let Some(approval) = &state.pending_approval {
+    let bottom_height = if let Some(q) = &state.pending_question {
+        (q.options.len() as u16 + 5).clamp(7, 13)
+    } else if let Some(approval) = &state.pending_approval {
         let diff_lines = approval.summary.lines().count().min(8);
         (diff_lines as u16 + 4).clamp(6, 12)
     } else {
@@ -1594,7 +1789,48 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     }
 
     let bottom_area = chunks[3];
-    if let Some(approval) = &state.pending_approval {
+    if let Some(q) = &state.pending_question {
+        let mut q_lines = vec![
+            Line::from(Span::styled(
+                format!(" {}", q.question),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::raw(""),
+        ];
+        for (idx, opt) in q.options.iter().enumerate() {
+            let is_sel = idx == q.selected;
+            let prefix = format!("  [{}] ", idx + 1);
+            if is_sel {
+                q_lines.push(Line::from(Span::styled(
+                    format!("{prefix}{opt} "),
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(Color::Blue)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            } else {
+                q_lines.push(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(Color::Cyan)),
+                    Span::raw(opt.clone()),
+                ]));
+            }
+        }
+        q_lines.push(Line::from(Span::styled(
+            "  (按数字键 1-6 或 ↑/↓ + Enter 选择，Esc 取消)",
+            Style::default().fg(Color::DarkGray),
+        )));
+        let panel = Paragraph::new(q_lines)
+            .block(
+                Block::default()
+                    .title(" 请选择方案 (ask_user) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .wrap(Wrap { trim: false });
+        frame.render_widget(panel, bottom_area);
+    } else if let Some(approval) = &state.pending_approval {
         let max_diff = bottom_height.saturating_sub(4) as usize;
         let mut panel_lines = render_diff_lines(&approval.summary, max_diff.max(2));
         panel_lines.push(Line::raw(""));

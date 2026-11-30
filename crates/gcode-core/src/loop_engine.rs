@@ -10,6 +10,7 @@ use gcode_tools::{ToolContext, ToolRegistry, discover_skills, format_skills_prom
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::ask_user::AskUserTool;
 use crate::compaction::{
     CompactionReport, DEFAULT_AUTO_COMPACT_THRESHOLD, DEFAULT_CONTEXT_WINDOW,
     DEFAULT_KEEP_RECENT_TOOLS, DEFAULT_MAX_OLD_TOOL_CHARS, DEFAULT_MICRO_COMPACT_THRESHOLD,
@@ -18,8 +19,11 @@ use crate::compaction::{
     render_events_for_compaction,
 };
 use crate::event_store::EventStore;
-use crate::governance::{ApprovalHandler, ApprovalOutcome, PermissionDecision, PermissionPolicy};
+use crate::governance::{
+    ApprovalHandler, ApprovalOutcome, PermissionDecision, PermissionPolicy, QuestionHandler,
+};
 use crate::hooks::{HookRunner, PreHookDecision};
+use crate::mcp::McpManager;
 use crate::snapshot::{capture_tree_snapshot, restore_tree_snapshot};
 use crate::subagent::SpawnAgentTool;
 
@@ -47,6 +51,7 @@ pub struct AgentRuntime {
     pub store: EventStore,
     pub policy: Arc<PermissionPolicy>,
     pub hooks: HookRunner,
+    pub mcp_manager: McpManager,
     pub approval: Arc<dyn ApprovalHandler>,
     pub system_prompt: String,
     pub max_retries: usize,
@@ -78,6 +83,7 @@ impl AgentRuntime {
             store,
             policy,
             hooks,
+            mcp_manager: McpManager::default(),
             approval,
             system_prompt: system_prompt.into(),
             max_retries: DEFAULT_MAX_RETRIES,
@@ -96,6 +102,55 @@ impl AgentRuntime {
             self.profile.clone(),
             self.active_cancel.clone(),
         )));
+    }
+
+    /// 启用 `ask_user` 结构化交互提问工具。
+    pub fn enable_ask_user_tool(&mut self, handler: Arc<dyn QuestionHandler>) {
+        self.tools.register(Arc::new(AskUserTool::new(handler)));
+    }
+
+    /// 连接工作区与全局 `.gcode/mcp.json` 中配置的全部 stdio MCP Server，并将其工具注册进工具表。
+    pub async fn load_mcp_servers(&mut self) {
+        let manager = McpManager::connect_from_workspace(&self.workspace_root).await;
+        manager.register_into(&mut self.tools);
+        self.mcp_manager = manager;
+    }
+
+    /// 运行时热切换模型与 Provider（不重启进程、保留当前会话历史），并同步刷新子代理模型配置。
+    pub fn switch_model(
+        &mut self,
+        config: &gcode_models::ProviderConfig,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) {
+        self.provider = gcode_models::build_provider(config);
+        self.profile = ModelProfile::for_model(config.family, &config.model_id);
+        if self.tools.get("spawn_agent").is_some() {
+            self.enable_subagent_tool();
+        }
+        let _ = tx.send(ServerNotification::ModelSwitched {
+            model_id: self.profile.model_id.clone(),
+        });
+    }
+
+    /// 运行时热切换到指定 `session_id` 的历史会话，并通知前端按活跃事件流重建视图。
+    pub fn switch_session(
+        &mut self,
+        session_id: &str,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) -> Result<u64> {
+        let path = self
+            .workspace_root
+            .join(".gcode")
+            .join("sessions")
+            .join(format!("{session_id}.jsonl"));
+        if !path.exists() {
+            anyhow::bail!("未找到会话 `{session_id}`，请先使用 `/sessions` 查看可用会话 ID");
+        }
+        self.store = EventStore::open_or_create(&path)?;
+        let active = self.store.active_events();
+        let last_turn = self.store.last_turn_id();
+        let _ = tx.send(ServerNotification::SessionRebuilt { events: active });
+        Ok(last_turn)
     }
 
     /// 执行单个用户 Turn，直到模型自然结束、出错或被 Abort Tree 令牌取消。

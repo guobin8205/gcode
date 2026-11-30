@@ -18,9 +18,9 @@ pub use registry::{Tool, ToolContext, ToolOutput, ToolRegistry};
 pub use shell::{BgTaskTool, ShellTool};
 pub use skills::{SkillMeta, discover_skills, format_skills_prompt};
 pub use todo::{TodoItem, TodoTool};
-pub use web::WebFetchTool;
+pub use web::{WebFetchTool, WebSearchTool};
 
-/// 构建包含核心编码工具的默认确定性注册表（10 个常驻核心工具）。
+/// 构建包含核心编码工具的默认确定性注册表（11 个常驻核心工具）。
 pub fn default_core_registry() -> ToolRegistry {
     let mut reg = ToolRegistry::default();
     reg.register(Arc::new(ReadFileTool));
@@ -33,6 +33,7 @@ pub fn default_core_registry() -> ToolRegistry {
     reg.register(Arc::new(BgTaskTool));
     reg.register(Arc::new(TodoTool));
     reg.register(Arc::new(WebFetchTool::default()));
+    reg.register(Arc::new(WebSearchTool::default()));
     reg
 }
 

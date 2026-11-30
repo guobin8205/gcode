@@ -20,6 +20,15 @@ pub struct SessionStats {
     pub tool_counts: BTreeMap<String, (usize, usize)>,
 }
 
+/// 历史会话摘要（供 `/sessions` 命令列出与切换）。
+#[derive(Debug, Clone)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub path: PathBuf,
+    pub turns: usize,
+    pub preview: String,
+}
+
 /// 作为会话唯一事实源的只追加（Append-Only）JSONL 事件存储。
 pub struct EventStore {
     log_path: PathBuf,
@@ -174,6 +183,47 @@ impl EventStore {
         }
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(candidates.pop())
+    }
+
+    /// 列出工作区 `.gcode/sessions/` 下所有历史会话（按时间倒序，最新在前）。
+    pub fn list_sessions(workspace_root: &Path) -> Result<Vec<SessionSummary>> {
+        let dir = workspace_root.join(".gcode").join("sessions");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                candidates.push((stem.to_string(), path));
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut out = Vec::with_capacity(candidates.len());
+        for (session_id, path) in candidates {
+            let (turns, preview) = match EventStore::open_or_create(&path) {
+                Ok(store) => {
+                    let active = store.active_turns();
+                    let first = active
+                        .first()
+                        .map(|(_, s, _)| s.lines().next().unwrap_or(s).chars().take(48).collect())
+                        .unwrap_or_else(|| "(空会话)".to_string());
+                    (active.len(), first)
+                }
+                Err(_) => (0, "(读取失败)".to_string()),
+            };
+            out.push(SessionSummary {
+                session_id,
+                path,
+                turns,
+                preview,
+            });
+        }
+        Ok(out)
     }
 
     /// 纯函数折叠（投影）：将活跃事件流转换为供 LLM 使用的对话消息列表。

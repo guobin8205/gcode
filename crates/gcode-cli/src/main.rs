@@ -5,12 +5,13 @@ use anyhow::Result;
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
 use gcode_core::{
-    AgentRuntime, ApprovalHandler, AutoApproveHandler, ChannelApprovalHandler, EventStore,
-    PermissionMode, build_default_system_prompt,
+    AgentRuntime, ApprovalHandler, AutoApproveHandler, AutoQuestionHandler, ChannelApprovalHandler,
+    ChannelQuestionHandler, EventStore, PermissionMode, QuestionHandler,
+    build_default_system_prompt,
 };
 use gcode_models::{
     ApiProtocol, ModelProfile, ProviderConfig, build_provider, infer_model_family,
-    load_claude_profile,
+    load_gcode_config, resolve_profile,
 };
 use gcode_protocol::{EventKind, ServerNotification};
 use gcode_tools::default_core_registry;
@@ -71,9 +72,18 @@ struct Cli {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let workspace = clean_canonical_path(&cli.workspace);
+    let gcode_cfg = load_gcode_config(&workspace);
 
-    let config = if let Some(profile) = &cli.profile {
-        load_claude_profile(profile)?
+    let effective_profile = cli.profile.clone().or_else(|| {
+        if cli.base_url.is_none() && cli.api_key.is_none() {
+            gcode_cfg.default_profile.clone()
+        } else {
+            None
+        }
+    });
+
+    let config = if let Some(profile) = &effective_profile {
+        resolve_profile(&workspace, profile)?
     } else {
         let base_url = cli
             .base_url
@@ -147,6 +157,16 @@ async fn main() -> Result<()> {
             (b.clone(), Some(b))
         };
 
+    let (question_handler, question_broker): (
+        Arc<dyn QuestionHandler>,
+        Option<Arc<ChannelQuestionHandler>>,
+    ) = if cli.prompt.is_some() {
+        (Arc::new(AutoQuestionHandler), None)
+    } else {
+        let qb = ChannelQuestionHandler::new(notif_tx.clone());
+        (qb.clone(), Some(qb))
+    };
+
     let mut runtime = AgentRuntime::new(
         &workspace,
         provider,
@@ -158,8 +178,18 @@ async fn main() -> Result<()> {
     );
     if cli.yolo {
         runtime.policy.set_mode(PermissionMode::Yolo);
+    } else if let Some(mode_str) = &gcode_cfg.default_mode
+        && let Some(mode) = PermissionMode::parse(mode_str)
+    {
+        runtime.policy.set_mode(mode);
+    }
+    if let Some(ctx_win) = gcode_cfg.context_window {
+        runtime.context_window = ctx_win.max(16_000);
+        runtime.auto_compact_threshold = (runtime.context_window * 80) / 100;
     }
     runtime.enable_subagent_tool();
+    runtime.enable_ask_user_tool(question_handler);
+    runtime.load_mcp_servers().await;
 
     if let Some(prompt) = cli.prompt {
         let printer = tokio::spawn(async move {
@@ -196,7 +226,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    gcode_tui::run_tui_with_runtime(runtime, broker, notif_tx, notif_rx).await
+    gcode_tui::run_tui_with_runtime(runtime, broker, question_broker, notif_tx, notif_rx).await
 }
 
 /// 规范化路径并去除 Windows `std::fs::canonicalize` 附加的 `\\?\` 前缀，避免影响显示与 PowerShell 执行。

@@ -131,6 +131,218 @@ impl Tool for WebFetchTool {
     }
 }
 
+/// 联网关键词搜索工具：若配置了 `TAVILY_API_KEY` 则走 Tavily 高质量搜索，否则自动使用免 Key 的 DuckDuckGo 轻量检索。
+pub struct WebSearchTool {
+    client: Client,
+}
+
+impl Default for WebSearchTool {
+    fn default() -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) gcode/0.1")
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self { client }
+    }
+}
+
+#[derive(Deserialize)]
+struct WebSearchArgs {
+    query: String,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+fn default_search_limit() -> usize {
+    5
+}
+
+#[async_trait]
+impl Tool for WebSearchTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "web_search".to_string(),
+            description: "按关键词联网搜索最新技术文档、报错信息或库用法，返回标题、链接与摘要；需要正文细节时可再配合 `web_fetch` 抓取。".to_string(),
+            parameters: build_object_schema(
+                vec![
+                    ("query", json!({ "type": "string", "description": "搜索关键词" })),
+                    ("limit", json!({ "type": "integer", "description": "最多返回条数（默认 5，最大 10）" })),
+                ],
+                vec!["query"],
+            ),
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, args: Value) -> ToolOutput {
+        let parsed: WebSearchArgs = match serde_json::from_value(args) {
+            Ok(v) => v,
+            Err(e) => {
+                return ToolOutput {
+                    content: format!("web_search 参数解析失败: {e}"),
+                    is_error: true,
+                };
+            }
+        };
+
+        let query = parsed.query.trim();
+        if query.is_empty() {
+            return ToolOutput {
+                content: "搜索关键词不能为空".to_string(),
+                is_error: true,
+            };
+        }
+        let limit = parsed.limit.clamp(1, 10);
+
+        // 优先使用 Tavily API（若环境变量已配置）
+        if let Ok(tavily_key) = std::env::var("TAVILY_API_KEY")
+            && !tavily_key.trim().is_empty()
+        {
+            return self.search_tavily(query, limit, &tavily_key).await;
+        }
+
+        self.search_ddg(query, limit).await
+    }
+}
+
+impl WebSearchTool {
+    async fn search_tavily(&self, query: &str, limit: usize, api_key: &str) -> ToolOutput {
+        let payload = json!({
+            "api_key": api_key,
+            "query": query,
+            "max_results": limit,
+            "include_answer": true,
+        });
+        let resp = match self
+            .client
+            .post("https://api.tavily.com/search")
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return ToolOutput {
+                    content: format!("Tavily 搜索请求失败: {e}"),
+                    is_error: true,
+                };
+            }
+        };
+        if !resp.status().is_success() {
+            return ToolOutput {
+                content: format!("Tavily 返回 HTTP {}", resp.status()),
+                is_error: true,
+            };
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            return ToolOutput {
+                content: "Tavily 响应 JSON 解析失败".to_string(),
+                is_error: true,
+            };
+        };
+
+        let mut lines = vec![format!("[web_search (Tavily): {query}]")];
+        if let Some(ans) = val.get("answer").and_then(Value::as_str)
+            && !ans.trim().is_empty()
+        {
+            lines.push(format!("概要: {}", ans.trim()));
+        }
+        if let Some(results) = val.get("results").and_then(Value::as_array) {
+            for (i, item) in results.iter().take(limit).enumerate() {
+                let title = item.get("title").and_then(Value::as_str).unwrap_or("(无标题)");
+                let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+                let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+                let snippet: String = content.chars().take(200).collect();
+                lines.push(format!("{}. {}\n   URL: {}\n   {}", i + 1, title, url, snippet));
+            }
+        }
+        ToolOutput {
+            content: lines.join("\n"),
+            is_error: false,
+        }
+    }
+
+    async fn search_ddg(&self, query: &str, limit: usize) -> ToolOutput {
+        let resp = match self
+            .client
+            .post("https://html.duckduckgo.com/html/")
+            .form(&[("q", query)])
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return ToolOutput {
+                    content: format!("联网搜索请求失败: {e}"),
+                    is_error: true,
+                };
+            }
+        };
+        if !resp.status().is_success() {
+            return ToolOutput {
+                content: format!("搜索引擎返回 HTTP {}", resp.status()),
+                is_error: true,
+            };
+        }
+        let body = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                return ToolOutput {
+                    content: format!("读取搜索结果失败: {e}"),
+                    is_error: true,
+                };
+            }
+        };
+
+        let items = parse_ddg_html_results(&body, limit);
+        if items.is_empty() {
+            return ToolOutput {
+                content: format!("[web_search: {query}]\n未解析到搜索结果（可尝试调整关键词，或配置 TAVILY_API_KEY 获得更稳定结果）。"),
+                is_error: false,
+            };
+        }
+
+        let mut lines = vec![format!("[web_search: {query} | 共 {} 条]", items.len())];
+        for (i, (title, url, snippet)) in items.into_iter().enumerate() {
+            lines.push(format!("{}. {}\n   URL: {}\n   {}", i + 1, title, url, snippet));
+        }
+        ToolOutput {
+            content: lines.join("\n"),
+            is_error: false,
+        }
+    }
+}
+
+/// 从 DuckDuckGo HTML 页面提取 `(标题, URL, 摘要)` 列表。
+pub fn parse_ddg_html_results(html: &str, limit: usize) -> Vec<(String, String, String)> {
+    let re_link = Regex::new(r#"(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
+    let re_snippet = Regex::new(r#"(?is)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#).unwrap();
+
+    let links: Vec<(String, String)> = re_link
+        .captures_iter(html)
+        .take(limit)
+        .map(|cap| {
+            let raw_url = cap.get(1).map_or("", |m| m.as_str()).to_string();
+            let title = html_to_plain_text(cap.get(2).map_or("", |m| m.as_str()));
+            (title, raw_url)
+        })
+        .collect();
+    let snippets: Vec<String> = re_snippet
+        .captures_iter(html)
+        .take(limit)
+        .map(|cap| html_to_plain_text(cap.get(1).map_or("", |m| m.as_str())))
+        .collect();
+
+    links
+        .into_iter()
+        .enumerate()
+        .map(|(i, (title, url))| {
+            let snip = snippets.get(i).cloned().unwrap_or_default();
+            (title, url, snip)
+        })
+        .collect()
+}
+
 /// 将 HTML 文本清洗为紧凑可读纯文本：移除 script/style/noscript、剥离标签、解码常见实体并压缩空行。
 pub fn html_to_plain_text(html: &str) -> String {
     let re_script = Regex::new(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>").unwrap();

@@ -123,7 +123,7 @@ impl PermissionPolicy {
         }
         let is_readonly = matches!(
             tool_name,
-            "read_file" | "grep" | "glob" | "list_dir" | "web_fetch" | "todo"
+            "read_file" | "grep" | "glob" | "list_dir" | "web_fetch" | "web_search" | "todo" | "ask_user"
         );
         if mode == PermissionMode::Plan {
             return if is_readonly {
@@ -259,6 +259,70 @@ impl ApprovalHandler for ChannelApprovalHandler {
         }
 
         resp_rx.await.unwrap_or(ApprovalOutcome::Deny)
+    }
+}
+
+/// 无头结构化提问接口（供 `ask_user` 工具在 TUI / Web UI 弹出选择题并返回用户选择）。
+#[async_trait]
+pub trait QuestionHandler: Send + Sync {
+    async fn ask(&self, call_id: &str, question: &str, options: Vec<String>) -> Option<String>;
+}
+
+/// 非交互/无头模式下的默认提问处理器：自动选择第一个推荐选项。
+#[derive(Debug, Default)]
+pub struct AutoQuestionHandler;
+
+#[async_trait]
+impl QuestionHandler for AutoQuestionHandler {
+    async fn ask(&self, _call_id: &str, _question: &str, options: Vec<String>) -> Option<String> {
+        options.into_iter().next()
+    }
+}
+
+/// 基于 `ServerNotification::QuestionRequired` 与 `oneshot` 通道的异步提问协调器。
+pub struct ChannelQuestionHandler {
+    tx: mpsc::UnboundedSender<ServerNotification>,
+    pending: Mutex<HashMap<String, oneshot::Sender<Option<String>>>>,
+}
+
+impl ChannelQuestionHandler {
+    pub fn new(tx: mpsc::UnboundedSender<ServerNotification>) -> Arc<Self> {
+        Arc::new(Self {
+            tx,
+            pending: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn resolve(&self, call_id: &str, answer: Option<String>) {
+        if let Ok(mut map) = self.pending.lock()
+            && let Some(sender) = map.remove(call_id)
+        {
+            let _ = sender.send(answer);
+        }
+    }
+}
+
+#[async_trait]
+impl QuestionHandler for ChannelQuestionHandler {
+    async fn ask(&self, call_id: &str, question: &str, options: Vec<String>) -> Option<String> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(call_id.to_string(), resp_tx);
+        } else {
+            return None;
+        }
+        if self
+            .tx
+            .send(ServerNotification::QuestionRequired {
+                call_id: call_id.to_string(),
+                question: question.to_string(),
+                options,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        resp_rx.await.ok().flatten()
     }
 }
 

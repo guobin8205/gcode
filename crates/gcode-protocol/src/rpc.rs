@@ -28,6 +28,12 @@ pub enum ServerNotification {
         tool_name: String,
         summary: String,
     },
+    /// 模型通过 `ask_user` 工具向用户发起结构化选择题提问。
+    QuestionRequired {
+        call_id: String,
+        question: String,
+        options: Vec<String>,
+    },
     /// 工具开始执行时的实时通知，用于在 UI 中展示动态运行状态与耗时。
     ToolStarted {
         call_id: String,
@@ -38,8 +44,12 @@ pub enum ServerNotification {
     StatusMessage {
         message: String,
     },
-    /// 会话分叉/回滚后通知前端按活跃事件流重建视图。
+    /// 会话分叉/回滚或切换后通知前端按活跃事件流重建视图。
     SessionRebuilt {
         events: Vec<SessionEvent>,
+    },
+    /// 运行时热切换模型后通知前端更新顶栏模型标识。
+    ModelSwitched {
+        model_id: String,
     },
 }
