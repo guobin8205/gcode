@@ -3,11 +3,24 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use tauri_plugin_dialog::DialogExt;
+
 struct ServerUrlState(String);
 
 #[tauri::command]
 fn get_server_url(state: tauri::State<'_, ServerUrlState>) -> String {
     state.0.clone()
+}
+
+/// 弹出系统原生文件夹选择对话框，返回所选工作区路径。
+#[tauri::command]
+async fn pick_workspace_folder(app: tauri::AppHandle) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let path = folder.and_then(|f| f.into_path().ok()).map(|p| p.display().to_string());
+        let _ = tx.send(path);
+    });
+    rx.await.ok().flatten()
 }
 
 fn main() {
@@ -27,8 +40,12 @@ fn main() {
     });
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(ServerUrlState(server_url))
-        .invoke_handler(tauri::generate_handler![get_server_url])
+        .invoke_handler(tauri::generate_handler![
+            get_server_url,
+            pick_workspace_folder
+        ])
         .run(tauri::generate_context!())
         .expect("error while running gcode desktop application");
 }

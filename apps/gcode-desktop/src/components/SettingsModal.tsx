@@ -228,9 +228,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <button
                         key={p}
                         onClick={() => onSwitchModel(p)}
-                        className={`rounded-xl border px-3.5 py-2.5 text-left text-xs transition ${
+                        className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
                           active
-                            ? "border-blue-500 bg-blue-500/10 text-[var(--text-primary)]"
+                            ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
                             : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
                         }`}
                       >
@@ -253,9 +253,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       key={opt.id}
                       onClick={() => onSwitchMode(opt.id)}
-                      className={`block w-full rounded-xl border p-3.5 text-left transition ${
+                      className={`block w-full rounded-lg border p-3 text-left transition ${
                         active
-                          ? "border-blue-500 bg-blue-500/10"
+                          ? "border-[var(--text-primary)] bg-[var(--bg-hover)]"
                           : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]"
                       }`}
                     >
@@ -264,7 +264,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {opt.title}
                         </span>
                         {active && (
-                          <span className="rounded-full bg-blue-600 px-2 py-0.5 text-[10px] font-medium text-white">
+                          <span className="rounded bg-[var(--text-primary)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--bg-primary)]">
                             已启用
                           </span>
                         )}
@@ -312,7 +312,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             ) : (
                               <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                             )}
-                            <span className="font-mono font-semibold text-blue-400">
+                            <span className="font-mono font-semibold text-[var(--text-primary)]">
                               {t.name}
                             </span>
                             <span className="truncate text-[var(--text-secondary)]">

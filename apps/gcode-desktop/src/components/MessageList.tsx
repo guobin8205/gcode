@@ -4,15 +4,12 @@ import remarkGfm from "remark-gfm";
 import {
   ChevronRight,
   ChevronDown,
-  CheckCircle2,
-  XCircle,
-  Brain,
-  Wrench,
-  Copy,
   Check,
+  X,
+  Copy,
   RotateCcw,
   Loader2,
-  Sparkles,
+  Terminal,
 } from "lucide-react";
 import type { SessionEvent, ToolCall, UiPreferences } from "../types";
 
@@ -111,13 +108,13 @@ function buildTimeline(events: SessionEvent[]): TimelineBlock[] {
       blocks.push({
         kind: "notice",
         key: `cp-${ev.seq}-${i}`,
-        text: "已执行上下文压缩与长期记忆落盘 (.gcode/MEMORY.md)",
+        text: "已执行上下文压缩并写入 .gcode/MEMORY.md",
       });
     } else if (k.type === "turn_finished" && k.aborted) {
       blocks.push({
         kind: "notice",
         key: `ab-${ev.seq}-${i}`,
-        text: "该轮次已被手动中断",
+        text: "该轮次已中止",
       });
     } else if (k.type === "error") {
       blocks.push({
@@ -143,40 +140,41 @@ const CopyButton: React.FC<{ text: string; className?: string }> = ({
         e.stopPropagation();
         navigator.clipboard.writeText(text).then(() => {
           setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
+          setTimeout(() => setCopied(false), 1400);
         });
       }}
       title="复制"
       className={`rounded p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${className}`}
     >
-      {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+      {copied ? (
+        <Check className="h-3 w-3 text-emerald-400" />
+      ) : (
+        <Copy className="h-3 w-3" />
+      )}
     </button>
   );
 };
 
-const ThinkingCard: React.FC<{ text: string; defaultOpen: boolean }> = ({
+const ThinkingRow: React.FC<{ text: string; defaultOpen: boolean }> = ({
   text,
   defaultOpen,
 }) => {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 overflow-hidden">
+    <div className="select-text">
       <button
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)]/60"
+        className="group flex items-center gap-1.5 rounded-md py-1 pr-2 text-xs text-[var(--text-muted)] transition hover:text-[var(--text-secondary)] select-none"
       >
-        <span className="flex items-center gap-2">
-          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-          <Brain className="h-3.5 w-3.5 text-purple-400" />
-          <span className="font-medium">思考过程</span>
-          <span className="text-[var(--text-muted)]">({text.length} 字)</span>
-        </span>
-        <span className="text-[11px] text-[var(--text-muted)]">
-          {open ? "单击折叠" : "单击展开"}
-        </span>
+        {open ? (
+          <ChevronDown className="h-3.5 w-3.5" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5" />
+        )}
+        <span>已思考 · {text.length} 字</span>
       </button>
       {open && (
-        <div className="border-t border-[var(--border-subtle)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap font-mono max-h-80 overflow-auto">
+        <div className="mt-1 ml-1.5 border-l border-[var(--border-strong)] pl-3 py-0.5 text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap max-h-72 overflow-auto">
           {text}
         </div>
       )}
@@ -184,7 +182,7 @@ const ThinkingCard: React.FC<{ text: string; defaultOpen: boolean }> = ({
   );
 };
 
-const ToolGroupCard: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = ({
+const ToolGroupRow: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = ({
   items,
   defaultOpen,
 }) => {
@@ -200,39 +198,34 @@ const ToolGroupCard: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = 
   };
 
   return (
-    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] overflow-hidden">
-      {/* 卡片头部：一键展开/折叠整组 */}
+    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 overflow-hidden">
       <button
         onClick={() => setExpandedAll((v) => !v)}
-        className="flex w-full items-center justify-between px-3 py-2 text-left text-xs transition hover:bg-[var(--bg-hover)]/60"
+        className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs transition hover:bg-[var(--bg-hover)]/50 select-none"
       >
-        <span className="flex items-center gap-2">
+        <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
           {expandedAll ? (
-            <ChevronDown className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           )}
-          <Wrench className="h-3.5 w-3.5 text-blue-400" />
           <span className="font-medium text-[var(--text-primary)]">
-            工具调用 ({items.length} 项)
+            执行了 {items.length} 项工具
           </span>
           {errorCount > 0 && (
-            <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-400">
-              {errorCount} 失败
-            </span>
+            <span className="text-red-400">· {errorCount} 失败</span>
           )}
           {hiddenCount > 0 && (
-            <span className="text-[11px] text-[var(--text-muted)]">
+            <span className="text-[var(--text-muted)]">
               · 已折叠前 {hiddenCount} 项
             </span>
           )}
         </span>
         <span className="text-[11px] text-[var(--text-muted)]">
-          {expandedAll ? "收起详情" : "展开全部与输出"}
+          {expandedAll ? "收起" : "展开全部"}
         </span>
       </button>
 
-      {/* 工具明细列表 */}
       <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
         {visibleItems.map((item, localIdx) => {
           const realIdx = hiddenCount + localIdx;
@@ -241,32 +234,32 @@ const ToolGroupCard: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = 
             <div key={`${item.callId}-${realIdx}`} className="text-xs">
               <button
                 onClick={() => toggleItem(realIdx)}
-                className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left transition hover:bg-[var(--bg-hover)]/40"
+                className="flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left transition hover:bg-[var(--bg-hover)]/40 select-none"
               >
                 <span className="flex items-center gap-2 min-w-0">
                   {item.isError ? (
-                    <XCircle className="h-3.5 w-3.5 shrink-0 text-red-400" />
+                    <X className="h-3 w-3 shrink-0 text-red-400" />
                   ) : (
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    <Check className="h-3 w-3 shrink-0 text-emerald-400" />
                   )}
-                  <span className="font-mono font-semibold text-[var(--text-primary)] shrink-0">
+                  <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)] shrink-0">
                     {item.name}
                   </span>
-                  <span className="truncate font-mono text-[var(--text-secondary)]">
+                  <span className="truncate font-mono text-[11.5px] text-[var(--text-muted)]">
                     {item.action || item.output.split("\n")[0]}
                   </span>
                 </span>
-                <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
-                  {showBody ? "隐藏输出" : "查看输出"}
+                <span className="shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                  {showBody ? "隐藏" : "详情"}
                 </span>
               </button>
               {showBody && (
-                <div className="relative bg-[var(--bg-primary)] px-3 py-2 border-t border-[var(--border-subtle)]">
-                  <div className="absolute right-2 top-2">
+                <div className="relative border-t border-[var(--border-subtle)] bg-[var(--code-bg)] px-3 py-2 select-text">
+                  <div className="absolute right-2 top-1.5">
                     <CopyButton text={item.output} />
                   </div>
                   <pre
-                    className={`max-h-64 overflow-auto pr-7 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all ${
+                    className={`max-h-60 overflow-auto pr-7 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all ${
                       item.isError ? "text-red-300" : "text-[var(--text-secondary)]"
                     }`}
                   >
@@ -303,27 +296,27 @@ export const MessageList: React.FC<MessageListProps> = ({
 
   if (isEmpty) {
     const suggestions = [
-      "帮我概览当前项目的目录结构与核心模块",
-      "检查最近一次 git 改动并做一次代码审查",
-      "运行项目测试并定位所有失败用例",
+      "梳理当前仓库目录结构与核心模块职责",
+      "检查最近的 git 修改并进行代码审查",
+      "运行测试套件并定位失败用例",
     ];
     return (
-      <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-600/15 text-blue-400 border border-blue-500/20">
-          <Sparkles className="h-6 w-6" />
+      <div className="flex flex-1 flex-col items-center justify-center px-6 select-none">
+        <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]">
+          <Terminal className="h-5 w-5" />
         </div>
-        <h2 className="mt-4 text-lg font-semibold text-[var(--text-primary)]">
-          准备好开始编码了吗？
+        <h2 className="mt-3.5 text-base font-semibold tracking-tight text-[var(--text-primary)]">
+          新建编码线程
         </h2>
-        <p className="mt-1.5 max-w-md text-xs text-[var(--text-secondary)] leading-relaxed">
-          所有代码读写、终端执行、Git 快照与 MCP 工具均在本地 Rust 引擎中运行，支持随时点击展开工具明细或回滚到任意轮次。
+        <p className="mt-1 max-w-md text-center text-xs text-[var(--text-muted)] leading-relaxed">
+          本地 Rust 引擎驱动 · 支持多轮 Git 快照回滚、Diff 权限审批与 MCP 工具扩展
         </p>
-        <div className="mt-6 grid w-full max-w-xl gap-2">
+        <div className="mt-6 grid w-full max-w-lg gap-1.5">
           {suggestions.map((s) => (
             <button
               key={s}
               onClick={() => onQuickPrompt(s)}
-              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-left text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3.5 py-2 text-left text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               {s}
             </button>
@@ -334,24 +327,29 @@ export const MessageList: React.FC<MessageListProps> = ({
   }
 
   return (
-    <div className="flex-1 overflow-y-auto px-4 py-5">
-      <div className="mx-auto max-w-4xl space-y-4">
+    <div className="flex-1 overflow-y-auto px-6 py-5 select-text">
+      <div className="mx-auto max-w-3xl space-y-4">
         {blocks.map((block) => {
+          // Codex 风格：用户消息统一左对齐中性暗块，不再使用蓝色右对齐聊天气泡
           if (block.kind === "user") {
             return (
-              <div key={block.key} className="group flex justify-end">
-                <div className="relative max-w-[85%] rounded-2xl border border-blue-500/25 bg-[var(--accent-soft)] px-4 py-2.5 text-sm text-[var(--text-primary)]">
-                  <div className="whitespace-pre-wrap leading-relaxed">{block.text}</div>
-                  <div className="mt-1.5 flex items-center justify-end gap-2 text-[10px] text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100">
-                    <span>Turn #{block.turnId}</span>
+              <div
+                key={block.key}
+                className="group rounded-lg border border-[var(--border-subtle)] bg-[var(--user-bubble)] px-3.5 py-2.5"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-[var(--text-primary)]">
+                    {block.text}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1 opacity-0 transition group-hover:opacity-100 select-none">
                     {block.hasSnapshot && (
                       <button
                         onClick={() => onForkTurn(block.turnId)}
-                        className="flex items-center gap-0.5 text-amber-400 hover:underline"
-                        title="回滚对话与工作区文件至此轮次执行前"
+                        className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        title={`回滚对话与工作区文件至 Turn #${block.turnId} 执行前`}
                       >
                         <RotateCcw className="h-3 w-3" />
-                        回滚至此轮前
+                        回滚
                       </button>
                     )}
                     <CopyButton text={block.text} />
@@ -363,7 +361,7 @@ export const MessageList: React.FC<MessageListProps> = ({
 
           if (block.kind === "thinking") {
             return (
-              <ThinkingCard
+              <ThinkingRow
                 key={block.key}
                 text={block.text}
                 defaultOpen={prefs.defaultExpandThinking}
@@ -373,7 +371,7 @@ export const MessageList: React.FC<MessageListProps> = ({
 
           if (block.kind === "tools") {
             return (
-              <ToolGroupCard
+              <ToolGroupRow
                 key={block.key}
                 items={block.items}
                 defaultOpen={prefs.defaultExpandTools}
@@ -385,10 +383,10 @@ export const MessageList: React.FC<MessageListProps> = ({
             return (
               <div
                 key={block.key}
-                className={`rounded-lg border px-3 py-1.5 text-xs ${
+                className={`rounded-md border px-3 py-1.5 text-xs ${
                   block.isError
-                    ? "border-red-500/30 bg-red-500/10 text-red-300"
-                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                    ? "border-red-500/25 bg-red-500/8 text-red-300"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 text-[var(--text-muted)]"
                 }`}
               >
                 {block.text}
@@ -397,64 +395,60 @@ export const MessageList: React.FC<MessageListProps> = ({
           }
 
           return (
-            <div key={block.key} className="group relative text-sm text-[var(--text-primary)]">
-              <div className="markdown-body">
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
-                  components={{
-                    code({ className, children, ...props }) {
-                      const codeText = String(children).replace(/\n$/, "");
-                      const isBlock = Boolean(className) || codeText.includes("\n");
-                      if (!isBlock) {
-                        return (
-                          <code
-                            className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[12px] text-blue-300"
-                            {...props}
-                          >
-                            {children}
-                          </code>
-                        );
-                      }
-                      const lang = (className || "").replace("language-", "");
+            <div key={block.key} className="markdown-body">
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={{
+                  code({ className, children, ...props }) {
+                    const codeText = String(children).replace(/\n$/, "");
+                    const isBlock = Boolean(className) || codeText.includes("\n");
+                    if (!isBlock) {
                       return (
-                        <div className="my-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
-                          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
-                            <span className="font-mono">{lang || "code"}</span>
-                            <CopyButton text={codeText} />
-                          </div>
-                          <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed">
-                            <code>{codeText}</code>
-                          </pre>
-                        </div>
+                        <code
+                          className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--text-primary)]"
+                          {...props}
+                        >
+                          {children}
+                        </code>
                       );
-                    },
-                  }}
-                >
-                  {block.text}
-                </ReactMarkdown>
-              </div>
+                    }
+                    const lang = (className || "").replace("language-", "");
+                    return (
+                      <div className="my-2.5 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--code-bg)]">
+                        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)] select-none">
+                          <span className="font-mono">{lang || "text"}</span>
+                          <CopyButton text={codeText} />
+                        </div>
+                        <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-relaxed">
+                          <code>{codeText}</code>
+                        </pre>
+                      </div>
+                    );
+                  },
+                }}
+              >
+                {block.text}
+              </ReactMarkdown>
             </div>
           );
         })}
 
-        {/* 实时流式思考与正文 */}
         {streamingReasoning && (
-          <ThinkingCard text={streamingReasoning} defaultOpen={true} />
+          <ThinkingRow text={streamingReasoning} defaultOpen={true} />
         )}
         {streamingText && (
-          <div className="text-sm text-[var(--text-primary)] markdown-body">
+          <div className="markdown-body">
             <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamingText}</ReactMarkdown>
           </div>
         )}
 
-        {/* 实时活动状态条 */}
         {isRunning && (
-          <div className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs text-[var(--text-secondary)]">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
-            <span>
+          <div className="flex items-center gap-2 py-1 text-xs text-[var(--text-muted)] select-none">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-secondary)]" />
+            <span className="font-mono text-[11.5px]">
               {activeTool
-                ? `正在执行 ${activeTool.toolName}${activeTool.action ? `: ${activeTool.action}` : ""}…`
-                : "模型正在推理生成…"}
+                ? `${activeTool.toolName}${activeTool.action ? ` · ${activeTool.action}` : ""}`
+                : "思考与生成中…"}
             </span>
           </div>
         )}

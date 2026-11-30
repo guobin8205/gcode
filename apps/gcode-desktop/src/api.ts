@@ -2,16 +2,20 @@ import type { AppStateSnapshot, ServerNotification } from "./types";
 
 let resolvedBaseUrl: string | null = null;
 
+export function isTauriEnv(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
 /**
  * 解析 gcode-server 地址：
- * - 在 Tauri 桌面容器内优先通过 invoke("get_server_url") 获取随机空闲端口；
+ * - 在 Tauri 桌面容器内优先通过 invoke("get_server_url") 获取内嵌服务端口；
  * - 在浏览器开发模式下默认直连 http://127.0.0.1:18420。
  */
 export async function getApiBaseUrl(): Promise<string> {
   if (resolvedBaseUrl) return resolvedBaseUrl;
 
   try {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    if (isTauriEnv()) {
       const { invoke } = await import("@tauri-apps/api/core");
       const url = await invoke<string>("get_server_url");
       if (url) {
@@ -27,6 +31,35 @@ export async function getApiBaseUrl(): Promise<string> {
     (import.meta.env.VITE_GCODE_SERVER as string | undefined) ||
     "http://127.0.0.1:18420";
   return resolvedBaseUrl;
+}
+
+/** 弹出系统原生文件夹选择对话框（仅在 Tauri 桌面环境中生效）。 */
+export async function pickWorkspaceFolder(): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<string | null>("pick_workspace_folder");
+  } catch {
+    return null;
+  }
+}
+
+export async function windowMinimize(): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().minimize();
+}
+
+export async function windowToggleMaximize(): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().toggleMaximize();
+}
+
+export async function windowClose(): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().close();
 }
 
 async function postJson<T = unknown>(path: string, body?: unknown): Promise<T> {

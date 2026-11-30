@@ -15,9 +15,11 @@
         "title": "gcode",
         "width": 1280,
         "height": 820,
-        "minWidth": 920,
-        "minHeight": 620,
-        "resizable": true
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true,
+        "decorations": false,
+        "shadow": true
       }
     ],
     "security": {

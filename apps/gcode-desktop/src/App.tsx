@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   abortTurn,
   compactContext,
@@ -33,7 +33,7 @@ function loadPrefs(): UiPreferences {
     const raw = localStorage.getItem("gcode_desktop_prefs");
     if (raw) return { ...DEFAULT_PREFS, ...JSON.parse(raw) };
   } catch {
-    // 忽略本地存储异常
+    // ignore
   }
   return DEFAULT_PREFS;
 }
@@ -42,6 +42,7 @@ export default function App() {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState(248);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [prefs, setPrefs] = useState<UiPreferences>(loadPrefs);
@@ -52,6 +53,7 @@ export default function App() {
   const [activeTool, setActiveTool] = useState<{ toolName: string; action: string } | null>(
     null
   );
+  const draggingRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -60,6 +62,7 @@ export default function App() {
     }, 3000);
   }, []);
 
+  // 主题同步
   useEffect(() => {
     const html = document.documentElement;
     html.classList.remove("dark", "light");
@@ -70,6 +73,57 @@ export default function App() {
       // ignore
     }
   }, [prefs]);
+
+  // 桌面级原生交互：禁用浏览器默认右键菜单（保留输入框内右键），并绑定全局快捷键
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) {
+        return;
+      }
+      e.preventDefault();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+      } else if (mod && e.key === ",") {
+        e.preventDefault();
+        setSettingsTab("general");
+        setSettingsOpen((v) => !v);
+      } else if (mod && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        void createNewSession().then(refreshState);
+      } else if (e.key === "Escape" && settingsOpen) {
+        setSettingsOpen(false);
+      }
+    };
+    window.addEventListener("contextmenu", onContextMenu);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [settingsOpen]);
+
+  // 侧边栏拖拽调宽
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!draggingRef.current) return;
+      setSidebarWidth(Math.min(380, Math.max(200, e.clientX)));
+    };
+    const onUp = () => {
+      draggingRef.current = false;
+      document.body.style.cursor = "";
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
 
   const refreshState = useCallback(async () => {
     try {
@@ -190,43 +244,53 @@ export default function App() {
 
   if (!state) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-primary)] text-[var(--text-secondary)]">
-        <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-base font-bold text-white">
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-primary)] text-[var(--text-secondary)] select-none">
+        <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--text-primary)] text-sm font-bold text-[var(--bg-primary)]">
           G
         </div>
-        <div className="mt-3 text-sm font-medium text-[var(--text-primary)]">
-          正在连接 gcode 本地引擎…
-        </div>
-        <div className="mt-1 text-xs text-[var(--text-muted)]">
-          等待 gcode-server 就绪 (127.0.0.1:18420)
+        <div className="mt-3 text-xs font-medium text-[var(--text-primary)]">
+          正在启动 gcode 引擎…
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-primary)] text-[var(--text-primary)]">
+    <div className="flex h-screen w-screen overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-primary)]">
       {sidebarOpen && (
-        <Sidebar
-          workspace={state.workspace}
-          workspaceName={state.workspace_name}
-          sessions={state.sessions}
-          currentSessionId={state.current_session_id}
-          toolCount={state.tools.length}
-          onNewSession={() => {
-            void createNewSession().then(refreshState);
-          }}
-          onSelectSession={(id) => {
-            void switchSession(id).then(refreshState);
-          }}
-          onSwitchWorkspace={(path) => {
-            void switchWorkspace(path).then(refreshState);
-          }}
-          onOpenSettings={(tab = "general") => {
-            setSettingsTab(tab);
-            setSettingsOpen(true);
-          }}
-        />
+        <>
+          <Sidebar
+            width={sidebarWidth}
+            workspace={state.workspace}
+            workspaceName={state.workspace_name}
+            sessions={state.sessions}
+            currentSessionId={state.current_session_id}
+            toolCount={state.tools.length}
+            onNewSession={() => {
+              void createNewSession().then(refreshState);
+            }}
+            onSelectSession={(id) => {
+              void switchSession(id).then(refreshState);
+            }}
+            onSwitchWorkspace={(path) => {
+              void switchWorkspace(path).then(refreshState);
+            }}
+            onOpenSettings={(tab = "general") => {
+              setSettingsTab(tab);
+              setSettingsOpen(true);
+            }}
+          />
+          {/* 可拖拽侧边栏宽度分隔条 */}
+          <div
+            onMouseDown={() => {
+              draggingRef.current = true;
+              document.body.style.cursor = "col-resize";
+            }}
+            onDoubleClick={() => setSidebarWidth(248)}
+            title="拖拽调整侧边栏宽度，双击复位"
+            className="w-[3px] -ml-[1px] cursor-col-resize bg-transparent transition hover:bg-[var(--border-strong)]"
+          />
+        </>
       )}
 
       <div className="flex flex-1 flex-col min-w-0">
@@ -292,9 +356,8 @@ export default function App() {
         />
       </div>
 
-      {/* 浮动 Toast 提示 */}
       {toast && (
-        <div className="fixed right-5 bottom-24 z-40 max-w-md rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs text-[var(--text-primary)] shadow-xl">
+        <div className="fixed right-5 bottom-20 z-40 max-w-md rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs text-[var(--text-primary)] shadow-2xl">
           {toast}
         </div>
       )}
