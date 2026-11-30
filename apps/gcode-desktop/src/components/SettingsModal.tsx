@@ -216,6 +216,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setTab(initialTab);
   }, [initialTab, open]);
 
+  React.useEffect(() => {
+    if (!formOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setFormOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [formOpen]);
+
   if (!open) return null;
 
   const filteredTools = state.tools.filter(
@@ -533,131 +545,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
 
-                {/* 新增 / 编辑提供商表单 */}
-                {formOpen && (
-                  <form
-                    onSubmit={(e) => void submitProfileForm(e)}
-                    className="space-y-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-4"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-[var(--text-primary)]">
-                        {editingExisting ? `编辑提供商 · ${fName}` : "添加模型提供商"}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setFormOpen(false)}
-                        className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                      >
-                        取消
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[11px] text-[var(--text-muted)]">
-                          提供商标识 (Provider ID)
-                        </label>
-                        <input
-                          value={fName}
-                          disabled={editingExisting}
-                          onChange={(e) => setFName(e.target.value)}
-                          placeholder="如 deepseek / ark / openrouter"
-                          className="mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] disabled:opacity-60"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-[var(--text-muted)]">
-                          接口协议
-                        </label>
-                        <div className="mt-1 flex gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setFProtocol("openai")}
-                            className={`flex-1 rounded-md border py-1.5 text-xs transition ${
-                              fProtocol === "openai"
-                                ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                                : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-muted)]"
-                            }`}
-                          >
-                            OpenAI 兼容
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setFProtocol("anthropic")}
-                            className={`flex-1 rounded-md border py-1.5 text-xs transition ${
-                              fProtocol === "anthropic"
-                                ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                                : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-muted)]"
-                            }`}
-                          >
-                            Anthropic
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] text-[var(--text-muted)]">
-                        API Base URL
-                      </label>
-                      <input
-                        value={fBaseUrl}
-                        onChange={(e) => setFBaseUrl(e.target.value)}
-                        placeholder="https://api.deepseek.com/v1"
-                        className="mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] text-[var(--text-muted)]">
-                        旗下模型列表（多个模型用逗号或换行分隔）
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={fModelsText}
-                        onChange={(e) => setFModelsText(e.target.value)}
-                        placeholder="deepseek-reasoner, deepseek-chat"
-                        className="mt-1 w-full resize-none rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] text-[var(--text-muted)]">
-                        API Key {editingExisting ? "（留空保留原 Key）" : ""}
-                      </label>
-                      <input
-                        type="password"
-                        value={fApiKey}
-                        onChange={(e) => setFApiKey(e.target.value)}
-                        placeholder={editingExisting ? "••••••••" : "sk-..."}
-                        className="mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
-                      />
-                    </div>
-
-                    <div className="flex items-center justify-between pt-1">
-                      <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
-                        <input
-                          type="checkbox"
-                          checked={fSetDefault}
-                          onChange={(e) => setFSetDefault(e.target.checked)}
-                          className="h-3.5 w-3.5 accent-neutral-200"
-                        />
-                        <span>设为默认提供商</span>
-                      </label>
-
-                      <button
-                        type="submit"
-                        disabled={fSaving}
-                        className="rounded-md bg-[var(--text-primary)] px-3.5 py-1.5 text-xs font-medium text-[var(--bg-primary)] transition hover:opacity-90 disabled:opacity-50"
-                      >
-                        {fSaving ? "保存中…" : "保存提供商"}
-                      </button>
-                    </div>
-
-                    {fError && <div className="text-xs text-red-400">{fError}</div>}
-                  </form>
-                )}
-
                 {/* 两层列表：提供商卡片 -> 旗下模型胶囊 */}
                 <div className="space-y-2.5">
                   {(state.profile_items && state.profile_items.length > 0
@@ -899,6 +786,145 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
       </div>
+      {/* 独立的居中弹窗：添加 / 编辑提供商（无需向上滚动） */}
+      {formOpen && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
+          onClick={() => setFormOpen(false)}
+        >
+          <form
+            onSubmit={(e) => void submitProfileForm(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg space-y-4 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-primary)] p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+              <span className="text-sm font-semibold text-[var(--text-primary)]">
+                {editingExisting ? `编辑提供商 · ${fName}` : "添加模型提供商"}
+              </span>
+              <button
+                type="button"
+                onClick={() => setFormOpen(false)}
+                className="rounded-md p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)]">
+                  提供商标识 (Provider ID)
+                </label>
+                <input
+                  value={fName}
+                  disabled={editingExisting}
+                  onChange={(e) => setFName(e.target.value)}
+                  placeholder="如 deepseek / ark / openrouter"
+                  className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] disabled:opacity-60"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)]">
+                  接口协议
+                </label>
+                <div className="mt-1.5 flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setFProtocol("openai")}
+                    className={`flex-1 rounded-lg border py-2 text-xs font-medium transition ${
+                      fProtocol === "openai"
+                        ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                    }`}
+                  >
+                    OpenAI 兼容
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFProtocol("anthropic")}
+                    className={`flex-1 rounded-lg border py-2 text-xs font-medium transition ${
+                      fProtocol === "anthropic"
+                        ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                    }`}
+                  >
+                    Anthropic
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-[var(--text-secondary)]">
+                API Base URL
+              </label>
+              <input
+                value={fBaseUrl}
+                onChange={(e) => setFBaseUrl(e.target.value)}
+                placeholder="https://api.deepseek.com/v1"
+                className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-[var(--text-secondary)]">
+                旗下模型列表（多个模型用逗号或换行分隔）
+              </label>
+              <textarea
+                rows={3}
+                value={fModelsText}
+                onChange={(e) => setFModelsText(e.target.value)}
+                placeholder="deepseek-reasoner, deepseek-chat"
+                className="mt-1.5 w-full resize-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-[var(--text-secondary)]">
+                API Key {editingExisting ? "（留空保留原 Key）" : ""}
+              </label>
+              <input
+                type="password"
+                value={fApiKey}
+                onChange={(e) => setFApiKey(e.target.value)}
+                placeholder={editingExisting ? "••••••••" : "sk-..."}
+                className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+              />
+            </div>
+
+            {fError && <div className="text-xs text-red-400">{fError}</div>}
+
+            <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={fSetDefault}
+                  onChange={(e) => setFSetDefault(e.target.checked)}
+                  className="h-4 w-4 accent-neutral-200"
+                />
+                <span>设为默认提供商</span>
+              </label>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFormOpen(false)}
+                  className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={fSaving}
+                  className="rounded-lg bg-[var(--text-primary)] px-4 py-1.5 text-xs font-medium text-[var(--bg-primary)] transition hover:opacity-90 disabled:opacity-50"
+                >
+                  {fSaving ? "保存中…" : "保存提供商"}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };
