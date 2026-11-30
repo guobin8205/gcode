@@ -84,7 +84,7 @@ fn match_slash_commands(input: &str) -> Vec<&'static SlashCommandDef> {
 struct TuiState {
     model_id: String,
     workspace_name: String,
-    auto_compact_threshold: usize,
+    context_window: usize,
     entries: Vec<TranscriptEntry>,
     input: InputState,
     /// 斜杠命令补全菜单当前高亮索引。
@@ -139,7 +139,7 @@ impl TuiState {
         store: &gcode_core::EventStore,
         model_id: String,
         workspace_name: String,
-        auto_compact_threshold: usize,
+        context_window: usize,
         permission_mode: PermissionMode,
     ) -> Self {
         let turn_counter = store.last_turn_id();
@@ -149,7 +149,7 @@ impl TuiState {
         Self {
             model_id,
             workspace_name,
-            auto_compact_threshold,
+            context_window,
             entries,
             input: InputState::default(),
             slash_selected: 0,
@@ -312,14 +312,14 @@ pub async fn run_tui_with_runtime(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| runtime.workspace_root.display().to_string());
-    let auto_compact_threshold = runtime.auto_compact_threshold;
+    let context_window = runtime.context_window;
     let policy = runtime.policy.clone();
     let initial_mode = policy.mode();
     let mut state = TuiState::from_store(
         &runtime.store,
         model_id,
         workspace_name,
-        auto_compact_threshold,
+        context_window,
         initial_mode,
     );
 
@@ -1256,9 +1256,9 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         .split(frame.area());
 
     let ctx_tokens = state.last_usage.prompt_tokens as usize;
-    let threshold = state.auto_compact_threshold.max(1);
-    let ctx_pct = ((ctx_tokens * 100) / threshold).min(999);
-    let ctx_color = if ctx_pct >= 85 {
+    let max_ctx = state.context_window.max(1);
+    let ctx_pct = ((ctx_tokens * 100) / max_ctx).min(999);
+    let ctx_color = if ctx_pct >= 80 {
         Color::Red
     } else if ctx_pct >= 65 {
         Color::Yellow
@@ -1297,7 +1297,7 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
             format!(
                 "{}/{} ({ctx_pct}%) ",
                 format_compact_tokens(ctx_tokens),
-                format_compact_tokens(threshold)
+                format_compact_tokens(max_ctx)
             ),
             Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
         ),

@@ -11,10 +11,11 @@ use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{
-    CompactionReport, DEFAULT_AUTO_COMPACT_THRESHOLD, DEFAULT_KEEP_RECENT_TOOLS,
-    DEFAULT_MAX_OLD_TOOL_CHARS, DEFAULT_MICRO_COMPACT_THRESHOLD, append_memory_markdown,
-    build_compaction_prompt, estimate_messages_tokens, find_compaction_split,
-    micro_compact_messages, parse_compaction_output, render_events_for_compaction,
+    CompactionReport, DEFAULT_AUTO_COMPACT_THRESHOLD, DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_KEEP_RECENT_TOOLS, DEFAULT_MAX_OLD_TOOL_CHARS, DEFAULT_MICRO_COMPACT_THRESHOLD,
+    append_memory_markdown, build_compaction_prompt, estimate_messages_tokens,
+    find_compaction_split, micro_compact_messages, parse_compaction_output,
+    render_events_for_compaction,
 };
 use crate::event_store::EventStore;
 use crate::governance::{ApprovalHandler, ApprovalOutcome, PermissionDecision, PermissionPolicy};
@@ -50,6 +51,7 @@ pub struct AgentRuntime {
     pub system_prompt: String,
     pub max_retries: usize,
     pub retry_base_ms: u64,
+    pub context_window: usize,
     pub micro_compact_threshold: usize,
     pub auto_compact_threshold: usize,
     active_cancel: Arc<RwLock<CancellationToken>>,
@@ -80,6 +82,7 @@ impl AgentRuntime {
             system_prompt: system_prompt.into(),
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_ms: DEFAULT_RETRY_BASE_MS,
+            context_window: DEFAULT_CONTEXT_WINDOW,
             micro_compact_threshold: DEFAULT_MICRO_COMPACT_THRESHOLD,
             auto_compact_threshold: DEFAULT_AUTO_COMPACT_THRESHOLD,
             active_cancel: Arc::new(RwLock::new(CancellationToken::new())),

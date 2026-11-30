@@ -6,10 +6,12 @@ use anyhow::Result;
 use chrono::Utc;
 use gcode_protocol::{EventKind, Message, Role, SessionEvent};
 
+/// 默认模型上下文窗口上限（200K tokens）。
+pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
 /// Micro-Compaction 触发阈值（估算 Token 数）；未超过时保持前缀原样以最大化 Prefix Cache 命中。
-pub const DEFAULT_MICRO_COMPACT_THRESHOLD: usize = 32_000;
-/// 自动全量压缩触发阈值（估算 Token 数）。
-pub const DEFAULT_AUTO_COMPACT_THRESHOLD: usize = 80_000;
+pub const DEFAULT_MICRO_COMPACT_THRESHOLD: usize = 64_000;
+/// 自动全量压缩触发阈值（200K 上下文的 80% = 160K tokens）。
+pub const DEFAULT_AUTO_COMPACT_THRESHOLD: usize = 160_000;
 /// Micro-Compaction 保留完整的最近工具输出条数。
 pub const DEFAULT_KEEP_RECENT_TOOLS: usize = 4;
 /// 早期工具输出折叠阈值（字符数）。
