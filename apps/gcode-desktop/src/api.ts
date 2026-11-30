@@ -148,6 +148,24 @@ export const switchSession = (session_id: string) =>
 export const openSession = (workspace: string, session_id: string) =>
   postJson("/api/sessions/open", { workspace, session_id });
 
+export const renameSession = (workspace: string, session_id: string, title: string) =>
+  postJson("/api/sessions/rename", { workspace, session_id, title });
+
+export const pinSession = (workspace: string, session_id: string, pinned: boolean) =>
+  postJson("/api/sessions/pin", { workspace, session_id, pinned });
+
+export const duplicateSession = (workspace: string, session_id: string) =>
+  postJson("/api/sessions/duplicate", { workspace, session_id });
+
+export const deleteSession = (workspace: string, session_id: string) =>
+  postJson("/api/sessions/delete", { workspace, session_id });
+
+export const exportSessionMarkdown = (workspace: string, session_id: string) =>
+  postJson<{ markdown: string }>("/api/sessions/export", { workspace, session_id });
+
+export const revealInExplorer = (path: string, select_file = false) =>
+  postJson("/api/reveal", { path, select_file });
+
 export const undoLastTurn = () => postJson("/api/turns/undo");
 
 export const forkTurn = (target_turn_id: number) =>

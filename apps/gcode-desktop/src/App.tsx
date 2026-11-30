@@ -5,10 +5,16 @@ import {
   connectEventSocket,
   createNewSession,
   deleteModelProfile,
+  deleteSession,
+  duplicateSession,
+  exportSessionMarkdown,
   fetchAppState,
   forkTurn,
   openSession,
+  pinSession,
   removeProject,
+  renameSession,
+  revealInExplorer,
   saveModelProfile,
   sendPrompt,
   submitApproval,
@@ -348,6 +354,44 @@ export default function App() {
             }}
             onRemoveProject={(path) => {
               void removeProject(path).then(refreshState);
+            }}
+            onRenameSession={(ws, sid, title) => {
+              void renameSession(ws, sid, title).then(() => {
+                void refreshState();
+                showToast(title ? `已重命名为：${title}` : "已恢复默认标题");
+              });
+            }}
+            onPinSession={(ws, sid, pinned) => {
+              void pinSession(ws, sid, pinned).then(() => {
+                void refreshState();
+                showToast(pinned ? "已置顶会话" : "已取消置顶");
+              });
+            }}
+            onDuplicateSession={(ws, sid) => {
+              void duplicateSession(ws, sid).then(refreshState);
+            }}
+            onCopySessionMarkdown={(ws, sid) => {
+              void exportSessionMarkdown(ws, sid).then(({ markdown }) => {
+                if (markdown) {
+                  void navigator.clipboard.writeText(markdown);
+                  showToast("已复制完整对话 (Markdown) 到剪贴板");
+                } else {
+                  showToast("当前会话暂无对话内容");
+                }
+              });
+            }}
+            onCopySessionId={(sid) => {
+              void navigator.clipboard.writeText(sid);
+              showToast(`已复制会话 ID: ${sid}`);
+            }}
+            onRevealPath={(path, selectFile) => {
+              void revealInExplorer(path, selectFile);
+            }}
+            onDeleteSession={(ws, sid) => {
+              void deleteSession(ws, sid).then(() => {
+                void refreshState();
+                showToast("已删除会话");
+              });
             }}
             onOpenSettings={(tab = "general") => {
               setSettingsTab(tab);

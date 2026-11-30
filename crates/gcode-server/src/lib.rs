@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,8 @@ pub struct SessionItemDto {
     pub session_id: String,
     pub turns: usize,
     pub preview: String,
+    pub title: Option<String>,
+    pub pinned: bool,
     pub updated_at_ms: u64,
 }
 
@@ -51,7 +53,17 @@ pub struct RecentThreadDto {
     pub session_id: String,
     pub turns: usize,
     pub preview: String,
+    pub title: Option<String>,
+    pub pinned: bool,
     pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionMetaEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default)]
+    pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,6 +154,14 @@ enum ServerTask {
     },
     RemoveProject {
         path: PathBuf,
+    },
+    DeleteSession {
+        workspace: PathBuf,
+        session_id: String,
+    },
+    DuplicateSession {
+        workspace: PathBuf,
+        session_id: String,
     },
 }
 
@@ -513,6 +533,136 @@ pub async fn start_server(
                             .await;
                     }
                 }
+                ServerTask::DeleteSession {
+                    workspace: target_ws,
+                    session_id,
+                } => {
+                    let clean = clean_canonical_path(&target_ws);
+                    let file_path = clean
+                        .join(".gcode")
+                        .join("sessions")
+                        .join(format!("{session_id}.jsonl"));
+                    let _ = std::fs::remove_file(&file_path);
+                    remove_session_meta(&clean, &session_id);
+
+                    // 若删除的是当前正在查看的会话，自动切到最新会话或新建一个空会话
+                    if clean == runtime.workspace_root && session_id == cur_session_id {
+                        let remaining = collect_workspace_sessions(&runtime.workspace_root);
+                        if let Some(next) = remaining.first() {
+                            if runtime.switch_session(&next.session_id, &worker_notif_tx).is_ok() {
+                                cur_session_id = next.session_id.clone();
+                            }
+                        } else {
+                            let new_id = Utc::now().format("%Y%m%d_%H%M%S").to_string();
+                            let new_path = runtime
+                                .workspace_root
+                                .join(".gcode")
+                                .join("sessions")
+                                .join(format!("{new_id}.jsonl"));
+                            if let Ok(mut new_store) = EventStore::open_or_create(&new_path) {
+                                let _ = new_store.append(
+                                    0,
+                                    None,
+                                    EventKind::SessionStarted {
+                                        session_id: new_id.clone(),
+                                        workspace: runtime.workspace_root.display().to_string(),
+                                        model_id: runtime.profile.model_id.clone(),
+                                    },
+                                );
+                                runtime.store = new_store;
+                                cur_session_id = new_id;
+                            }
+                        }
+                        *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
+                        let rebuilt_snap = build_snapshot(
+                            &runtime,
+                            cur_session_id.clone(),
+                            cur_profile.clone(),
+                        );
+                        let events = rebuilt_snap.events.clone();
+                        *worker_snapshot.write().await = rebuilt_snap;
+                        let _ = worker_notif_tx
+                            .send(ServerNotification::SessionRebuilt { events });
+                    } else {
+                        refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id)
+                            .await;
+                    }
+                }
+                ServerTask::DuplicateSession {
+                    workspace: target_ws,
+                    session_id,
+                } => {
+                    let clean = clean_canonical_path(&target_ws);
+                    let src_path = clean
+                        .join(".gcode")
+                        .join("sessions")
+                        .join(format!("{session_id}.jsonl"));
+                    if !src_path.exists() {
+                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                            message: format!("未找到要复制的会话: {session_id}"),
+                        });
+                        continue;
+                    }
+                    let new_id = format!(
+                        "{}_{:03}",
+                        Utc::now().format("%Y%m%d_%H%M%S"),
+                        Utc::now().timestamp_subsec_millis()
+                    );
+                    let dst_path = clean
+                        .join(".gcode")
+                        .join("sessions")
+                        .join(format!("{new_id}.jsonl"));
+                    if let Err(e) = std::fs::copy(&src_path, &dst_path) {
+                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                            message: format!("复制会话失败: {e}"),
+                        });
+                        continue;
+                    }
+                    // 继承原标题并加上 "(副本)" 后缀
+                    let mut meta = load_session_meta(&clean);
+                    let base_title = meta
+                        .get(&session_id)
+                        .and_then(|m| m.title.clone())
+                        .or_else(|| {
+                            collect_workspace_sessions(&clean)
+                                .into_iter()
+                                .find(|s| s.session_id == session_id)
+                                .map(|s| s.preview)
+                        })
+                        .unwrap_or_else(|| session_id.clone());
+                    meta.insert(
+                        new_id.clone(),
+                        SessionMetaEntry {
+                            title: Some(format!("{base_title} (副本)")),
+                            pinned: false,
+                        },
+                    );
+                    save_session_meta(&clean, &meta);
+
+                    // 若目标在当前工作区则直接切到新副本
+                    if clean == runtime.workspace_root {
+                        if runtime.switch_session(&new_id, &worker_notif_tx).is_ok() {
+                            cur_session_id = new_id;
+                            *worker_state.turn_counter.lock().unwrap() =
+                                runtime.store.last_turn_id();
+                            let rebuilt_snap = build_snapshot(
+                                &runtime,
+                                cur_session_id.clone(),
+                                cur_profile.clone(),
+                            );
+                            let events = rebuilt_snap.events.clone();
+                            *worker_snapshot.write().await = rebuilt_snap;
+                            let _ = worker_notif_tx
+                                .send(ServerNotification::SessionRebuilt { events });
+                        }
+                    } else {
+                        refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id)
+                            .await;
+                    }
+                    let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                        message: "已分叉为新会话副本".to_string(),
+                    });
+                }
                 ServerTask::SwitchWorkspace { path } => {
                     let clean = clean_canonical_path(&path);
                     if !clean.is_dir() {
@@ -587,6 +737,12 @@ pub async fn start_server(
         .route("/api/sessions/new", post(post_new_session))
         .route("/api/sessions/switch", post(post_switch_session))
         .route("/api/sessions/open", post(post_open_session))
+        .route("/api/sessions/rename", post(post_rename_session))
+        .route("/api/sessions/pin", post(post_pin_session))
+        .route("/api/sessions/duplicate", post(post_duplicate_session))
+        .route("/api/sessions/delete", post(post_delete_session))
+        .route("/api/sessions/export", post(post_export_session))
+        .route("/api/reveal", post(post_reveal_path))
         .route("/api/turns/undo", post(post_undo))
         .route("/api/turns/fork", post(post_fork))
         .route("/api/compact", post(post_compact))
@@ -909,6 +1065,140 @@ async fn post_open_session(
         session_id: req.session_id,
     });
     Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct RenameSessionReq {
+    workspace: String,
+    session_id: String,
+    title: String,
+}
+
+async fn post_rename_session(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<RenameSessionReq>,
+) -> impl IntoResponse {
+    let ws = clean_canonical_path(Path::new(&req.workspace));
+    let mut meta = load_session_meta(&ws);
+    let entry = meta.entry(req.session_id).or_default();
+    let trimmed = req.title.trim().to_string();
+    entry.title = if trimmed.is_empty() { None } else { Some(trimmed) };
+    save_session_meta(&ws, &meta);
+    refresh_projects_only(&state).await;
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct PinSessionReq {
+    workspace: String,
+    session_id: String,
+    pinned: bool,
+}
+
+async fn post_pin_session(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<PinSessionReq>,
+) -> impl IntoResponse {
+    let ws = clean_canonical_path(Path::new(&req.workspace));
+    let mut meta = load_session_meta(&ws);
+    let entry = meta.entry(req.session_id).or_default();
+    entry.pinned = req.pinned;
+    save_session_meta(&ws, &meta);
+    refresh_projects_only(&state).await;
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn post_duplicate_session(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<OpenSessionReq>,
+) -> impl IntoResponse {
+    let _ = state.task_tx.send(ServerTask::DuplicateSession {
+        workspace: PathBuf::from(req.workspace),
+        session_id: req.session_id,
+    });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn post_delete_session(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<OpenSessionReq>,
+) -> impl IntoResponse {
+    let _ = state.task_tx.send(ServerTask::DeleteSession {
+        workspace: PathBuf::from(req.workspace),
+        session_id: req.session_id,
+    });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn post_export_session(Json(req): Json<OpenSessionReq>) -> impl IntoResponse {
+    let ws = clean_canonical_path(Path::new(&req.workspace));
+    let file_path = ws
+        .join(".gcode")
+        .join("sessions")
+        .join(format!("{}.jsonl", req.session_id));
+    match EventStore::open_or_create(&file_path) {
+        Ok(store) => {
+            let md = render_events_to_markdown(&store.active_events());
+            (StatusCode::OK, Json(serde_json::json!({ "markdown": md })))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("导出失败: {e}") })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RevealReq {
+    path: String,
+    #[serde(default)]
+    select_file: bool,
+}
+
+async fn post_reveal_path(Json(req): Json<RevealReq>) -> impl IntoResponse {
+    let target = PathBuf::from(&req.path);
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        if req.select_file {
+            cmd.arg(format!("/select,{}", target.display()));
+        } else {
+            cmd.arg(&target);
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if req.select_file {
+            cmd.arg("-R");
+        }
+        cmd.arg(&target);
+        let _ = cmd.spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if req.select_file {
+            target.parent().unwrap_or(&target)
+        } else {
+            &target
+        };
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn refresh_projects_only(state: &Arc<ServerState>) {
+    let ws = {
+        let snap = state.snapshot.read().await;
+        PathBuf::from(&snap.workspace)
+    };
+    let sessions = collect_workspace_sessions(&ws);
+    let (projects, recent_threads) = collect_projects_and_recent(&ws);
+    let mut snap = state.snapshot.write().await;
+    snap.sessions = sessions;
+    snap.projects = projects;
+    snap.recent_threads = recent_threads;
 }
 
 #[derive(Deserialize)]
@@ -1245,18 +1535,83 @@ fn file_mtime_ms(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+fn session_meta_path(workspace: &Path) -> PathBuf {
+    workspace.join(".gcode").join("session_meta.json")
+}
+
+fn load_session_meta(workspace: &Path) -> HashMap<String, SessionMetaEntry> {
+    let path = session_meta_path(workspace);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_session_meta(workspace: &Path, meta: &HashMap<String, SessionMetaEntry>) {
+    let path = session_meta_path(workspace);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(meta) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn remove_session_meta(workspace: &Path, session_id: &str) {
+    let mut meta = load_session_meta(workspace);
+    if meta.remove(session_id).is_some() {
+        save_session_meta(workspace, &meta);
+    }
+}
+
+fn render_events_to_markdown(events: &[SessionEvent]) -> String {
+    let mut out = Vec::new();
+    for ev in events {
+        match &ev.kind {
+            EventKind::TurnStarted { user_input, .. } => {
+                out.push(format!("## User\n\n{user_input}"));
+            }
+            EventKind::AssistantMessage { content, .. } if !content.trim().is_empty() => {
+                out.push(format!("## Assistant\n\n{content}"));
+            }
+            EventKind::ToolResult {
+                tool_name,
+                output,
+                is_error,
+                ..
+            } => {
+                let status = if *is_error { "FAILED" } else { "OK" };
+                let snippet: String = output.chars().take(400).collect();
+                out.push(format!("> Tool `{tool_name}` ({status}): `{}`", snippet.replace('\n', " ")));
+            }
+            _ => {}
+        }
+    }
+    out.join("\n\n")
+}
+
 fn collect_workspace_sessions(workspace: &Path) -> Vec<SessionItemDto> {
+    let meta = load_session_meta(workspace);
     let mut list: Vec<SessionItemDto> = EventStore::list_sessions(workspace)
         .unwrap_or_default()
         .into_iter()
-        .map(|s| SessionItemDto {
-            updated_at_ms: file_mtime_ms(&s.path),
-            session_id: s.session_id,
-            turns: s.turns,
-            preview: s.preview,
+        .map(|s| {
+            let m = meta.get(&s.session_id);
+            SessionItemDto {
+                updated_at_ms: file_mtime_ms(&s.path),
+                title: m.and_then(|e| e.title.clone()),
+                pinned: m.is_some_and(|e| e.pinned),
+                session_id: s.session_id,
+                turns: s.turns,
+                preview: s.preview,
+            }
         })
         .collect();
-    list.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    list.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+    });
     list
 }
 
@@ -1290,6 +1645,8 @@ fn collect_projects_and_recent(
                 session_id: s.session_id.clone(),
                 turns: s.turns,
                 preview: s.preview.clone(),
+                title: s.title.clone(),
+                pinned: s.pinned,
                 updated_at_ms: s.updated_at_ms,
             });
         }
@@ -1301,7 +1658,11 @@ fn collect_projects_and_recent(
         });
     }
 
-    recent.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    recent.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+    });
     recent.truncate(30);
     (projects, recent)
 }

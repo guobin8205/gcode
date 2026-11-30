@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Folder,
   FolderOpen,
@@ -13,6 +13,14 @@ import {
   Clock,
   Layers,
   Plus,
+  Pin,
+  PinOff,
+  Pencil,
+  CopyPlus,
+  FileText,
+  Hash,
+  FolderSearch,
+  Trash2,
 } from "lucide-react";
 import { isTauriEnv, pickWorkspaceFolder } from "../api";
 import type {
@@ -34,10 +42,26 @@ interface SidebarProps {
   onOpenSession: (workspace: string, sessionId: string) => void;
   onSwitchWorkspace: (path: string) => void;
   onRemoveProject: (path: string) => void;
+  onRenameSession: (workspace: string, sessionId: string, title: string) => void;
+  onPinSession: (workspace: string, sessionId: string, pinned: boolean) => void;
+  onDuplicateSession: (workspace: string, sessionId: string) => void;
+  onCopySessionMarkdown: (workspace: string, sessionId: string) => void;
+  onCopySessionId: (sessionId: string) => void;
+  onRevealPath: (path: string, selectFile: boolean) => void;
+  onDeleteSession: (workspace: string, sessionId: string) => void;
   onOpenSettings: (tab?: "general" | "models" | "permissions" | "tools") => void;
 }
 
 type SidebarView = "projects" | "recent";
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  workspace: string;
+  sessionId: string;
+  displayTitle: string;
+  pinned: boolean;
+}
 
 function formatRelativeTime(ms: number): string {
   if (!ms) return "";
@@ -65,6 +89,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenSession,
   onSwitchWorkspace,
   onRemoveProject,
+  onRenameSession,
+  onPinSession,
+  onDuplicateSession,
+  onCopySessionMarkdown,
+  onCopySessionId,
+  onRevealPath,
+  onDeleteSession,
   onOpenSettings,
 }) => {
   const [view, setView] = useState<SidebarView>("projects");
@@ -72,12 +103,40 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [wsDraft, setWsDraft] = useState("");
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
 
-  // 当前活跃项目自动保持展开
+  // 右键菜单与内联重命名状态
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [renamingKey, setRenamingKey] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     setCollapsedProjects((prev) =>
       prev[workspace] ? { ...prev, [workspace]: false } : prev
     );
   }, [workspace]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setCtxMenu(null);
+        setConfirmDelete(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setCtxMenu(null);
+        setConfirmDelete(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [ctxMenu]);
 
   const effectiveProjects: ProjectThreadsDto[] =
     projects.length > 0
@@ -93,6 +152,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           session_id: s.session_id,
           turns: s.turns,
           preview: s.preview,
+          title: s.title,
+          pinned: s.pinned,
           updated_at_ms: s.updated_at_ms || 0,
         }));
 
@@ -119,6 +180,46 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const toggleProject = (path: string) => {
     setCollapsedProjects((prev) => ({ ...prev, [path]: !prev[path] }));
+  };
+
+  const openContextMenu = (
+    e: React.MouseEvent,
+    ws: string,
+    sessionId: string,
+    displayTitle: string,
+    pinned: boolean
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 220;
+    const menuHeight = 320;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 8);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 8);
+    setConfirmDelete(false);
+    setCtxMenu({
+      x: Math.max(8, x),
+      y: Math.max(8, y),
+      workspace: ws,
+      sessionId,
+      displayTitle,
+      pinned,
+    });
+  };
+
+  const startInlineRename = (ws: string, sessionId: string, currentTitle: string) => {
+    setRenamingKey(`${ws}::${sessionId}`);
+    setRenameDraft(currentTitle);
+    setCtxMenu(null);
+  };
+
+  const commitInlineRename = (ws: string, sessionId: string) => {
+    onRenameSession(ws, sessionId, renameDraft.trim());
+    setRenamingKey(null);
+  };
+
+  const sessionLogPath = (ws: string, sid: string) => {
+    const sep = ws.includes("\\") ? "\\" : "/";
+    return `${ws.replace(/[\\/]+$/, "")}${sep}.gcode${sep}sessions${sep}${sid}.jsonl`;
   };
 
   return (
@@ -158,7 +259,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* 手动输入项目路径（浏览器模式回退） */}
       {addingProject && (
         <div className="px-2.5 pt-2">
           <div className="flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-primary)] px-2 py-1.5">
@@ -222,7 +322,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             const collapsed = Boolean(collapsedProjects[proj.path]);
             return (
               <div key={proj.path} className="space-y-0.5">
-                {/* 项目分组头 */}
                 <div className="group flex items-center justify-between rounded-md px-1.5 py-1.5 transition hover:bg-[var(--bg-elevated)]">
                   <button
                     onClick={() => toggleProject(proj.path)}
@@ -276,7 +375,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   </div>
                 </div>
 
-                {/* 该项目下的历史对话 */}
                 {!collapsed && (
                   <div className="ml-3.5 border-l border-[var(--border-subtle)] pl-2 space-y-0.5">
                     {proj.sessions.length === 0 ? (
@@ -287,18 +385,56 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       proj.sessions.map((s) => {
                         const active =
                           isCurrentProj && s.session_id === currentSessionId;
+                        const displayTitle = s.title || s.preview || "新对话";
+                        const itemKey = `${proj.path}::${s.session_id}`;
+                        const isRenaming = renamingKey === itemKey;
+
+                        if (isRenaming) {
+                          return (
+                            <div
+                              key={s.session_id}
+                              className="flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-primary)] px-2 py-1"
+                            >
+                              <input
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter")
+                                    commitInlineRename(proj.path, s.session_id);
+                                  if (e.key === "Escape") setRenamingKey(null);
+                                }}
+                                onBlur={() => commitInlineRename(proj.path, s.session_id)}
+                                autoFocus
+                                className="w-full bg-transparent text-sm text-[var(--text-primary)] outline-none"
+                              />
+                            </div>
+                          );
+                        }
+
                         return (
                           <button
                             key={s.session_id}
                             onClick={() => onOpenSession(proj.path, s.session_id)}
+                            onContextMenu={(e) =>
+                              openContextMenu(
+                                e,
+                                proj.path,
+                                s.session_id,
+                                displayTitle,
+                                Boolean(s.pinned)
+                              )
+                            }
                             className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition ${
                               active
                                 ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
                                 : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
                             }`}
                           >
-                            <span className="truncate text-sm">
-                              {s.preview || "新对话"}
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              {s.pinned && (
+                                <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                              )}
+                              <span className="truncate text-sm">{displayTitle}</span>
                             </span>
                             <span className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums">
                               {s.turns}
@@ -321,10 +457,45 @@ export const Sidebar: React.FC<SidebarProps> = ({
             const active =
               item.workspace === workspace &&
               item.session_id === currentSessionId;
+            const displayTitle = item.title || item.preview || "新对话";
+            const itemKey = `${item.workspace}::${item.session_id}`;
+            const isRenaming = renamingKey === itemKey;
+
+            if (isRenaming) {
+              return (
+                <div
+                  key={itemKey}
+                  className="flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-primary)] px-2.5 py-1.5"
+                >
+                  <input
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter")
+                        commitInlineRename(item.workspace, item.session_id);
+                      if (e.key === "Escape") setRenamingKey(null);
+                    }}
+                    onBlur={() => commitInlineRename(item.workspace, item.session_id)}
+                    autoFocus
+                    className="w-full bg-transparent text-sm text-[var(--text-primary)] outline-none"
+                  />
+                </div>
+              );
+            }
+
             return (
               <button
-                key={`${item.workspace}-${item.session_id}`}
+                key={itemKey}
                 onClick={() => onOpenSession(item.workspace, item.session_id)}
+                onContextMenu={(e) =>
+                  openContextMenu(
+                    e,
+                    item.workspace,
+                    item.session_id,
+                    displayTitle,
+                    Boolean(item.pinned)
+                  )
+                }
                 className={`flex w-full flex-col rounded-md px-2.5 py-2 text-left transition ${
                   active
                     ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
@@ -332,12 +503,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`truncate text-sm ${
-                      active ? "font-medium text-[var(--text-primary)]" : ""
-                    }`}
-                  >
-                    {item.preview || "新对话"}
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    {item.pinned && (
+                      <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <span
+                      className={`truncate text-sm ${
+                        active ? "font-medium text-[var(--text-primary)]" : ""
+                      }`}
+                    >
+                      {displayTitle}
+                    </span>
                   </span>
                   <span className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums">
                     {formatRelativeTime(item.updated_at_ms)}
@@ -378,6 +554,123 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span className="text-xs text-[var(--text-muted)] font-mono">Ctrl+,</span>
         </button>
       </div>
+
+      {/* Codex 风格会话右键上下文菜单 */}
+      {ctxMenu && (
+        <div
+          ref={menuRef}
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          className="fixed z-50 w-56 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl"
+        >
+          <button
+            onClick={() =>
+              startInlineRename(
+                ctxMenu.workspace,
+                ctxMenu.sessionId,
+                ctxMenu.displayTitle
+              )
+            }
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+          >
+            <Pencil className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            <span>重命名</span>
+          </button>
+
+          <button
+            onClick={() => {
+              onPinSession(ctxMenu.workspace, ctxMenu.sessionId, !ctxMenu.pinned);
+              setCtxMenu(null);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+          >
+            {ctxMenu.pinned ? (
+              <PinOff className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            ) : (
+              <Pin className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            )}
+            <span>{ctxMenu.pinned ? "取消置顶" : "置顶会话"}</span>
+          </button>
+
+          <button
+            onClick={() => {
+              onDuplicateSession(ctxMenu.workspace, ctxMenu.sessionId);
+              setCtxMenu(null);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+          >
+            <CopyPlus className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            <span>分叉为新会话</span>
+          </button>
+
+          <button
+            onClick={() => {
+              onCopySessionMarkdown(ctxMenu.workspace, ctxMenu.sessionId);
+              setCtxMenu(null);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+          >
+            <FileText className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            <span>复制完整对话 (MD)</span>
+          </button>
+
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+          <button
+            onClick={() => {
+              onCopySessionId(ctxMenu.sessionId);
+              setCtxMenu(null);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Hash className="h-3.5 w-3.5" />
+            <span>复制会话 ID</span>
+          </button>
+
+          <button
+            onClick={() => {
+              onRevealPath(sessionLogPath(ctxMenu.workspace, ctxMenu.sessionId), true);
+              setCtxMenu(null);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <FolderSearch className="h-3.5 w-3.5" />
+            <span>定位会话日志文件</span>
+          </button>
+
+          <button
+            onClick={() => {
+              onRevealPath(ctxMenu.workspace, false);
+              setCtxMenu(null);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>打开项目文件夹</span>
+          </button>
+
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+          <button
+            onClick={() => {
+              if (!confirmDelete) {
+                setConfirmDelete(true);
+                return;
+              }
+              onDeleteSession(ctxMenu.workspace, ctxMenu.sessionId);
+              setCtxMenu(null);
+              setConfirmDelete(false);
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm transition ${
+              confirmDelete
+                ? "bg-red-500/20 font-medium text-red-300"
+                : "text-red-400 hover:bg-red-500/15"
+            }`}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>{confirmDelete ? "再次点击确认删除" : "删除会话"}</span>
+          </button>
+        </div>
+      )}
     </aside>
   );
 };

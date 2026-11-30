@@ -66,6 +66,8 @@ export interface SessionItemDto {
   session_id: string;
   turns: number;
   preview: string;
+  title?: string | null;
+  pinned?: boolean;
   updated_at_ms?: number;
 }
 
@@ -81,6 +83,8 @@ export interface RecentThreadDto {
   session_id: string;
   turns: number;
   preview: string;
+  title?: string | null;
+  pinned?: boolean;
   updated_at_ms: number;
 }
 
