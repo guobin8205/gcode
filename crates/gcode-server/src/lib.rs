@@ -1,0 +1,889 @@
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures::{SinkExt, StreamExt};
+use gcode_core::{
+    AgentRuntime, ApprovalOutcome, ChannelApprovalHandler, ChannelQuestionHandler, EventStore,
+    PermissionMode, PermissionPolicy, build_default_system_prompt,
+};
+use gcode_models::{
+    ApiProtocol, ModelProfile, ProviderConfig, build_provider, infer_model_family,
+    list_available_profiles, load_gcode_config, resolve_profile,
+};
+use gcode_protocol::{EventKind, ServerNotification, SessionEvent, TokenUsage};
+use gcode_tools::default_core_registry;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use tower_http::cors::{Any, CorsLayer};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionItemDto {
+    pub session_id: String,
+    pub turns: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolItemDto {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingApprovalDto {
+    pub call_id: String,
+    pub tool_name: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingQuestionDto {
+    pub call_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppStateSnapshot {
+    pub workspace: String,
+    pub workspace_name: String,
+    pub current_session_id: String,
+    pub model_id: String,
+    pub current_profile: Option<String>,
+    pub available_profiles: Vec<String>,
+    pub permission_mode: String,
+    pub context_window: usize,
+    pub is_running: bool,
+    pub queued_count: usize,
+    pub last_usage: TokenUsage,
+    pub events: Vec<SessionEvent>,
+    pub sessions: Vec<SessionItemDto>,
+    pub tools: Vec<ToolItemDto>,
+    pub mcp_status: String,
+    pub pending_approval: Option<PendingApprovalDto>,
+    pub pending_question: Option<PendingQuestionDto>,
+}
+
+enum ServerTask {
+    Prompt {
+        turn_id: u64,
+        prompt: String,
+        cancel: CancellationToken,
+    },
+    Compact {
+        turn_id: u64,
+        cancel: CancellationToken,
+    },
+    Undo,
+    Fork {
+        target_turn_id: u64,
+    },
+    SwitchModel {
+        profile: String,
+    },
+    SwitchSession {
+        session_id: String,
+    },
+    NewSession,
+    SwitchWorkspace {
+        path: PathBuf,
+    },
+}
+
+struct ServerState {
+    task_tx: mpsc::UnboundedSender<ServerTask>,
+    approval_broker: Arc<ChannelApprovalHandler>,
+    question_broker: Arc<ChannelQuestionHandler>,
+    policy: Arc<PermissionPolicy>,
+    broadcast_tx: broadcast::Sender<String>,
+    snapshot: Arc<RwLock<AppStateSnapshot>>,
+    cancel_queue: Mutex<VecDeque<CancellationToken>>,
+    turn_counter: Mutex<u64>,
+}
+
+/// 启动内嵌或独立的 `gcode-server`（HTTP REST + WebSocket），返回实际监听地址与后台句柄。
+pub async fn start_server(
+    workspace: PathBuf,
+    profile_opt: Option<String>,
+    bind_addr: SocketAddr,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let workspace = clean_canonical_path(&workspace);
+    let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<ServerNotification>();
+    let approval_broker = ChannelApprovalHandler::new(notif_tx.clone());
+    let question_broker = ChannelQuestionHandler::new(notif_tx.clone());
+
+    let (runtime, current_session_id, current_profile) = build_runtime_for_workspace(
+        &workspace,
+        profile_opt,
+        approval_broker.clone(),
+        question_broker.clone(),
+        true,
+    )
+    .await?;
+
+    let policy = runtime.policy.clone();
+    let initial_turn = runtime.store.last_turn_id();
+    let initial_snapshot = build_snapshot(
+        &runtime,
+        current_session_id.clone(),
+        current_profile.clone(),
+    );
+
+    let snapshot = Arc::new(RwLock::new(initial_snapshot));
+    let (broadcast_tx, _) = broadcast::channel::<String>(512);
+    let (task_tx, mut task_rx) = mpsc::unbounded_channel::<ServerTask>();
+
+    let state = Arc::new(ServerState {
+        task_tx,
+        approval_broker: approval_broker.clone(),
+        question_broker: question_broker.clone(),
+        policy,
+        broadcast_tx: broadcast_tx.clone(),
+        snapshot: snapshot.clone(),
+        cancel_queue: Mutex::new(VecDeque::new()),
+        turn_counter: Mutex::new(initial_turn),
+    });
+
+    // 转发器：接收 AgentRuntime 推送的 ServerNotification，实时更新快照并广播给所有 WebSocket 客户端
+    let fwd_snapshot = snapshot.clone();
+    let fwd_broadcast = broadcast_tx.clone();
+    let fwd_state = state.clone();
+    tokio::spawn(async move {
+        while let Some(notif) = notif_rx.recv().await {
+            {
+                let mut snap = fwd_snapshot.write().await;
+                match &notif {
+                    ServerNotification::ApprovalRequired {
+                        call_id,
+                        tool_name,
+                        summary,
+                    } => {
+                        snap.pending_approval = Some(PendingApprovalDto {
+                            call_id: call_id.clone(),
+                            tool_name: tool_name.clone(),
+                            summary: summary.clone(),
+                        });
+                    }
+                    ServerNotification::QuestionRequired {
+                        call_id,
+                        question,
+                        options,
+                    } => {
+                        snap.pending_question = Some(PendingQuestionDto {
+                            call_id: call_id.clone(),
+                            question: question.clone(),
+                            options: options.clone(),
+                        });
+                    }
+                    ServerNotification::ModelSwitched { model_id } => {
+                        snap.model_id = model_id.clone();
+                    }
+                    ServerNotification::SessionRebuilt { events } => {
+                        snap.events = events.clone();
+                        snap.last_usage = extract_last_usage(events);
+                    }
+                    ServerNotification::EventAppended { event } => {
+                        if !event.ignorable {
+                            snap.events.push(event.clone());
+                        }
+                        match &event.kind {
+                            EventKind::AssistantMessage { usage, .. } => {
+                                if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+                                    snap.last_usage = usage.clone();
+                                }
+                            }
+                            EventKind::TurnFinished { .. } => {
+                                let mut q = fwd_state.cancel_queue.lock().unwrap();
+                                q.pop_front();
+                                snap.is_running = !q.is_empty();
+                                snap.queued_count = q.len().saturating_sub(1);
+                                snap.pending_approval = None;
+                                snap.pending_question = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(json) = serde_json::to_string(&notif) {
+                let _ = fwd_broadcast.send(json);
+            }
+        }
+    });
+
+    // 独占持有 AgentRuntime 的后台 Worker 线程
+    let worker_snapshot = snapshot.clone();
+    let worker_state = state.clone();
+    let worker_notif_tx = notif_tx.clone();
+    let worker_approval = approval_broker.clone();
+    let worker_question = question_broker.clone();
+    tokio::spawn(async move {
+        let mut runtime = runtime;
+        let mut cur_session_id = current_session_id;
+        let mut cur_profile = current_profile;
+
+        while let Some(task) = task_rx.recv().await {
+            match task {
+                ServerTask::Prompt {
+                    turn_id,
+                    prompt,
+                    cancel,
+                } => {
+                    if let Err(e) = runtime
+                        .run_turn(turn_id, prompt, cancel, &worker_notif_tx)
+                        .await
+                    {
+                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                            message: format!("执行异常: {e}"),
+                        });
+                        emit_turn_finished(&worker_notif_tx);
+                    }
+                    refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id).await;
+                }
+                ServerTask::Compact { turn_id, cancel } => {
+                    match runtime.compact(turn_id, 2, cancel, &worker_notif_tx).await {
+                        Ok(report) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: if report.compacted {
+                                    format!(
+                                        "已完成上下文压缩：约 {} → {} tokens（{}）",
+                                        report.before_tokens, report.after_tokens, report.reason
+                                    )
+                                } else {
+                                    report.reason
+                                },
+                            });
+                        }
+                        Err(e) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("压缩失败: {e}"),
+                            });
+                        }
+                    }
+                    emit_turn_finished(&worker_notif_tx);
+                }
+                ServerTask::Undo => {
+                    match runtime.undo_last_turn(&worker_notif_tx) {
+                        Ok(rep) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: rep.message,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("撤销失败: {e}"),
+                            });
+                        }
+                    }
+                    *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
+                    refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id).await;
+                    emit_turn_finished(&worker_notif_tx);
+                }
+                ServerTask::Fork { target_turn_id } => {
+                    match runtime.rollback_to_turn(target_turn_id, &worker_notif_tx) {
+                        Ok(rep) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: rep.message,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("回滚失败: {e}"),
+                            });
+                        }
+                    }
+                    *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
+                    refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id).await;
+                    emit_turn_finished(&worker_notif_tx);
+                }
+                ServerTask::SwitchModel { profile } => {
+                    match resolve_profile(&runtime.workspace_root, &profile) {
+                        Ok(cfg) => {
+                            let new_id = cfg.model_id.clone();
+                            runtime.switch_model(&cfg, &worker_notif_tx);
+                            cur_profile = Some(profile.clone());
+                            {
+                                let mut snap = worker_snapshot.write().await;
+                                snap.model_id = new_id.clone();
+                                snap.current_profile = cur_profile.clone();
+                            }
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("已切换模型 → {new_id}（profile: {profile}）"),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("切换模型失败: {e}"),
+                            });
+                        }
+                    }
+                }
+                ServerTask::SwitchSession { session_id } => {
+                    match runtime.switch_session(&session_id, &worker_notif_tx) {
+                        Ok(_) => {
+                            cur_session_id = session_id.clone();
+                            *worker_state.turn_counter.lock().unwrap() =
+                                runtime.store.last_turn_id();
+                            refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id)
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("切换会话失败: {e}"),
+                            });
+                        }
+                    }
+                }
+                ServerTask::NewSession => {
+                    let new_id = Utc::now().format("%Y%m%d_%H%M%S").to_string();
+                    let path = runtime
+                        .workspace_root
+                        .join(".gcode")
+                        .join("sessions")
+                        .join(format!("{new_id}.jsonl"));
+                    if let Ok(mut new_store) = EventStore::open_or_create(&path) {
+                        let _ = new_store.append(
+                            0,
+                            None,
+                            EventKind::SessionStarted {
+                                session_id: new_id.clone(),
+                                workspace: runtime.workspace_root.display().to_string(),
+                                model_id: runtime.profile.model_id.clone(),
+                            },
+                        );
+                        runtime.store = new_store;
+                        cur_session_id = new_id;
+                        *worker_state.turn_counter.lock().unwrap() = 0;
+                        let active = runtime.store.active_events();
+                        let _ = worker_notif_tx
+                            .send(ServerNotification::SessionRebuilt { events: active });
+                        refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id)
+                            .await;
+                    }
+                }
+                ServerTask::SwitchWorkspace { path } => {
+                    let clean = clean_canonical_path(&path);
+                    if !clean.is_dir() {
+                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                            message: format!("目录不存在: {}", clean.display()),
+                        });
+                        continue;
+                    }
+                    let current_mode = runtime.policy.mode();
+                    match build_runtime_for_workspace(
+                        &clean,
+                        cur_profile.clone(),
+                        worker_approval.clone(),
+                        worker_question.clone(),
+                        true,
+                    )
+                    .await
+                    {
+                        Ok((new_rt, new_sid, new_prof)) => {
+                            new_rt.policy.set_mode(current_mode);
+                            runtime = new_rt;
+                            cur_session_id = new_sid;
+                            cur_profile = new_prof;
+                            *worker_state.turn_counter.lock().unwrap() =
+                                runtime.store.last_turn_id();
+                            let rebuilt_snap = build_snapshot(
+                                &runtime,
+                                cur_session_id.clone(),
+                                cur_profile.clone(),
+                            );
+                            let events = rebuilt_snap.events.clone();
+                            *worker_snapshot.write().await = rebuilt_snap;
+                            let _ = worker_notif_tx
+                                .send(ServerNotification::SessionRebuilt { events });
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("已切换工作区 → {}", clean.display()),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("切换工作区失败: {e}"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let app = Router::new()
+        .route("/api/health", get(|| async { Json(serde_json::json!({ "ok": true })) }))
+        .route("/api/state", get(get_state))
+        .route("/api/prompt", post(post_prompt))
+        .route("/api/abort", post(post_abort))
+        .route("/api/approval", post(post_approval))
+        .route("/api/question", post(post_question))
+        .route("/api/settings/model", post(post_model))
+        .route("/api/settings/mode", post(post_mode))
+        .route("/api/workspace", post(post_workspace))
+        .route("/api/sessions/new", post(post_new_session))
+        .route("/api/sessions/switch", post(post_switch_session))
+        .route("/api/turns/undo", post(post_undo))
+        .route("/api/turns/fork", post(post_fork))
+        .route("/api/compact", post(post_compact))
+        .route("/ws", get(ws_handler))
+        .layer(cors)
+        .with_state(state);
+
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    Ok((local_addr, handle))
+}
+
+async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let mut snap = state.snapshot.read().await.clone();
+    snap.permission_mode = state.policy.mode().label().to_string();
+    Json(snap)
+}
+
+#[derive(Deserialize)]
+struct PromptReq {
+    prompt: String,
+    #[serde(default)]
+    interrupt: bool,
+}
+
+async fn post_prompt(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<PromptReq>,
+) -> impl IntoResponse {
+    let trimmed = req.prompt.trim().to_string();
+    if trimmed.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "empty prompt" })));
+    }
+
+    if req.interrupt {
+        let q = state.cancel_queue.lock().unwrap();
+        if let Some(c) = q.front() {
+            c.cancel();
+        }
+    }
+
+    let turn_id = {
+        let mut tc = state.turn_counter.lock().unwrap();
+        *tc += 1;
+        *tc
+    };
+    let cancel = CancellationToken::new();
+    let (is_running, queued_count) = {
+        let mut q = state.cancel_queue.lock().unwrap();
+        q.push_back(cancel.clone());
+        (true, q.len().saturating_sub(1))
+    };
+    {
+        let mut snap = state.snapshot.write().await;
+        snap.is_running = is_running;
+        snap.queued_count = queued_count;
+    }
+
+    let _ = state.task_tx.send(ServerTask::Prompt {
+        turn_id,
+        prompt: trimmed,
+        cancel,
+    });
+    (StatusCode::OK, Json(serde_json::json!({ "turn_id": turn_id })))
+}
+
+async fn post_abort(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let q = state.cancel_queue.lock().unwrap();
+    if let Some(c) = q.front() {
+        c.cancel();
+    }
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct ApprovalReq {
+    call_id: String,
+    decision: String,
+}
+
+async fn post_approval(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ApprovalReq>,
+) -> impl IntoResponse {
+    let outcome = match req.decision.as_str() {
+        "allow_once" => ApprovalOutcome::AllowOnce,
+        "allow_session" => ApprovalOutcome::AllowSession,
+        _ => ApprovalOutcome::Deny,
+    };
+    state.approval_broker.resolve(&req.call_id, outcome);
+    state.snapshot.write().await.pending_approval = None;
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct QuestionReq {
+    call_id: String,
+    choice: Option<String>,
+}
+
+async fn post_question(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<QuestionReq>,
+) -> impl IntoResponse {
+    state.question_broker.resolve(&req.call_id, req.choice);
+    state.snapshot.write().await.pending_question = None;
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct ModelReq {
+    profile: String,
+}
+
+async fn post_model(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ModelReq>,
+) -> impl IntoResponse {
+    let _ = state
+        .task_tx
+        .send(ServerTask::SwitchModel { profile: req.profile });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct ModeReq {
+    mode: String,
+}
+
+async fn post_mode(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ModeReq>,
+) -> impl IntoResponse {
+    if let Some(m) = PermissionMode::parse(&req.mode) {
+        state.policy.set_mode(m);
+        state.snapshot.write().await.permission_mode = m.label().to_string();
+        (StatusCode::OK, Json(serde_json::json!({ "mode": m.label() })))
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid permission mode" })),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceReq {
+    path: String,
+}
+
+async fn post_workspace(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<WorkspaceReq>,
+) -> impl IntoResponse {
+    let _ = state.task_tx.send(ServerTask::SwitchWorkspace {
+        path: PathBuf::from(req.path),
+    });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn post_new_session(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let _ = state.task_tx.send(ServerTask::NewSession);
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct SwitchSessionReq {
+    session_id: String,
+}
+
+async fn post_switch_session(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<SwitchSessionReq>,
+) -> impl IntoResponse {
+    let _ = state.task_tx.send(ServerTask::SwitchSession {
+        session_id: req.session_id,
+    });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn post_undo(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let cancel = CancellationToken::new();
+    state.cancel_queue.lock().unwrap().push_back(cancel);
+    state.snapshot.write().await.is_running = true;
+    let _ = state.task_tx.send(ServerTask::Undo);
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct ForkReq {
+    target_turn_id: u64,
+}
+
+async fn post_fork(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ForkReq>,
+) -> impl IntoResponse {
+    let cancel = CancellationToken::new();
+    state.cancel_queue.lock().unwrap().push_back(cancel);
+    state.snapshot.write().await.is_running = true;
+    let _ = state.task_tx.send(ServerTask::Fork {
+        target_turn_id: req.target_turn_id,
+    });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn post_compact(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let turn_id = *state.turn_counter.lock().unwrap();
+    let cancel = CancellationToken::new();
+    state.cancel_queue.lock().unwrap().push_back(cancel.clone());
+    state.snapshot.write().await.is_running = true;
+    let _ = state.task_tx.send(ServerTask::Compact { turn_id, cancel });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<ServerState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = state.broadcast_tx.subscribe();
+
+    let send_task = tokio::spawn(async move {
+        while let Ok(msg) = rx.recv().await {
+            if sender.send(WsMessage::Text(msg.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(_)) = receiver.next().await {}
+    send_task.abort();
+}
+
+async fn build_runtime_for_workspace(
+    workspace: &Path,
+    profile_opt: Option<String>,
+    approval: Arc<ChannelApprovalHandler>,
+    question: Arc<ChannelQuestionHandler>,
+    continue_latest: bool,
+) -> Result<(AgentRuntime, String, Option<String>)> {
+    let gcode_cfg = load_gcode_config(workspace);
+    let effective_profile = profile_opt.or_else(|| gcode_cfg.default_profile.clone());
+
+    let (config, resolved_profile_name) = if let Some(p) = &effective_profile {
+        match resolve_profile(workspace, p) {
+            Ok(cfg) => (cfg, Some(p.clone())),
+            Err(_) => (default_fallback_config(), None),
+        }
+    } else {
+        // 自动尝试读取第一个可用配置（如 zhipu/deepseek/kimi），确保开箱即用
+        let candidates = list_available_profiles(workspace);
+        if let Some(first) = candidates.first()
+            && let Ok(cfg) = resolve_profile(workspace, first)
+        {
+            (cfg, Some(first.clone()))
+        } else {
+            (default_fallback_config(), None)
+        }
+    };
+
+    let sessions_dir = workspace.join(".gcode").join("sessions");
+    let (mut store, session_id, resumed) = if continue_latest
+        && let Ok(Some((id, path))) = EventStore::find_latest_session_path(workspace)
+    {
+        (EventStore::open_or_create(&path)?, id, true)
+    } else {
+        let id = Utc::now().format("%Y%m%d_%H%M%S").to_string();
+        let path = sessions_dir.join(format!("{id}.jsonl"));
+        (EventStore::open_or_create(&path)?, id, false)
+    };
+
+    if !resumed {
+        store.append(
+            0,
+            None,
+            EventKind::SessionStarted {
+                session_id: session_id.clone(),
+                workspace: workspace.display().to_string(),
+                model_id: config.model_id.clone(),
+            },
+        )?;
+    }
+
+    let provider = build_provider(&config);
+    let profile = ModelProfile::for_model(config.family, &config.model_id);
+    let system_prompt = build_default_system_prompt(workspace);
+
+    let mut runtime = AgentRuntime::new(
+        workspace,
+        provider,
+        profile,
+        default_core_registry(),
+        store,
+        approval,
+        system_prompt,
+    );
+    if let Some(mode_str) = &gcode_cfg.default_mode
+        && let Some(mode) = PermissionMode::parse(mode_str)
+    {
+        runtime.policy.set_mode(mode);
+    }
+    if let Some(ctx_win) = gcode_cfg.context_window {
+        runtime.context_window = ctx_win.max(16_000);
+        runtime.auto_compact_threshold = (runtime.context_window * 80) / 100;
+    }
+    runtime.enable_subagent_tool();
+    runtime.enable_ask_user_tool(question);
+    runtime.load_mcp_servers().await;
+
+    Ok((runtime, session_id, resolved_profile_name))
+}
+
+fn default_fallback_config() -> ProviderConfig {
+    let base_url = std::env::var("GCODE_BASE_URL")
+        .unwrap_or_else(|_| "https://api.deepseek.com/v1".to_string());
+    let api_key = std::env::var("GCODE_API_KEY")
+        .or_else(|_| std::env::var("DEEPSEEK_API_KEY"))
+        .unwrap_or_default();
+    let model_id = "deepseek-reasoner".to_string();
+    let family = infer_model_family(&model_id, &base_url);
+    ProviderConfig {
+        base_url,
+        api_key,
+        model_id,
+        family,
+        protocol: ApiProtocol::OpenAiCompatible,
+    }
+}
+
+fn build_snapshot(
+    runtime: &AgentRuntime,
+    current_session_id: String,
+    current_profile: Option<String>,
+) -> AppStateSnapshot {
+    let events = runtime.store.active_events();
+    let last_usage = extract_last_usage(&events);
+    let sessions = EventStore::list_sessions(&runtime.workspace_root)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| SessionItemDto {
+            session_id: s.session_id,
+            turns: s.turns,
+            preview: s.preview,
+        })
+        .collect();
+    let tools = runtime
+        .tools
+        .definitions()
+        .into_iter()
+        .map(|d| ToolItemDto {
+            name: d.name,
+            description: d.description,
+        })
+        .collect();
+    let workspace_name = runtime
+        .workspace_root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| runtime.workspace_root.display().to_string());
+
+    AppStateSnapshot {
+        workspace: runtime.workspace_root.display().to_string(),
+        workspace_name,
+        current_session_id,
+        model_id: runtime.profile.model_id.clone(),
+        current_profile,
+        available_profiles: list_available_profiles(&runtime.workspace_root),
+        permission_mode: runtime.policy.mode().label().to_string(),
+        context_window: runtime.context_window,
+        is_running: false,
+        queued_count: 0,
+        last_usage,
+        events,
+        sessions,
+        tools,
+        mcp_status: runtime.mcp_manager.format_status(),
+        pending_approval: None,
+        pending_question: None,
+    }
+}
+
+async fn refresh_sessions_in_snapshot(
+    runtime: &AgentRuntime,
+    snapshot: &Arc<RwLock<AppStateSnapshot>>,
+    current_session_id: &str,
+) {
+    let sessions: Vec<SessionItemDto> = EventStore::list_sessions(&runtime.workspace_root)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| SessionItemDto {
+            session_id: s.session_id,
+            turns: s.turns,
+            preview: s.preview,
+        })
+        .collect();
+    let mut snap = snapshot.write().await;
+    snap.current_session_id = current_session_id.to_string();
+    snap.sessions = sessions;
+}
+
+fn extract_last_usage(events: &[SessionEvent]) -> TokenUsage {
+    for ev in events.iter().rev() {
+        if let EventKind::AssistantMessage { usage, .. } = &ev.kind
+            && (usage.prompt_tokens > 0 || usage.completion_tokens > 0)
+        {
+            return usage.clone();
+        }
+    }
+    TokenUsage::default()
+}
+
+fn emit_turn_finished(tx: &mpsc::UnboundedSender<ServerNotification>) {
+    let _ = tx.send(ServerNotification::EventAppended {
+        event: SessionEvent {
+            seq: 0,
+            timestamp: Utc::now(),
+            turn_id: 0,
+            step_id: None,
+            ignorable: true,
+            kind: EventKind::TurnFinished { aborted: false },
+        },
+    });
+}
+
+fn clean_canonical_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    resolved
+}

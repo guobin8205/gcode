@@ -1,0 +1,143 @@
+export interface TokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_hit_tokens: number;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export type EventKind =
+  | {
+      type: "session_started";
+      session_id: string;
+      workspace: string;
+      model_id: string;
+    }
+  | {
+      type: "turn_started";
+      user_input: string;
+      git_tree_hash?: string | null;
+    }
+  | {
+      type: "assistant_message";
+      content: string;
+      reasoning_content?: string | null;
+      tool_calls: ToolCall[];
+      usage: TokenUsage;
+    }
+  | {
+      type: "tool_result";
+      call_id: string;
+      tool_name: string;
+      output: string;
+      is_error: boolean;
+    }
+  | {
+      type: "turn_finished";
+      aborted: boolean;
+    }
+  | {
+      type: "compaction_performed";
+      summary?: string;
+    }
+  | {
+      type: "turn_forked";
+      target_turn_id: number;
+    }
+  | {
+      type: "error";
+      message: string;
+    };
+
+export interface SessionEvent {
+  seq: number;
+  timestamp: string;
+  turn_id: number;
+  step_id?: number | null;
+  ignorable?: boolean;
+  kind: EventKind;
+}
+
+export interface SessionItemDto {
+  session_id: string;
+  turns: number;
+  preview: string;
+}
+
+export interface ToolItemDto {
+  name: string;
+  description: string;
+}
+
+export interface PendingApprovalDto {
+  call_id: string;
+  tool_name: string;
+  summary: string;
+}
+
+export interface PendingQuestionDto {
+  call_id: string;
+  question: string;
+  options: string[];
+}
+
+export interface AppStateSnapshot {
+  workspace: string;
+  workspace_name: string;
+  current_session_id: string;
+  model_id: string;
+  current_profile: string | null;
+  available_profiles: string[];
+  permission_mode: string;
+  context_window: number;
+  is_running: boolean;
+  queued_count: number;
+  last_usage: TokenUsage;
+  events: SessionEvent[];
+  sessions: SessionItemDto[];
+  tools: ToolItemDto[];
+  mcp_status: string;
+  pending_approval: PendingApprovalDto | null;
+  pending_question: PendingQuestionDto | null;
+}
+
+export type ServerNotification =
+  | { type: "event_appended"; event: SessionEvent }
+  | {
+      type: "stream_delta";
+      turn_id: number;
+      step_id: number;
+      text_delta?: string | null;
+      reasoning_delta?: string | null;
+    }
+  | {
+      type: "approval_required";
+      call_id: string;
+      tool_name: string;
+      summary: string;
+    }
+  | {
+      type: "question_required";
+      call_id: string;
+      question: string;
+      options: string[];
+    }
+  | {
+      type: "tool_started";
+      call_id: string;
+      tool_name: string;
+      action: string;
+    }
+  | { type: "status_message"; message: string }
+  | { type: "session_rebuilt"; events: SessionEvent[] }
+  | { type: "model_switched"; model_id: string };
+
+export interface UiPreferences {
+  theme: "dark" | "light";
+  defaultExpandTools: boolean;
+  defaultExpandThinking: boolean;
+}

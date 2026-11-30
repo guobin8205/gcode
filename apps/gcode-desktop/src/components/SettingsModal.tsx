@@ -1,0 +1,339 @@
+import React, { useState } from "react";
+import {
+  X,
+  Sliders,
+  Cpu,
+  Shield,
+  Wrench,
+  Search,
+  ChevronDown,
+  ChevronRight,
+  Sun,
+  Moon,
+} from "lucide-react";
+import type { AppStateSnapshot, UiPreferences } from "../types";
+
+export type SettingsTab = "general" | "models" | "permissions" | "tools";
+
+interface SettingsModalProps {
+  open: boolean;
+  initialTab: SettingsTab;
+  state: AppStateSnapshot;
+  prefs: UiPreferences;
+  onClose: () => void;
+  onUpdatePrefs: (patch: Partial<UiPreferences>) => void;
+  onSwitchModel: (profile: string) => void;
+  onSwitchMode: (mode: string) => void;
+}
+
+const PERMISSION_OPTIONS = [
+  {
+    id: "auto",
+    title: "Auto（推荐）",
+    desc: "只读工具（read_file / grep / glob / list_dir）自动放行；写文件与执行 shell 命令前弹出 Diff 审批。",
+  },
+  {
+    id: "yolo",
+    title: "YOLO（全自动）",
+    desc: "所有文件修改与终端命令免确认直接执行，适合受信任的隔离工程或自动批量重构。",
+  },
+  {
+    id: "plan",
+    title: "Plan（只读规划）",
+    desc: "严格禁止修改任何文件与执行变更类命令，仅允许调研代码与输出实施方案。",
+  },
+  {
+    id: "ask",
+    title: "Ask（全确认）",
+    desc: "每次工具调用均弹出人工确认，最高安全级别。",
+  },
+];
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  open,
+  initialTab,
+  state,
+  prefs,
+  onClose,
+  onUpdatePrefs,
+  onSwitchModel,
+  onSwitchMode,
+}) => {
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [toolQuery, setToolQuery] = useState("");
+  const [expandedTool, setExpandedTool] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab, open]);
+
+  if (!open) return null;
+
+  const filteredTools = state.tools.filter(
+    (t) =>
+      t.name.toLowerCase().includes(toolQuery.toLowerCase()) ||
+      t.description.toLowerCase().includes(toolQuery.toLowerCase())
+  );
+
+  const tabs: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
+    { id: "general", label: "通用与外观", icon: <Sliders className="h-4 w-4" /> },
+    { id: "models", label: "模型配置", icon: <Cpu className="h-4 w-4" /> },
+    { id: "permissions", label: "权限与安全", icon: <Shield className="h-4 w-4" /> },
+    { id: "tools", label: `工具与 MCP (${state.tools.length})`, icon: <Wrench className="h-4 w-4" /> },
+  ];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4"
+      onClick={onClose}
+    >
+      <div
+        className="flex h-[560px] w-full max-w-3xl overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-primary)] shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 左侧导航 */}
+        <div className="w-48 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
+          <div className="px-2 pb-3 text-sm font-semibold text-[var(--text-primary)]">
+            设置
+          </div>
+          <nav className="space-y-1">
+            {tabs.map((t) => (
+              <button
+                key={t.id}
+                onClick={() => setTab(t.id)}
+                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                  tab === t.id
+                    ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {t.icon}
+                <span>{t.label}</span>
+              </button>
+            ))}
+          </nav>
+        </div>
+
+        {/* 右侧内容区 */}
+        <div className="flex flex-1 flex-col min-w-0">
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+              {tabs.find((t) => t.id === tab)?.label}
+            </h3>
+            <button
+              onClick={onClose}
+              className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-5 space-y-5">
+            {tab === "general" && (
+              <>
+                <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                  <div>
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      界面主题
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      切换 Codex 深邃炭黑或清爽浅色模式
+                    </div>
+                  </div>
+                  <div className="flex gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)] p-0.5">
+                    <button
+                      onClick={() => onUpdatePrefs({ theme: "dark" })}
+                      className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
+                        prefs.theme === "dark"
+                          ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)]"
+                      }`}
+                    >
+                      <Moon className="h-3.5 w-3.5" /> 深色
+                    </button>
+                    <button
+                      onClick={() => onUpdatePrefs({ theme: "light" })}
+                      className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
+                        prefs.theme === "light"
+                          ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)]"
+                      }`}
+                    >
+                      <Sun className="h-3.5 w-3.5" /> 浅色
+                    </button>
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                  <div>
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      默认展开所有工具调用输出
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      关闭时仅展示最近 3 项并支持单击随时展开查看输出正文
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={prefs.defaultExpandTools}
+                    onChange={(e) =>
+                      onUpdatePrefs({ defaultExpandTools: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                  <div>
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      默认展开思考过程 (Reasoning)
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                      关闭时思考链以折叠卡片显示，单击即可原地展开
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={prefs.defaultExpandThinking}
+                    onChange={(e) =>
+                      onUpdatePrefs({ defaultExpandThinking: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                </label>
+              </>
+            )}
+
+            {tab === "models" && (
+              <div className="space-y-3">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs">
+                  <div className="text-[var(--text-muted)]">当前活跃模型</div>
+                  <div className="mt-1 font-mono text-sm font-semibold text-[var(--text-primary)]">
+                    {state.model_id}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                    上下文窗口：{(state.context_window / 1000).toFixed(0)}k tokens · 配置文件：
+                    <code className="ml-1 font-mono">~/.gcode/config.toml</code> /{" "}
+                    <code className="font-mono">~/.claude/settings_*.json</code>
+                  </div>
+                </div>
+
+                <div className="text-xs font-medium text-[var(--text-secondary)]">
+                  可用 Profile（点击热切换）
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {state.available_profiles.map((p) => {
+                    const active = state.current_profile === p;
+                    return (
+                      <button
+                        key={p}
+                        onClick={() => onSwitchModel(p)}
+                        className={`rounded-xl border px-3.5 py-2.5 text-left text-xs transition ${
+                          active
+                            ? "border-blue-500 bg-blue-500/10 text-[var(--text-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                        }`}
+                      >
+                        <div className="font-semibold">{p}</div>
+                        <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          {active ? "当前使用中" : "点击切换"}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {tab === "permissions" && (
+              <div className="space-y-2.5">
+                {PERMISSION_OPTIONS.map((opt) => {
+                  const active = state.permission_mode.toLowerCase() === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      onClick={() => onSwitchMode(opt.id)}
+                      className={`block w-full rounded-xl border p-3.5 text-left transition ${
+                        active
+                          ? "border-blue-500 bg-blue-500/10"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          {opt.title}
+                        </span>
+                        {active && (
+                          <span className="rounded-full bg-blue-600 px-2 py-0.5 text-[10px] font-medium text-white">
+                            已启用
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                        {opt.desc}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {tab === "tools" && (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-xs">
+                  <div className="font-semibold text-[var(--text-primary)]">MCP Servers</div>
+                  <div className="mt-1 whitespace-pre-wrap text-[11px] text-[var(--text-secondary)]">
+                    {state.mcp_status}
+                  </div>
+                </div>
+
+                <div className="relative">
+                  <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <input
+                    value={toolQuery}
+                    onChange={(e) => setToolQuery(e.target.value)}
+                    placeholder="搜索已加载工具名称或说明..."
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] py-2 pl-9 pr-3 text-xs text-[var(--text-primary)] outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] overflow-hidden">
+                  {filteredTools.map((t) => {
+                    const isOpen = expandedTool === t.name;
+                    return (
+                      <div key={t.name}>
+                        <button
+                          onClick={() => setExpandedTool(isOpen ? null : t.name)}
+                          className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)]/50"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            {isOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            )}
+                            <span className="font-mono font-semibold text-blue-400">
+                              {t.name}
+                            </span>
+                            <span className="truncate text-[var(--text-secondary)]">
+                              {t.description.split("\n")[0]}
+                            </span>
+                          </span>
+                        </button>
+                        {isOpen && (
+                          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-primary)] px-4 py-2.5 text-[11px] leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap">
+                            {t.description}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

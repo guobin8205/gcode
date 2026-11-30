@@ -6,6 +6,7 @@ members = [
     "crates/gcode-tools",
     "crates/gcode-core",
     "crates/gcode-tui",
+    "crates/gcode-server",
     "crates/gcode-cli",
 ]
 
@@ -39,3 +40,4 @@ gcode-models = { path = "crates/gcode-models" }
 gcode-tools = { path = "crates/gcode-tools" }
 gcode-core = { path = "crates/gcode-core" }
 gcode-tui = { path = "crates/gcode-tui" }
+gcode-server = { path = "crates/gcode-server" }

@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "gcode-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "gcode 桌面客户端（Tauri v2 + Rust 内核）"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+gcode-server = { path = "../../../crates/gcode-server" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }

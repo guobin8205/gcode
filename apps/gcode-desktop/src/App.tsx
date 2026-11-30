@@ -1,0 +1,318 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  abortTurn,
+  compactContext,
+  connectEventSocket,
+  createNewSession,
+  fetchAppState,
+  forkTurn,
+  sendPrompt,
+  submitApproval,
+  submitQuestion,
+  switchModel,
+  switchPermissionMode,
+  switchSession,
+  switchWorkspace,
+  undoLastTurn,
+} from "./api";
+import { Sidebar } from "./components/Sidebar";
+import { TopBar } from "./components/TopBar";
+import { MessageList } from "./components/MessageList";
+import { Composer } from "./components/Composer";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
+import type { AppStateSnapshot, ServerNotification, UiPreferences } from "./types";
+
+const DEFAULT_PREFS: UiPreferences = {
+  theme: "dark",
+  defaultExpandTools: false,
+  defaultExpandThinking: false,
+};
+
+function loadPrefs(): UiPreferences {
+  try {
+    const raw = localStorage.getItem("gcode_desktop_prefs");
+    if (raw) return { ...DEFAULT_PREFS, ...JSON.parse(raw) };
+  } catch {
+    // 忽略本地存储异常
+  }
+  return DEFAULT_PREFS;
+}
+
+export default function App() {
+  const [state, setState] = useState<AppStateSnapshot | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [prefs, setPrefs] = useState<UiPreferences>(loadPrefs);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const [streamingText, setStreamingText] = useState("");
+  const [streamingReasoning, setStreamingReasoning] = useState("");
+  const [activeTool, setActiveTool] = useState<{ toolName: string; action: string } | null>(
+    null
+  );
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((cur) => (cur === msg ? null : cur));
+    }, 3000);
+  }, []);
+
+  useEffect(() => {
+    const html = document.documentElement;
+    html.classList.remove("dark", "light");
+    html.classList.add(prefs.theme);
+    try {
+      localStorage.setItem("gcode_desktop_prefs", JSON.stringify(prefs));
+    } catch {
+      // ignore
+    }
+  }, [prefs]);
+
+  const refreshState = useCallback(async () => {
+    try {
+      const snap = await fetchAppState();
+      setState(snap);
+    } catch {
+      // 等待 WebSocket 重连后刷新
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshState();
+    const disconnect = connectEventSocket(
+      (notif: ServerNotification) => {
+        switch (notif.type) {
+          case "stream_delta":
+            if (notif.reasoning_delta) {
+              setStreamingReasoning((prev) => prev + notif.reasoning_delta);
+            }
+            if (notif.text_delta) {
+              setStreamingText((prev) => prev + notif.text_delta);
+            }
+            break;
+          case "tool_started":
+            setActiveTool({ toolName: notif.tool_name, action: notif.action });
+            break;
+          case "approval_required":
+            setState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    pending_approval: {
+                      call_id: notif.call_id,
+                      tool_name: notif.tool_name,
+                      summary: notif.summary,
+                    },
+                  }
+                : prev
+            );
+            break;
+          case "question_required":
+            setState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    pending_question: {
+                      call_id: notif.call_id,
+                      question: notif.question,
+                      options: notif.options,
+                    },
+                  }
+                : prev
+            );
+            break;
+          case "status_message":
+            showToast(notif.message);
+            break;
+          case "model_switched":
+            setState((prev) => (prev ? { ...prev, model_id: notif.model_id } : prev));
+            void refreshState();
+            break;
+          case "session_rebuilt":
+            setStreamingText("");
+            setStreamingReasoning("");
+            setActiveTool(null);
+            setState((prev) => (prev ? { ...prev, events: notif.events } : prev));
+            void refreshState();
+            break;
+          case "event_appended": {
+            const ev = notif.event;
+            if (ev.kind.type === "assistant_message") {
+              setStreamingText("");
+              setStreamingReasoning("");
+            } else if (ev.kind.type === "tool_result") {
+              setActiveTool(null);
+            } else if (ev.kind.type === "turn_finished") {
+              setStreamingText("");
+              setStreamingReasoning("");
+              setActiveTool(null);
+              void refreshState();
+            }
+            if (!ev.ignorable) {
+              setState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      events: [...prev.events, ev],
+                      last_usage:
+                        ev.kind.type === "assistant_message" &&
+                        (ev.kind.usage.prompt_tokens > 0 ||
+                          ev.kind.usage.completion_tokens > 0)
+                          ? ev.kind.usage
+                          : prev.last_usage,
+                    }
+                  : prev
+              );
+            }
+            break;
+          }
+        }
+      },
+      (isConn) => {
+        setConnected(isConn);
+        if (isConn) void refreshState();
+      }
+    );
+    return disconnect;
+  }, [refreshState, showToast]);
+
+  const handleSend = async (prompt: string, interrupt = false) => {
+    try {
+      setState((prev) => (prev ? { ...prev, is_running: true } : prev));
+      await sendPrompt(prompt, interrupt);
+    } catch (e) {
+      showToast(`发送失败: ${String(e)}`);
+    }
+  };
+
+  if (!state) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-primary)] text-[var(--text-secondary)]">
+        <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-base font-bold text-white">
+          G
+        </div>
+        <div className="mt-3 text-sm font-medium text-[var(--text-primary)]">
+          正在连接 gcode 本地引擎…
+        </div>
+        <div className="mt-1 text-xs text-[var(--text-muted)]">
+          等待 gcode-server 就绪 (127.0.0.1:18420)
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-primary)] text-[var(--text-primary)]">
+      {sidebarOpen && (
+        <Sidebar
+          workspace={state.workspace}
+          workspaceName={state.workspace_name}
+          sessions={state.sessions}
+          currentSessionId={state.current_session_id}
+          toolCount={state.tools.length}
+          onNewSession={() => {
+            void createNewSession().then(refreshState);
+          }}
+          onSelectSession={(id) => {
+            void switchSession(id).then(refreshState);
+          }}
+          onSwitchWorkspace={(path) => {
+            void switchWorkspace(path).then(refreshState);
+          }}
+          onOpenSettings={(tab = "general") => {
+            setSettingsTab(tab);
+            setSettingsOpen(true);
+          }}
+        />
+      )}
+
+      <div className="flex flex-1 flex-col min-w-0">
+        <TopBar
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen((v) => !v)}
+          connected={connected}
+          modelId={state.model_id}
+          currentProfile={state.current_profile}
+          availableProfiles={state.available_profiles}
+          permissionMode={state.permission_mode}
+          contextWindow={state.context_window}
+          lastUsage={state.last_usage}
+          isRunning={state.is_running}
+          onSwitchModel={(p) => {
+            void switchModel(p).then(refreshState);
+          }}
+          onSwitchMode={(m) => {
+            void switchPermissionMode(m).then(refreshState);
+          }}
+          onCompact={() => {
+            void compactContext();
+          }}
+          onUndo={() => {
+            void undoLastTurn();
+          }}
+        />
+
+        <MessageList
+          events={state.events}
+          streamingText={streamingText}
+          streamingReasoning={streamingReasoning}
+          activeTool={activeTool}
+          isRunning={state.is_running}
+          prefs={prefs}
+          onForkTurn={(turnId) => {
+            void forkTurn(turnId);
+          }}
+          onQuickPrompt={(p) => {
+            void handleSend(p, false);
+          }}
+        />
+
+        <Composer
+          isRunning={state.is_running}
+          queuedCount={state.queued_count}
+          pendingApproval={state.pending_approval}
+          pendingQuestion={state.pending_question}
+          onSend={(p, interrupt) => {
+            void handleSend(p, interrupt);
+          }}
+          onAbort={() => {
+            void abortTurn();
+          }}
+          onApprove={(callId, decision) => {
+            setState((prev) => (prev ? { ...prev, pending_approval: null } : prev));
+            void submitApproval(callId, decision);
+          }}
+          onAnswerQuestion={(callId, choice) => {
+            setState((prev) => (prev ? { ...prev, pending_question: null } : prev));
+            void submitQuestion(callId, choice);
+          }}
+        />
+      </div>
+
+      {/* 浮动 Toast 提示 */}
+      {toast && (
+        <div className="fixed right-5 bottom-24 z-40 max-w-md rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs text-[var(--text-primary)] shadow-xl">
+          {toast}
+        </div>
+      )}
+
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        state={state}
+        prefs={prefs}
+        onClose={() => setSettingsOpen(false)}
+        onUpdatePrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
+        onSwitchModel={(p) => {
+          void switchModel(p).then(refreshState);
+        }}
+        onSwitchMode={(m) => {
+          void switchPermissionMode(m).then(refreshState);
+        }}
+      />
+    </div>
+  );
+}

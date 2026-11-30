@@ -1,0 +1,134 @@
+import type { AppStateSnapshot, ServerNotification } from "./types";
+
+let resolvedBaseUrl: string | null = null;
+
+/**
+ * 解析 gcode-server 地址：
+ * - 在 Tauri 桌面容器内优先通过 invoke("get_server_url") 获取随机空闲端口；
+ * - 在浏览器开发模式下默认直连 http://127.0.0.1:18420。
+ */
+export async function getApiBaseUrl(): Promise<string> {
+  if (resolvedBaseUrl) return resolvedBaseUrl;
+
+  try {
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const url = await invoke<string>("get_server_url");
+      if (url) {
+        resolvedBaseUrl = url;
+        return resolvedBaseUrl;
+      }
+    }
+  } catch {
+    // 回退到默认本地开发端口
+  }
+
+  resolvedBaseUrl =
+    (import.meta.env.VITE_GCODE_SERVER as string | undefined) ||
+    "http://127.0.0.1:18420";
+  return resolvedBaseUrl;
+}
+
+async function postJson<T = unknown>(path: string, body?: unknown): Promise<T> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : "{}",
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchAppState(): Promise<AppStateSnapshot> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/api/state`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export const sendPrompt = (prompt: string, interrupt = false) =>
+  postJson<{ turn_id: number }>("/api/prompt", { prompt, interrupt });
+
+export const abortTurn = () => postJson("/api/abort");
+
+export const submitApproval = (
+  call_id: string,
+  decision: "allow_once" | "allow_session" | "deny"
+) => postJson("/api/approval", { call_id, decision });
+
+export const submitQuestion = (call_id: string, choice: string | null) =>
+  postJson("/api/question", { call_id, choice });
+
+export const switchModel = (profile: string) =>
+  postJson("/api/settings/model", { profile });
+
+export const switchPermissionMode = (mode: string) =>
+  postJson("/api/settings/mode", { mode });
+
+export const switchWorkspace = (path: string) =>
+  postJson("/api/workspace", { path });
+
+export const createNewSession = () => postJson("/api/sessions/new");
+
+export const switchSession = (session_id: string) =>
+  postJson("/api/sessions/switch", { session_id });
+
+export const undoLastTurn = () => postJson("/api/turns/undo");
+
+export const forkTurn = (target_turn_id: number) =>
+  postJson("/api/turns/fork", { target_turn_id });
+
+export const compactContext = () => postJson("/api/compact");
+
+export function connectEventSocket(
+  onNotification: (notif: ServerNotification) => void,
+  onStatusChange: (connected: boolean) => void
+): () => void {
+  let ws: WebSocket | null = null;
+  let closed = false;
+  let retryTimer: number | null = null;
+
+  const connect = async () => {
+    if (closed) return;
+    try {
+      const base = await getApiBaseUrl();
+      const wsUrl = base.replace(/^http/, "ws") + "/ws";
+      ws = new WebSocket(wsUrl);
+      ws.onopen = () => onStatusChange(true);
+      ws.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(ev.data) as ServerNotification;
+          onNotification(parsed);
+        } catch {
+          // 忽略无法解析的帧
+        }
+      };
+      ws.onclose = () => {
+        onStatusChange(false);
+        if (!closed) {
+          retryTimer = window.setTimeout(connect, 1500);
+        }
+      };
+      ws.onerror = () => {
+        ws?.close();
+      };
+    } catch {
+      onStatusChange(false);
+      if (!closed) {
+        retryTimer = window.setTimeout(connect, 1500);
+      }
+    }
+  };
+
+  void connect();
+
+  return () => {
+    closed = true;
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    ws?.close();
+  };
+}
