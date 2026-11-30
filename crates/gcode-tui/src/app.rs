@@ -79,7 +79,7 @@ const SLASH_COMMANDS: &[SlashCommandDef] = &[
     SlashCommandDef { cmd: "/mcp", args_hint: "", desc: "查看已挂载的 MCP Server 与工具列表", needs_arg: false },
     SlashCommandDef { cmd: "/stats", args_hint: "", desc: "查看当前会话 Token、缓存与工具统计", needs_arg: false },
     SlashCommandDef { cmd: "/copy", args_hint: "[all]", desc: "复制最后回复（或全部记录）到剪贴板", needs_arg: false },
-    SlashCommandDef { cmd: "/tools", args_hint: "", desc: "展开/折叠工具调用明细 (Ctrl+O)", needs_arg: false },
+    SlashCommandDef { cmd: "/tools", args_hint: "", desc: "列出当前已加载的所有可用工具（Ctrl+O 展开历史明细）", needs_arg: false },
     SlashCommandDef { cmd: "/thinking", args_hint: "", desc: "展开/折叠思考过程 (Tab)", needs_arg: false },
     SlashCommandDef { cmd: "/mouse", args_hint: "", desc: "开关鼠标捕获 (F2)", needs_arg: false },
     SlashCommandDef { cmd: "/clear", args_hint: "", desc: "清空当前屏幕显示", needs_arg: false },
@@ -324,6 +324,7 @@ enum WorkerTask {
     ModelCmd(Option<String>),
     SessionsCmd(Option<String>),
     ShowMcp,
+    ListTools,
 }
 
 /// 启动完整的 Ratatui 交互式终端界面，并与 `AgentRuntime` 异步联动。
@@ -616,6 +617,34 @@ pub async fn run_tui_with_runtime(
                 WorkerTask::ShowMcp => {
                     let msg = runtime.mcp_manager.format_status();
                     let _ = runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
+                    let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
+                        event: gcode_protocol::SessionEvent {
+                            seq: 0,
+                            timestamp: chrono::Utc::now(),
+                            turn_id: 0,
+                            step_id: None,
+                            ignorable: true,
+                            kind: EventKind::TurnFinished { aborted: false },
+                        },
+                    });
+                }
+                WorkerTask::ListTools => {
+                    let defs = runtime.tools.definitions();
+                    let mut lines = vec![format!(
+                        "── 当前已加载工具清单（共 {} 个，按 Ctrl+O 可展开/折叠历史调用明细）──",
+                        defs.len()
+                    )];
+                    for d in defs {
+                        let first_desc = d.description.lines().next().unwrap_or("");
+                        lines.push(format!(
+                            "  {:<18} {}",
+                            d.name,
+                            truncate_chars(first_desc, 72)
+                        ));
+                    }
+                    let _ = runtime_notif_tx.send(ServerNotification::StatusMessage {
+                        message: lines.join("\n"),
+                    });
                     let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
                         event: gcode_protocol::SessionEvent {
                             seq: 0,
@@ -1241,24 +1270,10 @@ pub async fn run_tui_with_runtime(
                             continue;
                         }
                         "/tools" => {
-                            state.show_tools = !state.show_tools;
-                            let foldable_groups = count_foldable_tool_groups(&state.entries);
-                            let msg = if foldable_groups == 0 {
-                                format!(
-                                    "工具调用明细：{}（当前会话暂无超过 3 项被折叠的工具块）。",
-                                    if state.show_tools { "已设为全部展开" } else { "已设为智能折叠" }
-                                )
-                            } else if state.show_tools {
-                                format!(
-                                    "工具调用明细：已展开全部 {foldable_groups} 处历史工具块（位于对应回复上方，向上滚动查看；按 Ctrl+O 可原地切换）。"
-                                )
-                            } else {
-                                format!(
-                                    "工具调用明细：已重新折叠 {foldable_groups} 处历史工具块（每块保留显示最近 3 项）。"
-                                )
-                            };
-                            state.entries.push(TranscriptEntry::SystemInfo(msg));
+                            cancel_queue.push_back(CancellationToken::new());
+                            state.pending_tasks += 1;
                             state.auto_scroll = true;
+                            let _ = task_tx.send(WorkerTask::ListTools);
                             continue;
                         }
                         "/copy" | "/copy all" => {
@@ -2050,37 +2065,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
-}
-
-/// 统计当前对话记录中有多少个包含超过 3 项工具调用的可折叠执行块。
-fn count_foldable_tool_groups(entries: &[TranscriptEntry]) -> usize {
-    let mut groups = 0usize;
-    let mut i = 0;
-    while i < entries.len() {
-        if matches!(
-            entries[i],
-            TranscriptEntry::Thinking(_) | TranscriptEntry::ToolResult { .. }
-        ) {
-            let mut tools = 0usize;
-            while i < entries.len()
-                && matches!(
-                    entries[i],
-                    TranscriptEntry::Thinking(_) | TranscriptEntry::ToolResult { .. }
-                )
-            {
-                if matches!(entries[i], TranscriptEntry::ToolResult { .. }) {
-                    tools += 1;
-                }
-                i += 1;
-            }
-            if tools > 3 {
-                groups += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    groups
 }
 
 /// 渲染一段连续的思考与工具执行轨迹：
