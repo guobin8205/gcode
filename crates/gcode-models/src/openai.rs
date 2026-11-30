@@ -66,20 +66,45 @@ impl OpenAiCompatibleProvider {
         }
 
         if let Some(effort) = request.reasoning_effort {
-            let is_deepseek = request.model_id.to_lowercase().contains("deepseek");
-            match effort {
-                crate::provider::ReasoningEffort::Auto | crate::provider::ReasoningEffort::Off => {}
-                crate::provider::ReasoningEffort::Low => {
+            use crate::adapter::ModelFamily;
+            use crate::provider::ReasoningEffort;
+            let family = crate::config::infer_model_family(&request.model_id, &self.config.base_url);
+            match (family, effort) {
+                // Auto：所有模型均不强行附加厂商私有字段，保持最高兼容性
+                (_, ReasoningEffort::Auto) => {}
+                // OpenAI (o1/o3/GPT-5)：标准 reasoning_effort
+                (ModelFamily::OpenAi, ReasoningEffort::Low) => {
                     body["reasoning_effort"] = Value::String("low".to_string());
                 }
-                crate::provider::ReasoningEffort::Medium => {
-                    // DeepSeek V4.1 仅支持 low / high / xhigh / max，不支持 medium
-                    let val = if is_deepseek { "high" } else { "medium" };
-                    body["reasoning_effort"] = Value::String(val.to_string());
+                (ModelFamily::OpenAi, ReasoningEffort::Medium) => {
+                    body["reasoning_effort"] = Value::String("medium".to_string());
                 }
-                crate::provider::ReasoningEffort::High => {
+                (ModelFamily::OpenAi, ReasoningEffort::High) => {
                     body["reasoning_effort"] = Value::String("high".to_string());
                 }
+                (ModelFamily::OpenAi, ReasoningEffort::Off) => {}
+                // DeepSeek (V4.1 / Reasoner)：仅接受 low / high / xhigh / max，不支持 medium
+                (ModelFamily::DeepSeek, ReasoningEffort::Low) => {
+                    body["reasoning_effort"] = Value::String("low".to_string());
+                }
+                (ModelFamily::DeepSeek, ReasoningEffort::Medium | ReasoningEffort::High) => {
+                    body["reasoning_effort"] = Value::String("high".to_string());
+                }
+                (ModelFamily::DeepSeek, ReasoningEffort::Off) => {
+                    body["thinking"] = json!({ "type": "disabled" });
+                }
+                // 智谱 GLM / Kimi：采用 thinking: { type: "enabled" | "disabled" }，不发送 reasoning_effort
+                (ModelFamily::Glm | ModelFamily::Kimi, ReasoningEffort::Off) => {
+                    body["thinking"] = json!({ "type": "disabled" });
+                }
+                (
+                    ModelFamily::Glm | ModelFamily::Kimi,
+                    ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High,
+                ) => {
+                    body["thinking"] = json!({ "type": "enabled" });
+                }
+                // Anthropic / Generic 走 Chat Completions 兼容网关时保守处理，避免触发未知字段 400
+                (ModelFamily::Anthropic | ModelFamily::Generic, _) => {}
             }
         }
 
