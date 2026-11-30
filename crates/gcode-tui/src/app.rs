@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -100,6 +100,14 @@ fn match_slash_commands(input: &str) -> Vec<&'static SlashCommandDef> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickTarget {
+    /// 点击展开/折叠某一段工具执行块（按块在 `entries` 中的起始索引标识）。
+    ToolGroup(usize),
+    /// 点击展开/折叠某一段思考链（按 `entries` 中的起始索引标识）。
+    ThinkingGroup(usize),
+}
+
 struct TuiState {
     model_id: String,
     workspace_name: String,
@@ -121,8 +129,13 @@ struct TuiState {
     spinner_tick: usize,
     last_tick: Instant,
     show_thinking: bool,
-    /// 是否展开全部历史工具调用明细（默认智能折叠连续大段工具轨迹，按 Ctrl+O 或 /tools 切换）。
+    /// 是否全局展开全部历史工具调用明细（Ctrl+O / F3 / /expand 切换）。
     show_tools: bool,
+    /// 单独通过鼠标单击切换了展开/折叠状态的块索引集合（与全局开关异或生效）。
+    toggled_tool_groups: HashSet<usize>,
+    toggled_thinking_groups: HashSet<usize>,
+    /// 当前帧对话区内每行屏幕 Y 坐标对应的可点击折叠目标。
+    clickable_rows: HashMap<u16, ClickTarget>,
     /// 缓存 `call_id -> 可读动作描述`，用于在 `ToolResult` 到来时展示真实命令/参数。
     call_actions: HashMap<String, String>,
     scroll_offset: u16,
@@ -187,6 +200,9 @@ impl TuiState {
             last_tick: Instant::now(),
             show_thinking: false,
             show_tools: false,
+            toggled_tool_groups: HashSet::new(),
+            toggled_thinking_groups: HashSet::new(),
+            clickable_rows: HashMap::new(),
             call_actions: HashMap::new(),
             scroll_offset: 0,
             auto_scroll: true,
@@ -874,9 +890,23 @@ pub async fn run_tui_with_runtime(
                                 clamp_x(mouse.column, state.transcript_inner),
                                 clamp_y(mouse.row, state.transcript_inner),
                             );
-                            if start != end
-                                && let Some(buf) = &state.last_frame_buf
-                            {
+                            if start == end {
+                                // 纯左键单击：若命中可折叠工具块或思考块，原地切换该块的展开/折叠状态
+                                if let Some(&target) = state.clickable_rows.get(&mouse.row) {
+                                    match target {
+                                        ClickTarget::ToolGroup(idx) => {
+                                            if !state.toggled_tool_groups.remove(&idx) {
+                                                state.toggled_tool_groups.insert(idx);
+                                            }
+                                        }
+                                        ClickTarget::ThinkingGroup(idx) => {
+                                            if !state.toggled_thinking_groups.remove(&idx) {
+                                                state.toggled_thinking_groups.insert(idx);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Some(buf) = &state.last_frame_buf {
                                 let selected = extract_selected_text(
                                     buf,
                                     state.transcript_inner,
@@ -986,11 +1016,12 @@ pub async fn run_tui_with_runtime(
                     }
                     KeyCode::F(3) => {
                     state.show_tools = !state.show_tools;
+                    state.toggled_tool_groups.clear();
                     state.toast = Some((
                         if state.show_tools {
-                            "工具明细: 已展开".to_string()
+                            "工具明细: 已全部展开".to_string()
                         } else {
-                            "工具明细: 已折叠".to_string()
+                            "工具明细: 已全部折叠".to_string()
                         },
                         Instant::now(),
                     ));
@@ -1077,11 +1108,12 @@ pub async fn run_tui_with_runtime(
                 }
                 KeyCode::F(3) => {
                     state.show_tools = !state.show_tools;
+                    state.toggled_tool_groups.clear();
                     state.toast = Some((
                         if state.show_tools {
-                            "工具明细: 已展开".to_string()
+                            "工具明细: 已全部展开".to_string()
                         } else {
-                            "工具明细: 已折叠".to_string()
+                            "工具明细: 已全部折叠".to_string()
                         },
                         Instant::now(),
                     ));
@@ -1166,11 +1198,12 @@ pub async fn run_tui_with_runtime(
                 }
                 KeyCode::Char('o' | 'O') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.show_tools = !state.show_tools;
+                    state.toggled_tool_groups.clear();
                     state.toast = Some((
                         if state.show_tools {
-                            "工具明细: 已展开".to_string()
+                            "工具明细: 已全部展开".to_string()
                         } else {
-                            "工具明细: 已折叠".to_string()
+                            "工具明细: 已全部折叠".to_string()
                         },
                         Instant::now(),
                     ));
@@ -1314,11 +1347,12 @@ pub async fn run_tui_with_runtime(
                         }
                         "/expand" => {
                             state.show_tools = !state.show_tools;
+                            state.toggled_tool_groups.clear();
                             state.toast = Some((
                                 if state.show_tools {
-                                    "工具明细: 已展开".to_string()
+                                    "工具明细: 已全部展开".to_string()
                                 } else {
-                                    "工具明细: 已折叠".to_string()
+                                    "工具明细: 已全部折叠".to_string()
                                 },
                                 Instant::now(),
                             ));
@@ -1674,6 +1708,8 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     frame.render_widget(header, chunks[0]);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
+    // 与 `lines` 平行记录每行对应的点击目标（用于鼠标左键单击原地展开/折叠任意工具块或思考块）
+    let mut line_targets: Vec<Option<ClickTarget>> = Vec::new();
     let entries_len = state.entries.len();
     let mut i = 0;
     while i < entries_len {
@@ -1681,12 +1717,15 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
             TranscriptEntry::User(text) => {
                 if !lines.is_empty() {
                     lines.push(Line::raw(""));
+                    line_targets.push(None);
                 }
                 lines.push(Line::from(Span::styled(
                     format!("> {text}"),
                     Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                 )));
+                line_targets.push(None);
                 lines.push(Line::raw(""));
+                line_targets.push(None);
                 i += 1;
             }
             TranscriptEntry::Assistant(text) => {
@@ -1697,8 +1736,11 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
                         Span::styled("● ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                     );
                 }
+                let added = md_lines.len();
                 lines.extend(md_lines);
+                line_targets.extend(std::iter::repeat_n(None, added));
                 lines.push(Line::raw(""));
+                line_targets.push(None);
                 i += 1;
             }
             TranscriptEntry::SystemInfo(info) => {
@@ -1706,10 +1748,11 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
                     info.clone(),
                     Style::default().fg(Color::Blue),
                 )));
+                line_targets.push(None);
                 i += 1;
             }
             TranscriptEntry::Thinking(_) | TranscriptEntry::ToolResult { .. } => {
-                // 收集一段连续的执行轨迹（Thinking + ToolResult）做统一视觉分组与智能折叠
+                // 收集一段连续的执行轨迹（Thinking + ToolResult）做统一视觉分组与独立点击折叠
                 let start = i;
                 while i < entries_len
                     && matches!(
@@ -1720,15 +1763,20 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
                     i += 1;
                 }
                 let group = &state.entries[start..i];
-                let is_tail_group = i == entries_len && state.is_running();
+                let group_show_thinking =
+                    state.show_thinking ^ state.toggled_thinking_groups.contains(&start);
+                let group_show_tools =
+                    state.show_tools ^ state.toggled_tool_groups.contains(&start);
                 render_execution_group(
+                    start,
                     group,
-                    state.show_thinking,
-                    state.show_tools,
-                    is_tail_group,
+                    group_show_thinking,
+                    group_show_tools,
                     &mut lines,
+                    &mut line_targets,
                 );
                 lines.push(Line::raw(""));
+                line_targets.push(None);
             }
         }
     }
@@ -1775,10 +1823,11 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
 
     let view_height = chunks[1].height.saturating_sub(2);
     let inner_width = chunks[1].width.saturating_sub(2).max(1) as usize;
-    let total_visual_lines: usize = lines
+    let wrapped_heights: Vec<usize> = lines
         .iter()
         .map(|l| count_wrapped_lines(l, inner_width))
-        .sum();
+        .collect();
+    let total_visual_lines: usize = wrapped_heights.iter().sum();
     // 额外预留 1 行呼吸余量，防止极端中英边界折行导致最底行被裁切在视口外
     let max_scroll = (total_visual_lines.saturating_add(1).min(u16::MAX as usize) as u16)
         .saturating_sub(view_height);
@@ -1798,6 +1847,28 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         width: chunks[1].width.saturating_sub(2),
         height: chunks[1].height.saturating_sub(2),
     };
+
+    // 将逻辑行的点击目标映射到当前可见屏幕 Y 坐标，实现鼠标左键单击原地展开/折叠
+    state.clickable_rows.clear();
+    let scroll_top = state.scroll_offset as usize;
+    let scroll_bottom = scroll_top + (view_height as usize);
+    let mut visual_y = 0usize;
+    for (idx, h) in wrapped_heights.iter().enumerate() {
+        let row_start = visual_y;
+        let row_end = visual_y + *h;
+        if let Some(Some(target)) = line_targets.get(idx)
+            && row_end > scroll_top
+            && row_start < scroll_bottom
+        {
+            let vis_from = row_start.max(scroll_top);
+            let vis_to = row_end.min(scroll_bottom);
+            for vy in vis_from..vis_to {
+                let screen_y = state.transcript_inner.y + (vy - scroll_top) as u16;
+                state.clickable_rows.insert(screen_y, *target);
+            }
+        }
+        visual_y = row_end;
+    }
 
     let active_toast = state
         .toast
@@ -2126,14 +2197,15 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// 渲染一段连续的思考与工具执行轨迹：
-/// - 默认智能折叠：超过 3 项工具调用时始终展示最近 3 项，仅折叠前面多余的条目；
-/// - 按 `Ctrl+O` 或 `/tools` 展开全部工具明细，按 `Tab` 展开思考过程。
+/// - 支持鼠标左键单击任意工具行或思考行，原地展开/折叠该块（展开时显示全部条目与输出正文）；
+/// - 默认智能折叠：超过 3 项工具调用时始终展示最近 3 项，仅折叠前面多余的条目。
 fn render_execution_group(
+    group_start_idx: usize,
     group: &[TranscriptEntry],
     show_thinking: bool,
     show_tools: bool,
-    _is_tail_running: bool,
     lines: &mut Vec<Line<'static>>,
+    targets: &mut Vec<Option<ClickTarget>>,
 ) {
     let mut tool_items: Vec<(&str, Option<&str>, &str, bool)> = Vec::new();
     let mut total_thinking_chars = 0usize;
@@ -2151,65 +2223,78 @@ fn render_execution_group(
         }
     }
 
-    // 情况 1：用户展开了思考或工具明细，或者工具数量 <= 3，直接按树形缩进清晰展示
-    if show_thinking || show_tools || tool_items.len() <= 3 {
-        if !show_thinking && total_thinking_chars > 0 {
+    // 思考过程块（单击可独立展开/折叠）
+    if total_thinking_chars > 0 {
+        if show_thinking {
             lines.push(Line::from(Span::styled(
-                format!("  💭 思考过程已折叠 ({total_thinking_chars} 字) — Tab 展开"),
-                Style::default().fg(Color::DarkGray),
+                "  ▾ 思考过程（单击收起）:",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
             )));
-        }
-        for entry in group {
-            match entry {
-                TranscriptEntry::Thinking(text) if show_thinking => {
-                    lines.push(Line::from(Span::styled(
-                        "  💭 思考过程 (Tab 折叠):",
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
+            targets.push(Some(ClickTarget::ThinkingGroup(group_start_idx)));
+            for entry in group {
+                if let TranscriptEntry::Thinking(text) = entry {
                     for l in text.lines() {
                         lines.push(Line::from(Span::styled(
                             format!("  │ {l}"),
                             Style::default().fg(Color::DarkGray),
                         )));
+                        targets.push(Some(ClickTarget::ThinkingGroup(group_start_idx)));
                     }
                 }
-                TranscriptEntry::ToolResult {
-                    name,
-                    action,
-                    output,
-                    is_error,
-                } => {
-                    render_single_tool_line(
-                        name,
-                        action.as_deref(),
-                        output,
-                        *is_error,
-                        show_tools,
-                        lines,
-                    );
-                }
-                _ => {}
             }
+        } else if tool_items.is_empty() || show_tools || tool_items.len() <= 3 {
+            lines.push(Line::from(Span::styled(
+                format!("  ▸ 思考过程已折叠 ({total_thinking_chars} 字) — 单击或按 Tab 展开"),
+                Style::default().fg(Color::DarkGray),
+            )));
+            targets.push(Some(ClickTarget::ThinkingGroup(group_start_idx)));
+        }
+    }
+
+    if tool_items.is_empty() {
+        return;
+    }
+
+    // 情况 1：该工具块处于展开态（单击任意工具行可收起），展示全部工具项与前 15 行输出正文
+    if show_tools {
+        lines.push(Line::from(Span::styled(
+            format!("  ▾ 工具调用明细（共 {} 项，单击收起）", tool_items.len()),
+            Style::default().fg(Color::Cyan),
+        )));
+        targets.push(Some(ClickTarget::ToolGroup(group_start_idx)));
+        for &(name, action, output, is_error) in &tool_items {
+            let before = lines.len();
+            render_single_tool_line(name, action, output, is_error, true, lines);
+            targets.extend(std::iter::repeat_n(
+                Some(ClickTarget::ToolGroup(group_start_idx)),
+                lines.len() - before,
+            ));
         }
         return;
     }
 
-    // 情况 2：工具调用超过 3 条且处于折叠态：始终保留展示最近 3 项，仅折叠前面多余的条目
+    // 情况 2：折叠态——超过 3 项时折叠前面多余项，保留显示最近 3 项；单击任意行即可原地展开输出详情
     let split = tool_items.len().saturating_sub(3);
     let (collapsed_slice, visible_tail) = (&tool_items[..split], &tool_items[split..]);
 
     if !collapsed_slice.is_empty() {
         let summary = format_tool_group_summary(collapsed_slice, total_thinking_chars);
         lines.push(Line::from(Span::styled(
-            format!("  ▸ 已折叠前面 {summary} — Ctrl+O / /tools 展开全部"),
+            format!("  ▸ 已折叠前面 {summary} — 单击展开全部"),
             Style::default().fg(Color::DarkGray),
         )));
+        targets.push(Some(ClickTarget::ToolGroup(group_start_idx)));
     }
 
     for &(name, action, output, is_error) in visible_tail {
+        let before = lines.len();
         render_single_tool_line(name, action, output, is_error, false, lines);
+        targets.extend(std::iter::repeat_n(
+            Some(ClickTarget::ToolGroup(group_start_idx)),
+            lines.len() - before,
+        ));
     }
 }
 
