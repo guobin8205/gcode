@@ -116,6 +116,23 @@ export const switchPermissionMode = (mode: string) =>
 export const switchReasoningEffort = (effort: string) =>
   postJson("/api/settings/reasoning", { effort });
 
+export interface SaveProfilePayload {
+  name: string;
+  model_id: string;
+  base_url: string;
+  api_key?: string;
+  api_key_env?: string;
+  protocol?: string;
+  set_default?: boolean;
+  switch_now?: boolean;
+}
+
+export const saveModelProfile = (payload: SaveProfilePayload) =>
+  postJson("/api/settings/profiles", payload);
+
+export const deleteModelProfile = (name: string) =>
+  postJson("/api/settings/profiles/delete", { name });
+
 export const switchWorkspace = (path: string) =>
   postJson("/api/workspace", { path });
 

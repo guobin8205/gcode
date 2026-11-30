@@ -9,8 +9,9 @@ pub use adapter::{ModelFamily, ModelProfile};
 pub use anthropic::AnthropicProvider;
 pub use config::{
     ApiProtocol, ConfigError, GcodeConfig, ProviderConfig, TomlProfile, build_provider,
-    infer_model_family, list_available_profiles, load_claude_profile,
-    load_from_claude_settings_path, load_gcode_config, resolve_profile,
+    delete_global_profile, global_config_path, infer_model_family, list_available_profiles,
+    load_claude_profile, load_from_claude_settings_path, load_gcode_config,
+    load_global_gcode_config, resolve_profile, save_global_gcode_config, upsert_global_profile,
 };
 pub use openai::OpenAiCompatibleProvider;
 pub use provider::{ModelError, ModelProvider, ModelRequest, ReasoningEffort, StreamChunk};

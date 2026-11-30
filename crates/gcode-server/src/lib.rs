@@ -17,8 +17,9 @@ use gcode_core::{
     PermissionMode, PermissionPolicy, build_default_system_prompt,
 };
 use gcode_models::{
-    ApiProtocol, ModelProfile, ProviderConfig, ReasoningEffort, build_provider, infer_model_family,
-    list_available_profiles, load_gcode_config, resolve_profile,
+    ApiProtocol, ModelProfile, ProviderConfig, ReasoningEffort, TomlProfile, build_provider,
+    delete_global_profile, infer_model_family, list_available_profiles, load_gcode_config,
+    load_global_gcode_config, resolve_profile, upsert_global_profile,
 };
 use gcode_protocol::{EventKind, ServerNotification, SessionEvent, TokenUsage};
 use gcode_tools::default_core_registry;
@@ -77,6 +78,11 @@ pub struct PendingQuestionDto {
 pub struct ProfileItemDto {
     pub name: String,
     pub model_id: String,
+    pub base_url: String,
+    pub protocol: String,
+    pub has_api_key: bool,
+    pub source: String,
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -574,6 +580,8 @@ pub async fn start_server(
         .route("/api/settings/model", post(post_model))
         .route("/api/settings/mode", post(post_mode))
         .route("/api/settings/reasoning", post(post_reasoning))
+        .route("/api/settings/profiles", post(post_upsert_profile))
+        .route("/api/settings/profiles/delete", post(post_delete_profile))
         .route("/api/workspace", post(post_workspace))
         .route("/api/projects/remove", post(post_remove_project))
         .route("/api/sessions/new", post(post_new_session))
@@ -747,6 +755,100 @@ async fn post_reasoning(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "invalid reasoning effort" })),
         )
+    }
+}
+
+#[derive(Deserialize)]
+struct UpsertProfileReq {
+    name: String,
+    model_id: String,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    set_default: bool,
+    #[serde(default)]
+    switch_now: bool,
+}
+
+async fn post_upsert_profile(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<UpsertProfileReq>,
+) -> impl IntoResponse {
+    let name = req.name.trim().to_string();
+    let model = req.model_id.trim().to_string();
+    let base_url = req.base_url.trim().to_string();
+    if name.is_empty() || model.is_empty() || base_url.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "配置名称、模型 ID 和 Base URL 均不能为空" })),
+        );
+    }
+
+    let profile = TomlProfile {
+        base_url,
+        api_key: req.api_key.filter(|s| !s.trim().is_empty()),
+        api_key_env: req.api_key_env.filter(|s| !s.trim().is_empty()),
+        model,
+        protocol: req.protocol.filter(|s| !s.trim().is_empty()),
+    };
+
+    if let Err(e) = upsert_global_profile(&name, profile, req.set_default) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("保存配置失败: {e}") })),
+        );
+    }
+
+    // 刷新快照中的模型列表
+    {
+        let mut snap = state.snapshot.write().await;
+        let ws = PathBuf::from(&snap.workspace);
+        let (avail, items) = collect_profile_items(&ws);
+        snap.available_profiles = avail;
+        snap.profile_items = items;
+    }
+
+    if req.switch_now {
+        let _ = state.task_tx.send(ServerTask::SwitchModel {
+            profile: name.clone(),
+        });
+    }
+
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "name": name })))
+}
+
+#[derive(Deserialize)]
+struct DeleteProfileReq {
+    name: String,
+}
+
+async fn post_delete_profile(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<DeleteProfileReq>,
+) -> impl IntoResponse {
+    match delete_global_profile(req.name.trim()) {
+        Ok(removed) => {
+            if removed {
+                let mut snap = state.snapshot.write().await;
+                let ws = PathBuf::from(&snap.workspace);
+                let (avail, items) = collect_profile_items(&ws);
+                snap.available_profiles = avail;
+                snap.profile_items = items;
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "removed": removed })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("删除失败: {e}") })),
+        ),
     }
 }
 
@@ -1002,19 +1104,7 @@ fn build_snapshot(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| runtime.workspace_root.display().to_string());
 
-    let available_profiles = list_available_profiles(&runtime.workspace_root);
-    let profile_items: Vec<ProfileItemDto> = available_profiles
-        .iter()
-        .map(|name| {
-            let model_id = resolve_profile(&runtime.workspace_root, name)
-                .map(|c| c.model_id)
-                .unwrap_or_default();
-            ProfileItemDto {
-                name: name.clone(),
-                model_id,
-            }
-        })
-        .collect();
+    let (available_profiles, profile_items) = collect_profile_items(&runtime.workspace_root);
 
     AppStateSnapshot {
         workspace: runtime.workspace_root.display().to_string(),
@@ -1053,6 +1143,48 @@ async fn refresh_sessions_in_snapshot(
     snap.sessions = sessions;
     snap.projects = projects;
     snap.recent_threads = recent_threads;
+}
+
+fn collect_profile_items(workspace: &Path) -> (Vec<String>, Vec<ProfileItemDto>) {
+    let global_cfg = load_global_gcode_config();
+    let available = list_available_profiles(workspace);
+    let items = available
+        .iter()
+        .map(|name| {
+            let editable = global_cfg.profiles.contains_key(name);
+            let source = if editable {
+                "config.toml"
+            } else if matches!(name.as_str(), "deepseek" | "kimi" | "zhipu" | "glm") {
+                "builtin"
+            } else {
+                "claude_settings"
+            };
+            match resolve_profile(workspace, name) {
+                Ok(c) => ProfileItemDto {
+                    name: name.clone(),
+                    model_id: c.model_id,
+                    base_url: c.base_url,
+                    protocol: match c.protocol {
+                        ApiProtocol::Anthropic => "anthropic".to_string(),
+                        ApiProtocol::OpenAiCompatible => "openai".to_string(),
+                    },
+                    has_api_key: !c.api_key.trim().is_empty(),
+                    source: source.to_string(),
+                    editable,
+                },
+                Err(_) => ProfileItemDto {
+                    name: name.clone(),
+                    model_id: String::new(),
+                    base_url: String::new(),
+                    protocol: "openai".to_string(),
+                    has_api_key: false,
+                    source: source.to_string(),
+                    editable,
+                },
+            }
+        })
+        .collect();
+    (available, items)
 }
 
 fn workspaces_registry_path() -> Option<PathBuf> {

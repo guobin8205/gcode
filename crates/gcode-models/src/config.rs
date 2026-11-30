@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::adapter::ModelFamily;
@@ -206,26 +206,26 @@ pub fn load_claude_profile(profile: &str) -> Result<ProviderConfig, ConfigError>
     Err(ConfigError::UnknownProfile(profile.to_string()))
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TomlProfile {
     pub base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     pub model: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
 }
 
 /// `gcode` 独立配置文件结构（支持 `~/.gcode/config.toml` 全局 + `<workspace>/.gcode/config.toml` 项目级覆盖）。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GcodeConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<usize>,
     #[serde(default)]
     pub profiles: BTreeMap<String, TomlProfile>,
@@ -278,6 +278,81 @@ impl GcodeConfig {
             protocol,
         })
     }
+}
+
+/// 返回全局配置文件路径 `~/.gcode/config.toml`。
+pub fn global_config_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join(".gcode").join("config.toml"))
+}
+
+/// 仅读取全局 `~/.gcode/config.toml`（用于可视化编辑保存，不混入项目级覆盖）。
+pub fn load_global_gcode_config() -> GcodeConfig {
+    let Some(path) = global_config_path() else {
+        return GcodeConfig::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return GcodeConfig::default();
+    };
+    toml::from_str::<GcodeConfig>(&raw).unwrap_or_default()
+}
+
+/// 持久化写入全局 `~/.gcode/config.toml`。
+pub fn save_global_gcode_config(cfg: &GcodeConfig) -> Result<PathBuf, ConfigError> {
+    let path = global_config_path().ok_or(ConfigError::MissingField("HOME/USERPROFILE"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let text = toml::to_string_pretty(cfg)
+        .map_err(|_| ConfigError::MissingField("toml serialize"))?;
+    std::fs::write(&path, text).map_err(|source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(path)
+}
+
+/// 新增或更新 `~/.gcode/config.toml` 中的自定义模型 Profile；若 `api_key` 为空且已存在旧配置则保留原 Key。
+pub fn upsert_global_profile(
+    name: &str,
+    mut profile: TomlProfile,
+    set_default: bool,
+) -> Result<PathBuf, ConfigError> {
+    let key = name.trim();
+    if key.is_empty() {
+        return Err(ConfigError::MissingField("profile name"));
+    }
+    let mut cfg = load_global_gcode_config();
+    if profile
+        .api_key
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+        && let Some(existing) = cfg.profiles.get(key)
+    {
+        profile.api_key = existing.api_key.clone();
+    }
+    cfg.profiles.insert(key.to_string(), profile);
+    if set_default {
+        cfg.default_profile = Some(key.to_string());
+    }
+    save_global_gcode_config(&cfg)
+}
+
+/// 从 `~/.gcode/config.toml` 中删除指定的自定义模型 Profile。
+pub fn delete_global_profile(name: &str) -> Result<bool, ConfigError> {
+    let mut cfg = load_global_gcode_config();
+    let removed = cfg.profiles.remove(name).is_some();
+    if removed {
+        if cfg.default_profile.as_deref() == Some(name) {
+            cfg.default_profile = None;
+        }
+        save_global_gcode_config(&cfg)?;
+    }
+    Ok(removed)
 }
 
 /// 加载并合并 `~/.gcode/config.toml`（全局）与 `<workspace>/.gcode/config.toml`（项目级覆盖）。

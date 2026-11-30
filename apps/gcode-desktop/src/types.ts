@@ -104,6 +104,11 @@ export interface PendingQuestionDto {
 export interface ProfileItemDto {
   name: string;
   model_id: string;
+  base_url?: string;
+  protocol?: string;
+  has_api_key?: boolean;
+  source?: string;
+  editable?: boolean;
 }
 
 export interface AppStateSnapshot {

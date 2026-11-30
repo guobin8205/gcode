@@ -10,8 +10,12 @@ import {
   ChevronRight,
   Sun,
   Moon,
+  Plus,
+  Pencil,
+  Trash2,
 } from "lucide-react";
-import type { AppStateSnapshot, ThemeId, UiPreferences } from "../types";
+import type { SaveProfilePayload } from "../api";
+import type { AppStateSnapshot, ProfileItemDto, ThemeId, UiPreferences } from "../types";
 
 const THEME_PRESETS: {
   id: ThemeId;
@@ -38,6 +42,8 @@ interface SettingsModalProps {
   onUpdatePrefs: (patch: Partial<UiPreferences>) => void;
   onSwitchModel: (profile: string) => void;
   onSwitchMode: (mode: string) => void;
+  onSaveProfile: (payload: SaveProfilePayload) => Promise<void>;
+  onDeleteProfile: (name: string) => Promise<void>;
 }
 
 const PERMISSION_OPTIONS = [
@@ -72,10 +78,74 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdatePrefs,
   onSwitchModel,
   onSwitchMode,
+  onSaveProfile,
+  onDeleteProfile,
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [toolQuery, setToolQuery] = useState("");
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
+
+  // 自定义模型新增/编辑表单状态
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingExisting, setEditingExisting] = useState(false);
+  const [fName, setFName] = useState("");
+  const [fModel, setFModel] = useState("");
+  const [fBaseUrl, setFBaseUrl] = useState("");
+  const [fApiKey, setFApiKey] = useState("");
+  const [fProtocol, setFProtocol] = useState<"openai" | "anthropic">("openai");
+  const [fSetDefault, setFSetDefault] = useState(true);
+  const [fSaving, setFSaving] = useState(false);
+  const [fError, setFError] = useState<string | null>(null);
+
+  const openAddForm = () => {
+    setEditingExisting(false);
+    setFName("");
+    setFModel("");
+    setFBaseUrl("https://api.deepseek.com/v1");
+    setFApiKey("");
+    setFProtocol("openai");
+    setFSetDefault(true);
+    setFError(null);
+    setFormOpen(true);
+  };
+
+  const openEditForm = (item: ProfileItemDto) => {
+    setEditingExisting(true);
+    setFName(item.name);
+    setFModel(item.model_id || "");
+    setFBaseUrl(item.base_url || "");
+    setFApiKey("");
+    setFProtocol(item.protocol === "anthropic" ? "anthropic" : "openai");
+    setFSetDefault(false);
+    setFError(null);
+    setFormOpen(true);
+  };
+
+  const submitProfileForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fName.trim() || !fModel.trim() || !fBaseUrl.trim()) {
+      setFError("配置名称、模型 ID 和 API Base URL 均为必填项");
+      return;
+    }
+    setFSaving(true);
+    setFError(null);
+    try {
+      await onSaveProfile({
+        name: fName.trim(),
+        model_id: fModel.trim(),
+        base_url: fBaseUrl.trim(),
+        api_key: fApiKey.trim() || undefined,
+        protocol: fProtocol,
+        set_default: fSetDefault,
+        switch_now: true,
+      });
+      setFormOpen(false);
+    } catch (err) {
+      setFError(String(err));
+    } finally {
+      setFSaving(false);
+    }
+  };
 
   React.useEffect(() => {
     setTab(initialTab);
@@ -370,46 +440,231 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
 
             {tab === "models" && (
-              <div className="space-y-3">
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs">
-                  <div className="text-[var(--text-muted)]">当前活跃模型</div>
-                  <div className="mt-1 font-mono text-sm font-semibold text-[var(--text-primary)]">
-                    {state.model_id}
+              <div className="space-y-4">
+                <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs">
+                  <div>
+                    <div className="text-[var(--text-muted)]">当前活跃模型</div>
+                    <div className="mt-1 font-mono text-sm font-semibold text-[var(--text-primary)]">
+                      {state.model_id}
+                    </div>
+                    <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                      自定义模型持久化保存在{" "}
+                      <code className="font-mono">~/.gcode/config.toml</code>
+                    </div>
                   </div>
-                  <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    上下文窗口：{(state.context_window / 1000).toFixed(0)}k tokens · 配置文件：
-                    <code className="ml-1 font-mono">~/.gcode/config.toml</code> /{" "}
-                    <code className="font-mono">~/.claude/settings_*.json</code>
-                  </div>
+                  <button
+                    onClick={openAddForm}
+                    className="flex items-center gap-1.5 rounded-lg bg-[var(--text-primary)] px-3 py-1.5 text-xs font-medium text-[var(--bg-primary)] transition hover:opacity-90"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    添加模型
+                  </button>
                 </div>
 
+                {/* 新增 / 编辑模型表单 */}
+                {formOpen && (
+                  <form
+                    onSubmit={(e) => void submitProfileForm(e)}
+                    className="space-y-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        {editingExisting ? `编辑模型配置 · ${fName}` : "添加自定义模型"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setFormOpen(false)}
+                        className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        取消
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-[var(--text-muted)]">
+                          配置名称 (Profile)
+                        </label>
+                        <input
+                          value={fName}
+                          disabled={editingExisting}
+                          onChange={(e) => setFName(e.target.value)}
+                          placeholder="如 my-deepseek"
+                          className="mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)] disabled:opacity-60"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--text-muted)]">
+                          模型标识 (Model ID)
+                        </label>
+                        <input
+                          value={fModel}
+                          onChange={(e) => setFModel(e.target.value)}
+                          placeholder="如 deepseek-reasoner / glm-5.4"
+                          className="mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-[var(--text-muted)]">
+                        API Base URL
+                      </label>
+                      <input
+                        value={fBaseUrl}
+                        onChange={(e) => setFBaseUrl(e.target.value)}
+                        placeholder="https://api.deepseek.com/v1"
+                        className="mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-[var(--text-muted)]">
+                          API Key {editingExisting ? "（留空保留原 Key）" : ""}
+                        </label>
+                        <input
+                          type="password"
+                          value={fApiKey}
+                          onChange={(e) => setFApiKey(e.target.value)}
+                          placeholder={editingExisting ? "••••••••" : "sk-..."}
+                          className="mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--text-muted)]">
+                          接口协议
+                        </label>
+                        <div className="mt-1 flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setFProtocol("openai")}
+                            className={`flex-1 rounded-md border py-1.5 text-xs transition ${
+                              fProtocol === "openai"
+                                ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-muted)]"
+                            }`}
+                          >
+                            OpenAI 兼容
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFProtocol("anthropic")}
+                            className={`flex-1 rounded-md border py-1.5 text-xs transition ${
+                              fProtocol === "anthropic"
+                                ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-muted)]"
+                            }`}
+                          >
+                            Anthropic
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1">
+                      <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                        <input
+                          type="checkbox"
+                          checked={fSetDefault}
+                          onChange={(e) => setFSetDefault(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-neutral-200"
+                        />
+                        <span>设为默认启动模型</span>
+                      </label>
+
+                      <button
+                        type="submit"
+                        disabled={fSaving}
+                        className="rounded-md bg-[var(--text-primary)] px-3.5 py-1.5 text-xs font-medium text-[var(--bg-primary)] transition hover:opacity-90 disabled:opacity-50"
+                      >
+                        {fSaving ? "保存中…" : "保存并切换"}
+                      </button>
+                    </div>
+
+                    {fError && (
+                      <div className="text-xs text-red-400">{fError}</div>
+                    )}
+                  </form>
+                )}
+
                 <div className="text-xs font-medium text-[var(--text-secondary)]">
-                  可用 Profile（点击热切换）
+                  模型列表（点击卡片热切换，自定义模型支持编辑与删除）
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-2">
                   {(state.profile_items && state.profile_items.length > 0
                     ? state.profile_items
-                    : state.available_profiles.map((name) => ({ name, model_id: "" }))
+                    : state.available_profiles.map(
+                        (name): ProfileItemDto => ({ name, model_id: "" })
+                      )
                   ).map((item) => {
                     const active = state.current_profile === item.name;
+                    const sourceLabel =
+                      item.source === "config.toml"
+                        ? "自定义"
+                        : item.source === "claude_settings"
+                          ? "Claude 导入"
+                          : "内置";
                     return (
-                      <button
+                      <div
                         key={item.name}
                         onClick={() => onSwitchModel(item.name)}
-                        className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
+                        className={`group flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 transition ${
                           active
-                            ? "border-[var(--text-primary)] bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                            ? "border-[var(--text-primary)] bg-[var(--bg-hover)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]"
                         }`}
                       >
-                        <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
-                          {item.model_id || item.name}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                              {item.model_id || item.name}
+                            </span>
+                            <span className="rounded bg-[var(--bg-primary)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                              {item.name}
+                            </span>
+                            <span className="rounded bg-[var(--bg-primary)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+                              {sourceLabel}
+                            </span>
+                            {active && (
+                              <span className="rounded bg-[var(--text-primary)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--bg-primary)]">
+                                当前
+                              </span>
+                            )}
+                          </div>
+                          {item.base_url && (
+                            <div className="mt-1 truncate font-mono text-[11px] text-[var(--text-muted)]">
+                              {item.protocol || "openai"} · {item.base_url}
+                            </div>
+                          )}
                         </div>
-                        <div className="mt-0.5 flex items-center justify-between text-xs text-[var(--text-muted)]">
-                          <span className="font-mono">{item.name}</span>
-                          <span>{active ? "当前使用中" : "点击切换"}</span>
+
+                        <div
+                          className="flex shrink-0 items-center gap-1"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            onClick={() => openEditForm(item)}
+                            title={
+                              item.editable
+                                ? "编辑此模型配置"
+                                : "基于此配置复制并自定义保存到 config.toml"
+                            }
+                            className="rounded-md p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          {item.editable && (
+                            <button
+                              onClick={() => void onDeleteProfile(item.name)}
+                              title="从 ~/.gcode/config.toml 删除此模型"
+                              className="rounded-md p-1.5 text-[var(--text-muted)] transition hover:bg-red-500/15 hover:text-red-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>

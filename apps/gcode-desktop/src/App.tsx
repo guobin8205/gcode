@@ -4,10 +4,12 @@ import {
   compactContext,
   connectEventSocket,
   createNewSession,
+  deleteModelProfile,
   fetchAppState,
   forkTurn,
   openSession,
   removeProject,
+  saveModelProfile,
   sendPrompt,
   submitApproval,
   submitQuestion,
@@ -457,6 +459,16 @@ export default function App() {
         }}
         onSwitchMode={(m) => {
           void switchPermissionMode(m).then(refreshState);
+        }}
+        onSaveProfile={async (payload) => {
+          await saveModelProfile(payload);
+          await refreshState();
+          showToast(`已保存模型配置：${payload.name}`);
+        }}
+        onDeleteProfile={async (name) => {
+          await deleteModelProfile(name);
+          await refreshState();
+          showToast(`已删除模型配置：${name}`);
         }}
       />
     </div>
