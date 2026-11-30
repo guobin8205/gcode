@@ -242,10 +242,10 @@ const ToolGroupRow: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = (
                   ) : (
                     <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                   )}
-                  <span className="font-mono text-[13px] font-medium text-[var(--text-primary)] shrink-0">
+                  <span className="font-mono text-sm font-medium text-[var(--text-primary)] shrink-0">
                     {item.name}
                   </span>
-                  <span className="truncate font-mono text-[13px] text-[var(--text-muted)]">
+                  <span className="truncate font-mono text-sm text-[var(--text-muted)]">
                     {item.action || item.output.split("\n")[0]}
                   </span>
                 </span>

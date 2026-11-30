@@ -6,9 +6,7 @@ import {
   createNewSession,
   fetchAppState,
   forkTurn,
-  isTauriEnv,
   sendPrompt,
-  setWebviewZoom,
   submitApproval,
   submitQuestion,
   switchModel,
@@ -93,7 +91,7 @@ export default function App() {
     }, 3000);
   }, []);
 
-  // 主题、原生 WebView2 硬件级缩放与字号 CSS 变量实时同步
+  // 主题、全局等比 rem 缩放与字号 CSS 变量实时同步（Tauri 与浏览器完全同一套逻辑，确保标题栏/侧边栏/图标全部同步缩放）
   useEffect(() => {
     const html = document.documentElement;
     html.classList.remove(...ALL_THEME_CLASSES);
@@ -105,24 +103,15 @@ export default function App() {
     }
 
     const scaleFactor = prefs.uiScale / 100;
-    if (isTauriEnv()) {
-      // Tauri 桌面版直接调用 WebView2 原生硬件缩放，所有 px/rem/图标一并无损等比放大
-      html.style.setProperty("--root-font-size", "16px");
-      html.style.setProperty("--chat-font-size", `${prefs.fontSize}px`);
-      html.style.setProperty("--code-font-size", `${prefs.codeFontSize}px`);
-      void setWebviewZoom(scaleFactor);
-    } else {
-      // 浏览器开发模式回退到 rem 缩放
-      html.style.setProperty("--root-font-size", `${(16 * scaleFactor).toFixed(2)}px`);
-      html.style.setProperty(
-        "--chat-font-size",
-        `${(prefs.fontSize * scaleFactor).toFixed(2)}px`
-      );
-      html.style.setProperty(
-        "--code-font-size",
-        `${(prefs.codeFontSize * scaleFactor).toFixed(2)}px`
-      );
-    }
+    html.style.setProperty("--root-font-size", `${(16 * scaleFactor).toFixed(2)}px`);
+    html.style.setProperty(
+      "--chat-font-size",
+      `${(prefs.fontSize * scaleFactor).toFixed(2)}px`
+    );
+    html.style.setProperty(
+      "--code-font-size",
+      `${(prefs.codeFontSize * scaleFactor).toFixed(2)}px`
+    );
     try {
       localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
     } catch {

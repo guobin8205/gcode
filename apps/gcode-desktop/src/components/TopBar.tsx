@@ -169,7 +169,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 key={m.id}
                 onClick={() => onSwitchMode(m.id)}
                 title={m.desc}
-                className={`rounded-[5px] px-2.5 py-1 text-xs font-medium transition ${
+                className={`rounded-[5px] px-2.5 py-1 text-sm font-medium transition ${
                   active
                     ? m.id === "yolo"
                       ? "bg-amber-500/20 text-amber-300"
@@ -214,7 +214,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={onCompact}
           disabled={isRunning}
           title="压缩上下文并写入长期记忆"
-          className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+          className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
         >
           <Minimize2 className="h-3.5 w-3.5" />
           <span className="hidden lg:inline">压缩</span>
@@ -224,7 +224,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={onUndo}
           disabled={isRunning}
           title="撤销上一轮并还原 Git 快照"
-          className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
+          className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
         >
           <Undo2 className="h-3.5 w-3.5" />
           <span className="hidden lg:inline">撤销</span>
