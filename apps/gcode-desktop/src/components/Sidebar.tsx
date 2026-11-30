@@ -122,8 +122,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className="group flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left transition hover:bg-[var(--bg-hover)]"
           >
             <span className="flex items-center gap-2 min-w-0">
-              <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-              <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+              <Folder className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+              <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
                 {workspaceName}
               </span>
             </span>
@@ -154,7 +154,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                <span className="truncate text-xs">
+                <span className="truncate text-[13px]">
                   {s.preview || "新线程"}
                 </span>
                 <span className="shrink-0 text-[10px] text-[var(--text-muted)] tabular-nums">

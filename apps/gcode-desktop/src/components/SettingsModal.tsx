@@ -203,7 +203,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                   </div>
                   <div className="mt-2.5 flex items-center gap-2">
-                    {[90, 100, 110, 120, 130].map((val) => (
+                    {[100, 110, 125, 140, 150].map((val) => (
                       <button
                         key={val}
                         onClick={() => onUpdatePrefs({ uiScale: val })}
@@ -229,7 +229,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </span>
                     </div>
                     <div className="mt-2 flex gap-1">
-                      {[13, 14, 15, 16, 18].map((sz) => (
+                      {[14, 15, 16, 18, 20].map((sz) => (
                         <button
                           key={sz}
                           onClick={() => onUpdatePrefs({ fontSize: sz })}
@@ -253,7 +253,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </span>
                     </div>
                     <div className="mt-2 flex gap-1">
-                      {[12, 13, 14, 15].map((sz) => (
+                      {[13, 14, 15, 16].map((sz) => (
                         <button
                           key={sz}
                           onClick={() => onUpdatePrefs({ codeFontSize: sz })}

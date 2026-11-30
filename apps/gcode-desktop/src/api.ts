@@ -62,6 +62,17 @@ export async function windowClose(): Promise<void> {
   await getCurrentWindow().close();
 }
 
+/** 调用 Tauri WebView2 原生硬件级缩放（等同 Chrome/VS Code 真缩放，所有 px/rem/图标一并清晰放大）。 */
+export async function setWebviewZoom(scaleFactor: number): Promise<void> {
+  if (!isTauriEnv()) return;
+  try {
+    const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+    await getCurrentWebview().setZoom(scaleFactor);
+  } catch {
+    // 忽略低版本或权限不支持情况
+  }
+}
+
 async function postJson<T = unknown>(path: string, body?: unknown): Promise<T> {
   const base = await getApiBaseUrl();
   const res = await fetch(`${base}${path}`, {

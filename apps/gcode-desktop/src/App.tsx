@@ -6,7 +6,9 @@ import {
   createNewSession,
   fetchAppState,
   forkTurn,
+  isTauriEnv,
   sendPrompt,
+  setWebviewZoom,
   submitApproval,
   submitQuestion,
   switchModel,
@@ -32,8 +34,8 @@ function detectRecommendedScale(): number {
 const DEFAULT_PREFS: UiPreferences = {
   theme: "obsidian",
   uiScale: detectRecommendedScale(),
-  fontSize: 14,
-  codeFontSize: 13,
+  fontSize: 15,
+  codeFontSize: 14,
   contentWidth: "standard",
   sendOnEnter: true,
   defaultExpandTools: false,
@@ -89,7 +91,7 @@ export default function App() {
     }, 3000);
   }, []);
 
-  // 主题、界面缩放比例与字号 CSS 变量实时同步
+  // 主题、原生 WebView2 硬件级缩放与字号 CSS 变量实时同步
   useEffect(() => {
     const html = document.documentElement;
     html.classList.remove(...ALL_THEME_CLASSES);
@@ -99,17 +101,26 @@ export default function App() {
     } else {
       html.classList.add("dark");
     }
-    const rootPx = (16 * prefs.uiScale) / 100;
+
     const scaleFactor = prefs.uiScale / 100;
-    html.style.setProperty("--root-font-size", `${rootPx.toFixed(2)}px`);
-    html.style.setProperty(
-      "--chat-font-size",
-      `${(prefs.fontSize * scaleFactor).toFixed(2)}px`
-    );
-    html.style.setProperty(
-      "--code-font-size",
-      `${(prefs.codeFontSize * scaleFactor).toFixed(2)}px`
-    );
+    if (isTauriEnv()) {
+      // Tauri 桌面版直接调用 WebView2 原生硬件缩放，所有 px/rem/图标一并无损等比放大
+      html.style.setProperty("--root-font-size", "16px");
+      html.style.setProperty("--chat-font-size", `${prefs.fontSize}px`);
+      html.style.setProperty("--code-font-size", `${prefs.codeFontSize}px`);
+      void setWebviewZoom(scaleFactor);
+    } else {
+      // 浏览器开发模式回退到 rem 缩放
+      html.style.setProperty("--root-font-size", `${(16 * scaleFactor).toFixed(2)}px`);
+      html.style.setProperty(
+        "--chat-font-size",
+        `${(prefs.fontSize * scaleFactor).toFixed(2)}px`
+      );
+      html.style.setProperty(
+        "--code-font-size",
+        `${(prefs.codeFontSize * scaleFactor).toFixed(2)}px`
+      );
+    }
     try {
       localStorage.setItem("gcode_desktop_prefs", JSON.stringify(prefs));
     } catch {
@@ -141,14 +152,14 @@ export default function App() {
       } else if (mod && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
         setPrefs((prev) => {
-          const next = Math.min(140, prev.uiScale + 10);
+          const next = Math.min(175, prev.uiScale + 10);
           showToast(`界面缩放: ${next}%`);
           return { ...prev, uiScale: next };
         });
       } else if (mod && e.key === "-") {
         e.preventDefault();
         setPrefs((prev) => {
-          const next = Math.max(85, prev.uiScale - 10);
+          const next = Math.max(80, prev.uiScale - 10);
           showToast(`界面缩放: ${next}%`);
           return { ...prev, uiScale: next };
         });
