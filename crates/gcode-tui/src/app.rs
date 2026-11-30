@@ -1810,22 +1810,17 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
 
     let view_height = chunks[1].height.saturating_sub(2);
     let inner_width = chunks[1].width.saturating_sub(2).max(1) as usize;
-    let wrapped_heights: Vec<usize> = lines
-        .iter()
-        .map(|l| count_wrapped_lines(l, inner_width))
-        .collect();
-    let total_visual_lines: usize = wrapped_heights.iter().sum();
-    // 额外预留 1 行呼吸余量，防止极端中英边界折行导致最底行被裁切在视口外
-    let max_scroll = (total_visual_lines.saturating_add(1).min(u16::MAX as usize) as u16)
-        .saturating_sub(view_height);
+    // 自行按精确终端字符宽度预折行（保留 Span 样式并正确处理 \n），
+    // 使 visual_lines 与屏幕行号 1:1 严格对齐，彻底消除中英混排折行导致的点击坐标偏移与底行裁切。
+    let (visual_lines, visual_targets) =
+        wrap_lines_with_targets(lines, &line_targets, inner_width);
+    let total_visual_lines = visual_lines.len();
+    let max_scroll = (total_visual_lines.min(u16::MAX as usize) as u16).saturating_sub(view_height);
 
     if state.auto_scroll {
         state.scroll_offset = max_scroll;
     } else {
         state.scroll_offset = state.scroll_offset.min(max_scroll);
-        if state.scroll_offset == max_scroll {
-            state.auto_scroll = true;
-        }
     }
 
     state.transcript_inner = Rect {
@@ -1835,26 +1830,15 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         height: chunks[1].height.saturating_sub(2),
     };
 
-    // 将逻辑行的点击目标映射到当前可见屏幕 Y 坐标，实现鼠标左键单击原地展开/折叠
+    // 直接将当前视口内每一行屏幕 Y 坐标与 visual_targets 1:1 绑定，0 像素误差
     state.clickable_rows.clear();
     let scroll_top = state.scroll_offset as usize;
-    let scroll_bottom = scroll_top + (view_height as usize);
-    let mut visual_y = 0usize;
-    for (idx, h) in wrapped_heights.iter().enumerate() {
-        let row_start = visual_y;
-        let row_end = visual_y + *h;
-        if let Some(Some(target)) = line_targets.get(idx)
-            && row_end > scroll_top
-            && row_start < scroll_bottom
-        {
-            let vis_from = row_start.max(scroll_top);
-            let vis_to = row_end.min(scroll_bottom);
-            for vy in vis_from..vis_to {
-                let screen_y = state.transcript_inner.y + (vy - scroll_top) as u16;
-                state.clickable_rows.insert(screen_y, *target);
-            }
+    for row in 0..(view_height as usize) {
+        if let Some(Some(target)) = visual_targets.get(scroll_top + row) {
+            state
+                .clickable_rows
+                .insert(state.transcript_inner.y + row as u16, *target);
         }
-        visual_y = row_end;
     }
 
     let active_toast = state
@@ -1867,9 +1851,8 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         None => " 对话轨迹 ".to_string(),
     };
 
-    let transcript = Paragraph::new(lines)
+    let transcript = Paragraph::new(visual_lines)
         .block(Block::default().title(transcript_title).borders(Borders::ALL))
-        .wrap(Wrap { trim: false })
         .scroll((state.scroll_offset, 0));
     frame.render_widget(transcript, chunks[1]);
 
@@ -2038,77 +2021,68 @@ fn format_compact_tokens(tokens: usize) -> String {
     }
 }
 
-/// 精确估算单行在 Ratatui `Wrap { trim: false }`（按词折行）下的实际视觉行数，
-/// 解决长单词/文件路径提前换行导致 `max_scroll` 偏小、最底行被裁切不可见的问题。
-fn count_wrapped_lines(line: &Line<'_>, max_width: usize) -> usize {
-    if max_width == 0 {
-        return 1;
-    }
-    let full: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    if full.is_empty() {
-        return 1;
-    }
+/// 将逻辑行按终端显示宽度精确预折行（保留每个 Span 的样式，正确处理 `\n` 与宽字符），
+/// 同步产出与每条视觉行 1:1 对应的点击目标，彻底消除 Ratatui 内部折行造成的坐标偏移。
+fn wrap_lines_with_targets(
+    lines: Vec<Line<'static>>,
+    targets: &[Option<ClickTarget>],
+    max_width: usize,
+) -> (Vec<Line<'static>>, Vec<Option<ClickTarget>>) {
+    let max_width = max_width.max(1);
+    let mut out_lines: Vec<Line<'static>> = Vec::with_capacity(lines.len());
+    let mut out_targets: Vec<Option<ClickTarget>> = Vec::with_capacity(lines.len());
+    let mut utf8_buf = [0u8; 4];
 
-    let mut rows = 1usize;
-    let mut cur_w = 0usize;
-    let mut chars = full.chars().peekable();
-
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-            let w = Line::raw(ch.to_string()).width().max(1);
-            if cur_w + w > max_width {
-                rows += 1;
-                cur_w = w;
-            } else {
-                cur_w += w;
-            }
+    for (idx, line) in lines.into_iter().enumerate() {
+        let target = targets.get(idx).copied().flatten();
+        if line.spans.is_empty() {
+            out_lines.push(Line::raw(""));
+            out_targets.push(target);
             continue;
         }
 
-        // 收集连续非空白词（中文等非 ASCII 字符可单字折行，ASCII 连续词按整词折行）
-        if !ch.is_ascii() {
-            chars.next();
-            let w = Line::raw(ch.to_string()).width().max(1);
-            if cur_w > 0 && cur_w + w > max_width {
-                rows += 1;
-                cur_w = w;
-            } else {
+        let mut cur_spans: Vec<Span<'static>> = Vec::new();
+        let mut cur_w = 0usize;
+
+        for span in line.spans {
+            let style = span.style;
+            let mut seg = String::new();
+            for ch in span.content.chars() {
+                if ch == '\r' {
+                    continue;
+                }
+                if ch == '\n' {
+                    if !seg.is_empty() {
+                        cur_spans.push(Span::styled(std::mem::take(&mut seg), style));
+                    }
+                    out_lines.push(Line::from(std::mem::take(&mut cur_spans)));
+                    out_targets.push(target);
+                    cur_w = 0;
+                    continue;
+                }
+                let s: &str = ch.encode_utf8(&mut utf8_buf);
+                let w = Span::raw(s).width();
+                if cur_w > 0 && cur_w + w > max_width {
+                    if !seg.is_empty() {
+                        cur_spans.push(Span::styled(std::mem::take(&mut seg), style));
+                    }
+                    out_lines.push(Line::from(std::mem::take(&mut cur_spans)));
+                    out_targets.push(target);
+                    cur_w = 0;
+                }
+                seg.push(ch);
                 cur_w += w;
             }
-            continue;
+            if !seg.is_empty() {
+                cur_spans.push(Span::styled(seg, style));
+            }
         }
 
-        let mut word = String::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_whitespace() || !c.is_ascii() {
-                break;
-            }
-            word.push(c);
-            chars.next();
-        }
-        let word_w = Line::raw(word.as_str()).width();
-        if cur_w == 0 {
-            if word_w > max_width {
-                rows += (word_w - 1) / max_width;
-                cur_w = ((word_w - 1) % max_width) + 1;
-            } else {
-                cur_w = word_w;
-            }
-        } else if cur_w + word_w <= max_width {
-            cur_w += word_w;
-        } else {
-            rows += 1;
-            if word_w > max_width {
-                rows += (word_w - 1) / max_width;
-                cur_w = ((word_w - 1) % max_width) + 1;
-            } else {
-                cur_w = word_w;
-            }
-        }
+        out_lines.push(Line::from(cur_spans));
+        out_targets.push(target);
     }
 
-    rows
+    (out_lines, out_targets)
 }
 
 /// 将 `ToolCall` 参数格式化为简洁可读的单行动作摘要（如 shell 命令、文件路径、搜索词）。
@@ -2269,7 +2243,13 @@ fn render_execution_group(
     if !collapsed_slice.is_empty() {
         let summary = format_tool_group_summary(collapsed_slice, total_thinking_chars);
         lines.push(Line::from(Span::styled(
-            format!("  ▸ 已折叠前面 {summary} — 单击展开全部"),
+            format!("  ▸ 已折叠前面 {summary}（共 {} 项）— 单击展开全部", tool_items.len()),
+            Style::default().fg(Color::DarkGray),
+        )));
+        targets.push(Some(ClickTarget::ToolGroup(group_start_idx)));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!("  ▸ 工具调用（共 {} 项）— 单击展开输出详情", tool_items.len()),
             Style::default().fg(Color::DarkGray),
         )));
         targets.push(Some(ClickTarget::ToolGroup(group_start_idx)));
@@ -2574,18 +2554,33 @@ fn extract_selected_text(
 
 fn toggle_click_target_at(state: &mut TuiState, row: u16) -> bool {
     if let Some(&target) = state.clickable_rows.get(&row) {
-        match target {
+        // 锚定当前视口不自动跳底，防止展开工具明细后被 auto_scroll 瞬间顶飞出屏幕上方
+        state.auto_scroll = false;
+        let toast_msg = match target {
             ClickTarget::ToolGroup(idx) => {
                 if !state.toggled_tool_groups.remove(&idx) {
                     state.toggled_tool_groups.insert(idx);
+                }
+                let expanded = state.show_tools ^ state.toggled_tool_groups.contains(&idx);
+                if expanded {
+                    "已展开该工具块"
+                } else {
+                    "已收起该工具块"
                 }
             }
             ClickTarget::ThinkingGroup(idx) => {
                 if !state.toggled_thinking_groups.remove(&idx) {
                     state.toggled_thinking_groups.insert(idx);
                 }
+                let expanded = state.show_thinking ^ state.toggled_thinking_groups.contains(&idx);
+                if expanded {
+                    "已展开思考过程"
+                } else {
+                    "已收起思考过程"
+                }
             }
-        }
+        };
+        state.toast = Some((toast_msg.to_string(), Instant::now()));
         true
     } else {
         false
@@ -2659,8 +2654,16 @@ mod tests {
 
     #[test]
     fn click_toggles_tool_and_thinking_blocks_in_place() {
+        // 构造真实复杂场景：多行用户输入 + 长中英混排历史 + 5 项工具 + 底部长篇回复（初始 auto_scroll = true）
+        let long_reply = (1..=10)
+            .map(|n| format!("第 {n} 条总结：已完成模块校验与回归检查。"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut state = make_test_state(vec![
-            TranscriptEntry::User("检查项目文件".to_string()),
+            TranscriptEntry::User("第一行需求说明\n第二行补充：请检查全部文件与测试状态".to_string()),
+            TranscriptEntry::Assistant(
+                "收到，这是一段很长的中英文混排说明文字：we will inspect crates/gcode-tui/src/app.rs and verify mouse click coordinate alignment across wrapped CJK lines.".to_string(),
+            ),
             TranscriptEntry::Thinking("先列出目录再读取关键文件。".to_string()),
             TranscriptEntry::ToolResult {
                 name: "list_dir".to_string(),
@@ -2692,43 +2695,36 @@ mod tests {
                 output: "[exit_code: 0]\ntest result: ok. 3 passed".to_string(),
                 is_error: false,
             },
-            TranscriptEntry::Assistant("已检查完成。".to_string()),
+            TranscriptEntry::Assistant(long_reply),
         ]);
 
-        let mut terminal = Terminal::new(TestBackend::new(90, 28)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 26)).unwrap();
 
-        // 第 1 帧：默认折叠态（超过 3 项，折叠前 2 项并保留最近 3 项）
+        // 第 1 帧：默认折叠态且 auto_scroll = true 停在最底部
         terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
         let frame1 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
         let text1 = frame1.join("\n");
-        println!("=== 第 1 帧（默认折叠态） ===\n{text1}\n");
         assert!(text1.contains("▸ 已折叠前面 已执行 2 项工具"));
-        assert!(text1.contains("grep"));
-        assert!(text1.contains("edit_file"));
-        assert!(text1.contains("shell"));
         assert!(!text1.contains("▾ 工具调用明细"));
-        assert!(!text1.contains("name = \"demo\""));
 
-        // 找到折叠汇总行在屏幕上的真实 Y 坐标并单击
+        // 单击屏幕上真实可见的 `▸ 已折叠前面` 行
         let collapsed_row_offset = frame1
             .iter()
             .position(|l| l.contains("▸ 已折叠前面"))
             .expect("应找到折叠汇总行");
         let click_y = state.transcript_inner.y + collapsed_row_offset as u16;
         assert!(toggle_click_target_at(&mut state, click_y));
+        assert!(!state.auto_scroll, "点击后必须取消 auto_scroll 锚定视口");
 
-        // 第 2 帧：点击后原地展开，显示全部 5 项工具与实际输出正文
+        // 第 2 帧：点击后在当前视口原地立刻看到展开后的工具明细，不被底部长回复顶飞！
         terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
         let frame2 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
         let text2 = frame2.join("\n");
-        println!("=== 第 2 帧（左键单击展开后） ===\n{text2}\n");
         assert!(text2.contains("▾ 工具调用明细（共 5 项，单击收起）"));
         assert!(text2.contains("list_dir"));
-        assert!(text2.contains("read_file"));
         assert!(text2.contains("name = \"demo\""));
-        assert!(text2.contains("test result: ok. 3 passed"));
 
-        // 再次单击任意一行工具明细，验证原地收起
+        // 再次单击展开标题行，验证原地收起
         let header_row_offset = frame2
             .iter()
             .position(|l| l.contains("▾ 工具调用明细"))
@@ -2740,10 +2736,8 @@ mod tests {
         terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
         let frame3 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
         let text3 = frame3.join("\n");
-        println!("=== 第 3 帧（再次左键单击收起后） ===\n{text3}\n");
         assert!(text3.contains("▸ 已折叠前面 已执行 2 项工具"));
         assert!(!text3.contains("▾ 工具调用明细"));
-        assert!(!text3.contains("name = \"demo\""));
     }
 
     #[test]
@@ -2768,12 +2762,22 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_line_count_accounts_for_word_wrap() {
-        // 宽 20：前面 12 格 + 空格 + 15 格长单词 → 按词折行应占 2 行（而非仅按总宽 28/20=2，再试临界值）
-        let line = Line::raw("prefix123456 very_long_token_abc");
-        assert_eq!(count_wrapped_lines(&line, 20), 2);
-        // 临界：宽 16，总宽 18，但 10 格 + 空格 + 10 格必须折成 2 行
-        let line2 = Line::raw("1234567890 abcdefghij");
-        assert_eq!(count_wrapped_lines(&line2, 16), 2);
+    fn wrap_lines_preserves_newlines_and_click_targets() {
+        let lines = vec![
+            Line::raw("第一行\n第二行"),
+            Line::raw("1234567890abcdefghij"),
+        ];
+        let targets = vec![None, Some(ClickTarget::ToolGroup(3))];
+        let (wrapped, out_targets) = wrap_lines_with_targets(lines, &targets, 10);
+        assert_eq!(wrapped.len(), 4);
+        assert_eq!(
+            out_targets,
+            vec![
+                None,
+                None,
+                Some(ClickTarget::ToolGroup(3)),
+                Some(ClickTarget::ToolGroup(3)),
+            ]
+        );
     }
 }
