@@ -1967,13 +1967,13 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// 渲染一段连续的思考与工具执行轨迹：
-/// - 默认智能折叠（> 3 条工具调用时收拢为清爽的一行统计摘要，运行中仅实时展示最新 3 条）；
-/// - 按 `Ctrl+O` 展开全部工具明细，按 `Tab` 展开思考过程。
+/// - 默认智能折叠：超过 3 项工具调用时始终展示最近 3 项，仅折叠前面多余的条目；
+/// - 按 `Ctrl+O` 或 `/tools` 展开全部工具明细，按 `Tab` 展开思考过程。
 fn render_execution_group(
     group: &[TranscriptEntry],
     show_thinking: bool,
     show_tools: bool,
-    is_tail_running: bool,
+    _is_tail_running: bool,
     lines: &mut Vec<Line<'static>>,
 ) {
     let mut tool_items: Vec<(&str, Option<&str>, &str, bool)> = Vec::new();
@@ -2030,18 +2030,14 @@ fn render_execution_group(
         return;
     }
 
-    // 情况 2：工具调用超过 3 条且处于折叠态
-    let (collapsed_slice, visible_tail) = if is_tail_running {
-        let split = tool_items.len().saturating_sub(3);
-        (&tool_items[..split], &tool_items[split..])
-    } else {
-        (&tool_items[..], &tool_items[tool_items.len()..])
-    };
+    // 情况 2：工具调用超过 3 条且处于折叠态：始终保留展示最近 3 项，仅折叠前面多余的条目
+    let split = tool_items.len().saturating_sub(3);
+    let (collapsed_slice, visible_tail) = (&tool_items[..split], &tool_items[split..]);
 
     if !collapsed_slice.is_empty() {
         let summary = format_tool_group_summary(collapsed_slice, total_thinking_chars);
         lines.push(Line::from(Span::styled(
-            format!("  ▸ {summary} — Ctrl+O 展开详情"),
+            format!("  ▸ 已折叠前面 {summary} — Ctrl+O / /tools 展开全部"),
             Style::default().fg(Color::DarkGray),
         )));
     }
