@@ -66,6 +66,22 @@ export interface SessionItemDto {
   session_id: string;
   turns: number;
   preview: string;
+  updated_at_ms?: number;
+}
+
+export interface ProjectThreadsDto {
+  path: string;
+  name: string;
+  sessions: SessionItemDto[];
+}
+
+export interface RecentThreadDto {
+  workspace: string;
+  workspace_name: string;
+  session_id: string;
+  turns: number;
+  preview: string;
+  updated_at_ms: number;
 }
 
 export interface ToolItemDto {
@@ -106,6 +122,8 @@ export interface AppStateSnapshot {
   last_usage: TokenUsage;
   events: SessionEvent[];
   sessions: SessionItemDto[];
+  projects?: ProjectThreadsDto[];
+  recent_threads?: RecentThreadDto[];
   tools: ToolItemDto[];
   mcp_status: string;
   pending_approval: PendingApprovalDto | null;

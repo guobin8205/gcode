@@ -6,13 +6,14 @@ import {
   createNewSession,
   fetchAppState,
   forkTurn,
+  openSession,
+  removeProject,
   sendPrompt,
   submitApproval,
   submitQuestion,
   switchModel,
   switchPermissionMode,
   switchReasoningEffort,
-  switchSession,
   switchWorkspace,
   undoLastTurn,
 } from "./api";
@@ -330,16 +331,21 @@ export default function App() {
             workspace={state.workspace}
             workspaceName={state.workspace_name}
             sessions={state.sessions}
+            projects={state.projects || []}
+            recentThreads={state.recent_threads || []}
             currentSessionId={state.current_session_id}
             toolCount={state.tools.length}
-            onNewSession={() => {
-              void createNewSession().then(refreshState);
+            onNewSession={(ws) => {
+              void createNewSession(ws).then(refreshState);
             }}
-            onSelectSession={(id) => {
-              void switchSession(id).then(refreshState);
+            onOpenSession={(ws, sid) => {
+              void openSession(ws, sid).then(refreshState);
             }}
             onSwitchWorkspace={(path) => {
               void switchWorkspace(path).then(refreshState);
+            }}
+            onRemoveProject={(path) => {
+              void removeProject(path).then(refreshState);
             }}
             onOpenSettings={(tab = "general") => {
               setSettingsTab(tab);

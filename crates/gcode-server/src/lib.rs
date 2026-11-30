@@ -33,6 +33,24 @@ pub struct SessionItemDto {
     pub session_id: String,
     pub turns: usize,
     pub preview: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectThreadsDto {
+    pub path: String,
+    pub name: String,
+    pub sessions: Vec<SessionItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecentThreadDto {
+    pub workspace: String,
+    pub workspace_name: String,
+    pub session_id: String,
+    pub turns: usize,
+    pub preview: String,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +96,8 @@ pub struct AppStateSnapshot {
     pub last_usage: TokenUsage,
     pub events: Vec<SessionEvent>,
     pub sessions: Vec<SessionItemDto>,
+    pub projects: Vec<ProjectThreadsDto>,
+    pub recent_threads: Vec<RecentThreadDto>,
     pub tools: Vec<ToolItemDto>,
     pub mcp_status: String,
     pub pending_approval: Option<PendingApprovalDto>,
@@ -104,8 +124,17 @@ enum ServerTask {
     SwitchSession {
         session_id: String,
     },
-    NewSession,
+    OpenSession {
+        workspace: PathBuf,
+        session_id: String,
+    },
+    NewSession {
+        workspace: Option<PathBuf>,
+    },
     SwitchWorkspace {
+        path: PathBuf,
+    },
+    RemoveProject {
         path: PathBuf,
     },
 }
@@ -129,6 +158,7 @@ pub async fn start_server(
     bind_addr: SocketAddr,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let workspace = clean_canonical_path(&workspace);
+    register_known_workspace(&workspace);
     let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<ServerNotification>();
     let approval_broker = ChannelApprovalHandler::new(notif_tx.clone());
     let question_broker = ChannelQuestionHandler::new(notif_tx.clone());
@@ -358,7 +388,87 @@ pub async fn start_server(
                         }
                     }
                 }
-                ServerTask::NewSession => {
+                ServerTask::OpenSession {
+                    workspace: target_ws,
+                    session_id,
+                } => {
+                    let clean = clean_canonical_path(&target_ws);
+                    if clean != runtime.workspace_root {
+                        if !clean.is_dir() {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("目录不存在: {}", clean.display()),
+                            });
+                            continue;
+                        }
+                        register_known_workspace(&clean);
+                        let current_mode = runtime.policy.mode();
+                        let current_effort = *runtime.reasoning_effort.read().unwrap();
+                        match build_runtime_for_workspace(
+                            &clean,
+                            cur_profile.clone(),
+                            worker_approval.clone(),
+                            worker_question.clone(),
+                            true,
+                        )
+                        .await
+                        {
+                            Ok((new_rt, new_sid, new_prof)) => {
+                                new_rt.policy.set_mode(current_mode);
+                                *new_rt.reasoning_effort.write().unwrap() = current_effort;
+                                runtime = new_rt;
+                                cur_session_id = new_sid;
+                                cur_profile = new_prof;
+                            }
+                            Err(e) => {
+                                let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                    message: format!("切换工作区失败: {e}"),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    if session_id != cur_session_id
+                        && let Err(e) = runtime.switch_session(&session_id, &worker_notif_tx)
+                    {
+                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                            message: format!("打开会话失败: {e}"),
+                        });
+                    } else {
+                        cur_session_id = session_id;
+                    }
+                    *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
+                    let rebuilt_snap = build_snapshot(
+                        &runtime,
+                        cur_session_id.clone(),
+                        cur_profile.clone(),
+                    );
+                    let events = rebuilt_snap.events.clone();
+                    *worker_snapshot.write().await = rebuilt_snap;
+                    let _ = worker_notif_tx.send(ServerNotification::SessionRebuilt { events });
+                }
+                ServerTask::NewSession { workspace: target_ws } => {
+                    if let Some(ws) = target_ws {
+                        let clean = clean_canonical_path(&ws);
+                        if clean.is_dir() && clean != runtime.workspace_root {
+                            register_known_workspace(&clean);
+                            let current_mode = runtime.policy.mode();
+                            let current_effort = *runtime.reasoning_effort.read().unwrap();
+                            if let Ok((new_rt, _sid, new_prof)) = build_runtime_for_workspace(
+                                &clean,
+                                cur_profile.clone(),
+                                worker_approval.clone(),
+                                worker_question.clone(),
+                                false,
+                            )
+                            .await
+                            {
+                                new_rt.policy.set_mode(current_mode);
+                                *new_rt.reasoning_effort.write().unwrap() = current_effort;
+                                runtime = new_rt;
+                                cur_profile = new_prof;
+                            }
+                        }
+                    }
                     let new_id = Utc::now().format("%Y%m%d_%H%M%S").to_string();
                     let path = runtime
                         .workspace_root
@@ -378,9 +488,21 @@ pub async fn start_server(
                         runtime.store = new_store;
                         cur_session_id = new_id;
                         *worker_state.turn_counter.lock().unwrap() = 0;
-                        let active = runtime.store.active_events();
+                        let rebuilt_snap = build_snapshot(
+                            &runtime,
+                            cur_session_id.clone(),
+                            cur_profile.clone(),
+                        );
+                        let active = rebuilt_snap.events.clone();
+                        *worker_snapshot.write().await = rebuilt_snap;
                         let _ = worker_notif_tx
                             .send(ServerNotification::SessionRebuilt { events: active });
+                    }
+                }
+                ServerTask::RemoveProject { path } => {
+                    let clean = clean_canonical_path(&path);
+                    if clean != runtime.workspace_root {
+                        remove_known_workspace(&clean);
                         refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id)
                             .await;
                     }
@@ -393,7 +515,9 @@ pub async fn start_server(
                         });
                         continue;
                     }
+                    register_known_workspace(&clean);
                     let current_mode = runtime.policy.mode();
+                    let current_effort = *runtime.reasoning_effort.read().unwrap();
                     match build_runtime_for_workspace(
                         &clean,
                         cur_profile.clone(),
@@ -405,6 +529,7 @@ pub async fn start_server(
                     {
                         Ok((new_rt, new_sid, new_prof)) => {
                             new_rt.policy.set_mode(current_mode);
+                            *new_rt.reasoning_effort.write().unwrap() = current_effort;
                             runtime = new_rt;
                             cur_session_id = new_sid;
                             cur_profile = new_prof;
@@ -450,8 +575,10 @@ pub async fn start_server(
         .route("/api/settings/mode", post(post_mode))
         .route("/api/settings/reasoning", post(post_reasoning))
         .route("/api/workspace", post(post_workspace))
+        .route("/api/projects/remove", post(post_remove_project))
         .route("/api/sessions/new", post(post_new_session))
         .route("/api/sessions/switch", post(post_switch_session))
+        .route("/api/sessions/open", post(post_open_session))
         .route("/api/turns/undo", post(post_undo))
         .route("/api/turns/fork", post(post_fork))
         .route("/api/compact", post(post_compact))
@@ -638,8 +765,47 @@ async fn post_workspace(
     Json(serde_json::json!({ "ok": true }))
 }
 
-async fn post_new_session(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    let _ = state.task_tx.send(ServerTask::NewSession);
+async fn post_remove_project(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<WorkspaceReq>,
+) -> impl IntoResponse {
+    let _ = state.task_tx.send(ServerTask::RemoveProject {
+        path: PathBuf::from(req.path),
+    });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize, Default)]
+struct NewSessionReq {
+    workspace: Option<String>,
+}
+
+async fn post_new_session(
+    State(state): State<Arc<ServerState>>,
+    body: Option<Json<NewSessionReq>>,
+) -> impl IntoResponse {
+    let workspace = body
+        .and_then(|Json(r)| r.workspace)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let _ = state.task_tx.send(ServerTask::NewSession { workspace });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct OpenSessionReq {
+    workspace: String,
+    session_id: String,
+}
+
+async fn post_open_session(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<OpenSessionReq>,
+) -> impl IntoResponse {
+    let _ = state.task_tx.send(ServerTask::OpenSession {
+        workspace: PathBuf::from(req.workspace),
+        session_id: req.session_id,
+    });
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -819,15 +985,8 @@ fn build_snapshot(
 ) -> AppStateSnapshot {
     let events = runtime.store.active_events();
     let last_usage = extract_last_usage(&events);
-    let sessions = EventStore::list_sessions(&runtime.workspace_root)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| SessionItemDto {
-            session_id: s.session_id,
-            turns: s.turns,
-            preview: s.preview,
-        })
-        .collect();
+    let sessions = collect_workspace_sessions(&runtime.workspace_root);
+    let (projects, recent_threads) = collect_projects_and_recent(&runtime.workspace_root);
     let tools = runtime
         .tools
         .definitions()
@@ -873,6 +1032,8 @@ fn build_snapshot(
         last_usage,
         events,
         sessions,
+        projects,
+        recent_threads,
         tools,
         mcp_status: runtime.mcp_manager.format_status(),
         pending_approval: None,
@@ -885,18 +1046,132 @@ async fn refresh_sessions_in_snapshot(
     snapshot: &Arc<RwLock<AppStateSnapshot>>,
     current_session_id: &str,
 ) {
-    let sessions: Vec<SessionItemDto> = EventStore::list_sessions(&runtime.workspace_root)
+    let sessions = collect_workspace_sessions(&runtime.workspace_root);
+    let (projects, recent_threads) = collect_projects_and_recent(&runtime.workspace_root);
+    let mut snap = snapshot.write().await;
+    snap.current_session_id = current_session_id.to_string();
+    snap.sessions = sessions;
+    snap.projects = projects;
+    snap.recent_threads = recent_threads;
+}
+
+fn workspaces_registry_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".gcode").join("workspaces.json"))
+}
+
+fn load_known_workspaces() -> Vec<PathBuf> {
+    let Some(path) = workspaces_registry_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+fn save_known_workspaces(list: &[PathBuf]) {
+    let Some(path) = workspaces_registry_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let strs: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
+    if let Ok(json) = serde_json::to_string_pretty(&strs) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn register_known_workspace(workspace: &Path) {
+    let clean = clean_canonical_path(workspace);
+    let mut list = load_known_workspaces();
+    list.retain(|p| clean_canonical_path(p) != clean);
+    list.insert(0, clean);
+    list.truncate(20);
+    save_known_workspaces(&list);
+}
+
+fn remove_known_workspace(workspace: &Path) {
+    let clean = clean_canonical_path(workspace);
+    let mut list = load_known_workspaces();
+    list.retain(|p| clean_canonical_path(p) != clean);
+    save_known_workspaces(&list);
+}
+
+fn file_mtime_ms(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn collect_workspace_sessions(workspace: &Path) -> Vec<SessionItemDto> {
+    let mut list: Vec<SessionItemDto> = EventStore::list_sessions(workspace)
         .unwrap_or_default()
         .into_iter()
         .map(|s| SessionItemDto {
+            updated_at_ms: file_mtime_ms(&s.path),
             session_id: s.session_id,
             turns: s.turns,
             preview: s.preview,
         })
         .collect();
-    let mut snap = snapshot.write().await;
-    snap.current_session_id = current_session_id.to_string();
-    snap.sessions = sessions;
+    list.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    list
+}
+
+fn collect_projects_and_recent(
+    current_workspace: &Path,
+) -> (Vec<ProjectThreadsDto>, Vec<RecentThreadDto>) {
+    let clean_cur = clean_canonical_path(current_workspace);
+    let mut workspaces = load_known_workspaces();
+    if !workspaces.iter().any(|p| clean_canonical_path(p) == clean_cur) {
+        workspaces.insert(0, clean_cur.clone());
+    }
+
+    let mut projects = Vec::new();
+    let mut recent = Vec::new();
+
+    for ws in workspaces {
+        if !ws.is_dir() {
+            continue;
+        }
+        let name = ws
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| ws.display().to_string());
+        let ws_str = ws.display().to_string();
+        let sessions = collect_workspace_sessions(&ws);
+
+        for s in &sessions {
+            recent.push(RecentThreadDto {
+                workspace: ws_str.clone(),
+                workspace_name: name.clone(),
+                session_id: s.session_id.clone(),
+                turns: s.turns,
+                preview: s.preview.clone(),
+                updated_at_ms: s.updated_at_ms,
+            });
+        }
+
+        projects.push(ProjectThreadsDto {
+            path: ws_str,
+            name,
+            sessions,
+        });
+    }
+
+    recent.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    recent.truncate(30);
+    (projects, recent)
 }
 
 fn extract_last_usage(events: &[SessionEvent]) -> TokenUsage {

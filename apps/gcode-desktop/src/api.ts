@@ -119,10 +119,17 @@ export const switchReasoningEffort = (effort: string) =>
 export const switchWorkspace = (path: string) =>
   postJson("/api/workspace", { path });
 
-export const createNewSession = () => postJson("/api/sessions/new");
+export const removeProject = (path: string) =>
+  postJson("/api/projects/remove", { path });
+
+export const createNewSession = (workspace?: string) =>
+  postJson("/api/sessions/new", workspace ? { workspace } : {});
 
 export const switchSession = (session_id: string) =>
   postJson("/api/sessions/switch", { session_id });
+
+export const openSession = (workspace: string, session_id: string) =>
+  postJson("/api/sessions/open", { workspace, session_id });
 
 export const undoLastTurn = () => postJson("/api/turns/undo");
 
