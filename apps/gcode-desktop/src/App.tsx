@@ -9,7 +9,9 @@ import {
   duplicateSession,
   exportSessionMarkdown,
   fetchAppState,
+  fetchGitChanges,
   forkTurn,
+  type GitChangesResp,
   openSession,
   pickWorkspaceFolder,
   pinSession,
@@ -31,6 +33,8 @@ import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { MessageList } from "./components/MessageList";
 import { Composer } from "./components/Composer";
+import { ChangesPanel } from "./components/ChangesPanel";
+import { StatusBar } from "./components/StatusBar";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import type { AppStateSnapshot, ServerNotification, UiPreferences } from "./types";
 
@@ -84,6 +88,9 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(248);
+  const [changesOpen, setChangesOpen] = useState(false);
+  const [gitChanges, setGitChanges] = useState<GitChangesResp | null>(null);
+  const [changesLoading, setChangesLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [prefs, setPrefs] = useState<UiPreferences>(loadPrefs);
@@ -145,6 +152,9 @@ export default function App() {
       if (mod && e.key.toLowerCase() === "b") {
         e.preventDefault();
         setSidebarOpen((v) => !v);
+      } else if (mod && e.key === "\\") {
+        e.preventDefault();
+        setChangesOpen((v) => !v);
       } else if (mod && e.key === ",") {
         e.preventDefault();
         setSettingsTab("general");
@@ -202,14 +212,27 @@ export default function App() {
     };
   }, []);
 
+  const refreshGitChanges = useCallback(async () => {
+    setChangesLoading(true);
+    try {
+      const res = await fetchGitChanges();
+      setGitChanges(res);
+    } catch {
+      // ignore
+    } finally {
+      setChangesLoading(false);
+    }
+  }, []);
+
   const refreshState = useCallback(async () => {
     try {
       const snap = await fetchAppState();
       setState(snap);
+      void refreshGitChanges();
     } catch {
       // 等待 WebSocket 重连后刷新
     }
-  }, []);
+  }, [refreshGitChanges]);
 
   useEffect(() => {
     void refreshState();
@@ -361,6 +384,13 @@ export default function App() {
           void compactContext();
         }}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onToggleChanges={() => {
+          setChangesOpen((v) => {
+            const next = !v;
+            if (next) void refreshGitChanges();
+            return next;
+          });
+        }}
         onZoomIn={() => {
           setPrefs((prev) => {
             const next = Math.min(175, prev.uiScale + 10);
@@ -484,18 +514,20 @@ export default function App() {
         <TopBar
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
-          connected={connected}
+          changesOpen={changesOpen}
+          changedCount={gitChanges?.files.length || 0}
+          onToggleChanges={() => {
+            setChangesOpen((v) => {
+              const next = !v;
+              if (next) void refreshGitChanges();
+              return next;
+            });
+          }}
+          onRevealWorkspace={() => {
+            void revealInExplorer(state.workspace, false);
+          }}
           workspaceName={state.workspace_name}
           sessionTitle={currentSessionTitle}
-          contextWindow={state.context_window}
-          lastUsage={state.last_usage}
-          isRunning={state.is_running}
-          onCompact={() => {
-            void compactContext();
-          }}
-          onUndo={() => {
-            void undoLastTurn();
-          }}
         />
 
         <MessageList
@@ -505,11 +537,19 @@ export default function App() {
           activeTool={activeTool}
           isRunning={state.is_running}
           prefs={prefs}
+          workspace={state.workspace}
+          workspaceName={state.workspace_name}
+          projects={state.projects || []}
+          onSwitchWorkspace={(path) => {
+            void switchWorkspace(path).then(refreshState);
+          }}
+          onPickWorkspaceFolder={() => {
+            void pickWorkspaceFolder().then((picked) => {
+              if (picked) void switchWorkspace(picked).then(refreshState);
+            });
+          }}
           onForkTurn={(turnId) => {
             void forkTurn(turnId);
-          }}
-          onQuickPrompt={(p) => {
-            void handleSend(p, false);
           }}
         />
 
@@ -554,7 +594,42 @@ export default function App() {
           }}
         />
       </div>
+
+      {changesOpen && (
+        <ChangesPanel
+          changes={gitChanges}
+          loading={changesLoading}
+          onRefresh={() => void refreshGitChanges()}
+          onClose={() => setChangesOpen(false)}
+        />
+      )}
       </div>
+
+      {/* 底部全局状态栏（承载上下文 200k 用量、分支/变更数、缩放比例） */}
+      <StatusBar
+        connected={connected}
+        workspace={state.workspace}
+        branch={gitChanges?.is_git_repo ? gitChanges.branch : undefined}
+        changedCount={gitChanges?.files.length || 0}
+        contextWindow={state.context_window}
+        lastUsage={state.last_usage}
+        uiScale={prefs.uiScale}
+        isRunning={state.is_running}
+        onToggleChanges={() => {
+          setChangesOpen((v) => {
+            const next = !v;
+            if (next) void refreshGitChanges();
+            return next;
+          });
+        }}
+        onCompact={() => {
+          void compactContext();
+        }}
+        onOpenAppearance={() => {
+          setSettingsTab("general");
+          setSettingsOpen(true);
+        }}
+      />
 
       {toast && (
         <div className="fixed right-5 bottom-20 z-40 max-w-md rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs text-[var(--text-primary)] shadow-2xl">

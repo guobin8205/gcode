@@ -168,6 +168,25 @@ export const exportSessionMarkdown = (workspace: string, session_id: string) =>
 export const revealInExplorer = (path: string, select_file = false) =>
   postJson("/api/reveal", { path, select_file });
 
+export interface GitChangeItem {
+  status: string;
+  path: string;
+}
+
+export interface GitChangesResp {
+  is_git_repo: boolean;
+  branch: string;
+  files: GitChangeItem[];
+  diff: string;
+}
+
+export async function fetchGitChanges(): Promise<GitChangesResp> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/api/git/changes`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
 export const undoLastTurn = () => postJson("/api/turns/undo");
 
 export const forkTurn = (target_turn_id: number) =>

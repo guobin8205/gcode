@@ -14,6 +14,7 @@ interface TitleMenuBarProps {
   onUndo: () => void;
   onCompact: () => void;
   onToggleSidebar: () => void;
+  onToggleChanges: () => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onZoomReset: () => void;
@@ -37,6 +38,7 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
   onUndo,
   onCompact,
   onToggleSidebar,
+  onToggleChanges,
   onZoomIn,
   onZoomOut,
   onZoomReset,
@@ -96,6 +98,7 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
       label: "视图",
       items: [
         { label: "切换左侧栏", shortcut: "Ctrl+B", onClick: onToggleSidebar },
+        { label: "拆分右侧变更面板", shortcut: "Ctrl+\\", onClick: onToggleChanges },
         { divider: true },
         { label: "放大界面", shortcut: "Ctrl+=", onClick: onZoomIn },
         { label: "缩小界面", shortcut: "Ctrl+-", onClick: onZoomOut },
@@ -135,7 +138,7 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
           <div className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--text-primary)] text-[11px] font-bold text-[var(--bg-primary)]">
             G
           </div>
-          <span className="text-xs font-semibold tracking-tight text-[var(--text-primary)]">
+          <span className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
             gcode
           </span>
         </div>
@@ -149,7 +152,7 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
                 onMouseEnter={() => {
                   if (openMenu) setOpenMenu(menu.key);
                 }}
-                className={`rounded px-2 py-1 text-xs transition ${
+                className={`rounded px-2.5 py-1 text-sm transition ${
                   isOpen
                     ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -159,7 +162,7 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
               </button>
 
               {isOpen && (
-                <div className="absolute left-0 top-full z-[70] mt-0.5 w-56 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-2xl">
+                <div className="absolute left-0 top-full z-[70] mt-0.5 w-60 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
                   {menu.items.map((item, idx) =>
                     item.divider ? (
                       <div
@@ -173,11 +176,11 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
                           setOpenMenu(null);
                           item.onClick?.();
                         }}
-                        className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+                        className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-sm text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
                       >
                         <span>{item.label}</span>
                         {item.shortcut && (
-                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                          <span className="font-mono text-xs text-[var(--text-muted)]">
                             {item.shortcut}
                           </span>
                         )}

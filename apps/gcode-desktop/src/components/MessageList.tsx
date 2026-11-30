@@ -9,9 +9,15 @@ import {
   Copy,
   RotateCcw,
   Loader2,
-  Terminal,
+  Folder,
+  FolderPlus,
 } from "lucide-react";
-import type { SessionEvent, ToolCall, UiPreferences } from "../types";
+import type {
+  ProjectThreadsDto,
+  SessionEvent,
+  ToolCall,
+  UiPreferences,
+} from "../types";
 
 interface MessageListProps {
   events: SessionEvent[];
@@ -20,8 +26,12 @@ interface MessageListProps {
   activeTool: { toolName: string; action: string } | null;
   isRunning: boolean;
   prefs: UiPreferences;
+  workspace: string;
+  workspaceName: string;
+  projects: ProjectThreadsDto[];
+  onSwitchWorkspace: (path: string) => void;
+  onPickWorkspaceFolder: () => void;
   onForkTurn: (turnId: number) => void;
-  onQuickPrompt: (prompt: string) => void;
 }
 
 interface ToolRunItem {
@@ -282,45 +292,103 @@ export const MessageList: React.FC<MessageListProps> = ({
   activeTool,
   isRunning,
   prefs,
+  workspace,
+  workspaceName,
+  projects,
+  onSwitchWorkspace,
+  onPickWorkspaceFolder,
   onForkTurn,
-  onQuickPrompt,
 }) => {
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const [projPickerOpen, setProjPickerOpen] = useState(false);
+  const pickerRef = useRef<HTMLDivElement | null>(null);
   const blocks = useMemo(() => buildTimeline(events), [events]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [blocks.length, streamingText, streamingReasoning, activeTool?.toolName]);
 
+  useEffect(() => {
+    if (!projPickerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+        setProjPickerOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [projPickerOpen]);
+
   const isEmpty = blocks.length === 0 && !streamingText && !streamingReasoning;
 
   if (isEmpty) {
-    const suggestions = [
-      "梳理当前仓库目录结构与核心模块职责",
-      "检查最近的 git 修改并进行代码审查",
-      "运行测试套件并定位失败用例",
-    ];
+    const projectList =
+      projects.length > 0
+        ? projects
+        : [{ path: workspace, name: workspaceName, sessions: [] }];
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-6 select-none">
-        <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]">
-          <Terminal className="h-5 w-5" />
+        {/* Codex 风格极简空状态：一个图标 + 一句话 + 可切换项目胶囊 */}
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--text-primary)] text-xl font-bold text-[var(--bg-primary)] shadow-sm">
+          G
         </div>
-        <h2 className="mt-3.5 text-base font-semibold tracking-tight text-[var(--text-primary)]">
-          新建编码线程
+        <h2 className="mt-4 text-xl font-semibold tracking-tight text-[var(--text-primary)]">
+          今天想构建什么？
         </h2>
-        <p className="mt-1 max-w-md text-center text-xs text-[var(--text-muted)] leading-relaxed">
-          本地 Rust 引擎驱动 · 支持多轮 Git 快照回滚、Diff 权限审批与 MCP 工具扩展
-        </p>
-        <div className="mt-6 grid w-full max-w-lg gap-1.5">
-          {suggestions.map((s) => (
-            <button
-              key={s}
-              onClick={() => onQuickPrompt(s)}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3.5 py-2 text-left text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              {s}
-            </button>
-          ))}
+
+        <div ref={pickerRef} className="relative mt-3">
+          <button
+            onClick={() => setProjPickerOpen((v) => !v)}
+            className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-sm text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Folder className="h-4 w-4 text-[var(--text-muted)]" />
+            <span className="font-medium text-[var(--text-primary)]">
+              {workspaceName}
+            </span>
+            <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+          </button>
+
+          {projPickerOpen && (
+            <div className="absolute left-1/2 top-full z-50 mt-1.5 w-64 -translate-x-1/2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
+              <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">
+                选择目标项目
+              </div>
+              <div className="max-h-56 overflow-y-auto space-y-0.5">
+                {projectList.map((p) => {
+                  const active = p.path === workspace;
+                  return (
+                    <button
+                      key={p.path}
+                      onClick={() => {
+                        setProjPickerOpen(false);
+                        if (p.path !== workspace) onSwitchWorkspace(p.path);
+                      }}
+                      title={p.path}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm transition ${
+                        active
+                          ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <span className="truncate">{p.name}</span>
+                      {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+              <button
+                onClick={() => {
+                  setProjPickerOpen(false);
+                  onPickWorkspaceFolder();
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <FolderPlus className="h-4 w-4" />
+                <span>打开其他文件夹…</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );

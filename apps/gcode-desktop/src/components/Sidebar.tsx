@@ -232,24 +232,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="flex items-center rounded-md bg-[var(--bg-elevated)] p-0.5">
           <button
             onClick={() => setView("projects")}
-            className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
+            className={`flex items-center gap-1 rounded px-2.5 py-1 text-sm font-medium transition ${
               view === "projects"
                 ? "bg-[var(--bg-hover)] text-[var(--text-primary)] shadow-xs"
                 : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
             }`}
           >
-            <Layers className="h-3.5 w-3.5" />
+            <Layers className="h-4 w-4" />
             <span>项目</span>
           </button>
           <button
             onClick={() => setView("recent")}
-            className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
+            className={`flex items-center gap-1 rounded px-2.5 py-1 text-sm font-medium transition ${
               view === "recent"
                 ? "bg-[var(--bg-hover)] text-[var(--text-primary)] shadow-xs"
                 : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
             }`}
           >
-            <Clock className="h-3.5 w-3.5" />
+            <Clock className="h-4 w-4" />
             <span>最近</span>
           </button>
         </div>
@@ -324,7 +324,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <FolderOpen className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
                     )}
                     <span
-                      className={`truncate text-sm ${
+                      className={`truncate text-base ${
                         isCurrentProj
                           ? "font-semibold text-[var(--text-primary)]"
                           : "font-medium text-[var(--text-secondary)]"
@@ -419,7 +419,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               {s.pinned && (
                                 <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                               )}
-                              <span className="truncate text-sm">{displayTitle}</span>
+                              <span className="truncate text-[15px]">{displayTitle}</span>
                             </span>
                             <span className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums">
                               {s.turns}
@@ -493,7 +493,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                     )}
                     <span
-                      className={`truncate text-sm ${
+                      className={`truncate text-[15px] ${
                         active ? "font-medium text-[var(--text-primary)]" : ""
                       }`}
                     >
@@ -518,7 +518,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="border-t border-[var(--border-subtle)] p-2.5 space-y-1">
         <button
           onClick={() => onOpenSettings("tools")}
-          className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-[15px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <span className="flex items-center gap-2">
             <Wrench className="h-4 w-4" />
@@ -530,7 +530,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
         <button
           onClick={() => onOpenSettings("general")}
-          className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-[15px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <span className="flex items-center gap-2">
             <Settings className="h-4 w-4" />

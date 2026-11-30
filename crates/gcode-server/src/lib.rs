@@ -752,6 +752,7 @@ pub async fn start_server(
         .route("/api/turns/undo", post(post_undo))
         .route("/api/turns/fork", post(post_fork))
         .route("/api/compact", post(post_compact))
+        .route("/api/git/changes", get(get_git_changes))
         .route("/ws", get(ws_handler))
         .layer(cors)
         .with_state(state);
@@ -1286,6 +1287,108 @@ async fn post_compact(State(state): State<Arc<ServerState>>) -> impl IntoRespons
     state.snapshot.write().await.is_running = true;
     let _ = state.task_tx.send(ServerTask::Compact { turn_id, cancel });
     Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Serialize)]
+struct GitChangeItem {
+    status: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct GitChangesResp {
+    is_git_repo: bool,
+    branch: String,
+    files: Vec<GitChangeItem>,
+    diff: String,
+}
+
+fn hidden_git_cmd() -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+async fn get_git_changes(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let ws = {
+        let snap = state.snapshot.read().await;
+        PathBuf::from(&snap.workspace)
+    };
+    let resp = tokio::task::spawn_blocking(move || {
+        let is_repo = hidden_git_cmd()
+            .arg("-C")
+            .arg(&ws)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+            .unwrap_or(false);
+        if !is_repo {
+            return GitChangesResp {
+                is_git_repo: false,
+                branch: String::new(),
+                files: Vec::new(),
+                diff: String::new(),
+            };
+        }
+        let branch = hidden_git_cmd()
+            .arg("-C")
+            .arg(&ws)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        let status_out = hidden_git_cmd()
+            .arg("-C")
+            .arg(&ws)
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+
+        let files: Vec<GitChangeItem> = status_out
+            .lines()
+            .filter(|l| l.len() >= 4)
+            .map(|l| GitChangeItem {
+                status: l[..2].trim().to_string(),
+                path: l[3..].trim().to_string(),
+            })
+            .collect();
+
+        let diff_raw = hidden_git_cmd()
+            .arg("-C")
+            .arg(&ws)
+            .args(["diff", "--no-color"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let diff: String = diff_raw.chars().take(40_000).collect();
+
+        GitChangesResp {
+            is_git_repo: true,
+            branch,
+            files,
+            diff,
+        }
+    })
+    .await
+    .unwrap_or(GitChangesResp {
+        is_git_repo: false,
+        branch: String::new(),
+        files: Vec::new(),
+        diff: String::new(),
+    });
+
+    Json(resp)
 }
 
 async fn ws_handler(
