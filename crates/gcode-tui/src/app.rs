@@ -41,6 +41,12 @@ enum TranscriptEntry {
         is_error: bool,
     },
     SystemInfo(String),
+    /// 可点击原地展开/折叠的多行系统面板（如 `/tools` 工具清单、`/sessions` 列表等）。
+    CollapsiblePanel {
+        title: String,
+        lines: Vec<String>,
+        expanded: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +112,8 @@ enum ClickTarget {
     ToolGroup(usize),
     /// 点击展开/折叠某一段思考链（按 `entries` 中的起始索引标识）。
     ThinkingGroup(usize),
+    /// 点击展开/折叠多行系统清单面板（如 `/tools`、`/sessions`、`/turns`）。
+    Panel(usize),
 }
 
 struct TuiState {
@@ -650,10 +658,7 @@ pub async fn run_tui_with_runtime(
                 }
                 WorkerTask::ListTools => {
                     let defs = runtime.tools.definitions();
-                    let mut lines = vec![format!(
-                        "── 当前已加载工具清单（共 {} 个，按 Ctrl+O 可展开/折叠历史调用明细）──",
-                        defs.len()
-                    )];
+                    let mut lines = vec![format!("当前已加载工具清单（共 {} 个）", defs.len())];
                     for d in defs {
                         let first_desc = d.description.lines().next().unwrap_or("");
                         lines.push(format!(
@@ -764,8 +769,22 @@ pub async fn run_tui_with_runtime(
                     state.model_id = model_id;
                 }
                 ServerNotification::StatusMessage { message } => {
-                    for line in message.lines() {
-                        state.entries.push(TranscriptEntry::SystemInfo(line.to_string()));
+                    let msg_lines: Vec<String> = message.lines().map(str::to_string).collect();
+                    if msg_lines.len() >= 5 {
+                        let title = msg_lines[0]
+                            .trim()
+                            .trim_matches('─')
+                            .trim()
+                            .to_string();
+                        state.entries.push(TranscriptEntry::CollapsiblePanel {
+                            title,
+                            lines: msg_lines[1..].to_vec(),
+                            expanded: true,
+                        });
+                    } else {
+                        for line in msg_lines {
+                            state.entries.push(TranscriptEntry::SystemInfo(line));
+                        }
                     }
                     state.auto_scroll = true;
                 }
@@ -1738,6 +1757,37 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
                 line_targets.push(None);
                 i += 1;
             }
+            TranscriptEntry::CollapsiblePanel {
+                title,
+                lines: panel_lines,
+                expanded,
+            } => {
+                if *expanded {
+                    lines.push(Line::from(Span::styled(
+                        format!("▾ {title}（单击折叠）"),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    line_targets.push(Some(ClickTarget::Panel(i)));
+                    for pl in panel_lines {
+                        lines.push(Line::from(Span::styled(
+                            pl.clone(),
+                            Style::default().fg(Color::Blue),
+                        )));
+                        line_targets.push(Some(ClickTarget::Panel(i)));
+                    }
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        format!("▸ {title}（已折叠 {} 项，单击展开）", panel_lines.len()),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                    line_targets.push(Some(ClickTarget::Panel(i)));
+                }
+                lines.push(Line::raw(""));
+                line_targets.push(None);
+                i += 1;
+            }
             TranscriptEntry::Thinking(_) | TranscriptEntry::ToolResult { .. } => {
                 // 收集一段连续的执行轨迹（Thinking + ToolResult）做统一视觉分组与独立点击折叠
                 let start = i;
@@ -2392,7 +2442,9 @@ fn render_plain_transcript(entries: &[TranscriptEntry]) -> String {
                     .unwrap_or_else(|| output.lines().next().unwrap_or("(空)"));
                 out.push(format!("[{mark} {name}] {detail}"));
             }
-            TranscriptEntry::Thinking(_) | TranscriptEntry::SystemInfo(_) => {}
+            TranscriptEntry::Thinking(_)
+            | TranscriptEntry::SystemInfo(_)
+            | TranscriptEntry::CollapsiblePanel { .. } => {}
         }
     }
     out.join("\n\n")
@@ -2579,6 +2631,20 @@ fn toggle_click_target_at(state: &mut TuiState, row: u16) -> bool {
                     "已收起思考过程"
                 }
             }
+            ClickTarget::Panel(idx) => {
+                if let Some(TranscriptEntry::CollapsiblePanel { expanded, .. }) =
+                    state.entries.get_mut(idx)
+                {
+                    *expanded = !*expanded;
+                    if *expanded {
+                        "已展开清单"
+                    } else {
+                        "已折叠清单"
+                    }
+                } else {
+                    ""
+                }
+            }
         };
         state.toast = Some((toast_msg.to_string(), Instant::now()));
         true
@@ -2738,6 +2804,58 @@ mod tests {
         let text3 = frame3.join("\n");
         assert!(text3.contains("▸ 已折叠前面 已执行 2 项工具"));
         assert!(!text3.contains("▾ 工具调用明细"));
+    }
+
+    #[test]
+    fn click_collapses_and_expands_tools_list_panel() {
+        let mut state = make_test_state(vec![
+            TranscriptEntry::Assistant("两个需要你先拍板的事".to_string()),
+            TranscriptEntry::CollapsiblePanel {
+                title: "当前已加载工具清单（共 13 个）".to_string(),
+                lines: vec![
+                    "  ask_user           提问".to_string(),
+                    "  bg_task            后台任务".to_string(),
+                    "  edit_file          编辑文件".to_string(),
+                    "  read_file          读取文件".to_string(),
+                    "  shell              执行命令".to_string(),
+                ],
+                expanded: true,
+            },
+        ]);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+
+        // 第 1 帧：初始展开
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        let frame1 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
+        assert!(frame1.iter().any(|l| l.contains("▾ 当前已加载工具清单（共 13 个）（单击折叠）")));
+        assert!(frame1.iter().any(|l| l.contains("ask_user")));
+
+        // 单击列表中的某一行（如 edit_file），验证立即折叠为 1 行
+        let row_idx = frame1
+            .iter()
+            .position(|l| l.contains("edit_file"))
+            .expect("应找到 edit_file 行");
+        let click_y1 = state.transcript_inner.y + row_idx as u16;
+        assert!(toggle_click_target_at(&mut state, click_y1));
+
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        let frame2 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
+        assert!(frame2.iter().any(|l| l.contains("▸ 当前已加载工具清单（共 13 个）（已折叠 5 项，单击展开）")));
+        assert!(!frame2.iter().any(|l| l.contains("ask_user")));
+
+        // 再单击折叠行，验证重新展开
+        let collapsed_idx = frame2
+            .iter()
+            .position(|l| l.contains("▸ 当前已加载工具清单"))
+            .expect("应找到折叠标题行");
+        let click_y2 = state.transcript_inner.y + collapsed_idx as u16;
+        assert!(toggle_click_target_at(&mut state, click_y2));
+
+        terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+        let frame3 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
+        assert!(frame3.iter().any(|l| l.contains("▾ 当前已加载工具清单")));
+        assert!(frame3.iter().any(|l| l.contains("ask_user")));
     }
 
     #[test]
