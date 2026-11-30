@@ -320,7 +320,7 @@ export default function App() {
   if (!state) {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-primary)] text-[var(--text-secondary)] select-none">
-        <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--text-primary)] text-sm font-bold text-[var(--bg-primary)]">
+        <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-[#111114] text-sm font-bold text-[#f4f4f6]">
           G
         </div>
         <div className="mt-3 text-xs font-medium text-[var(--text-primary)]">

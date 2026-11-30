@@ -233,7 +233,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         className="flex h-11 shrink-0 items-center justify-between px-3.5 border-b border-[var(--border-subtle)]"
       >
         <div data-tauri-drag-region className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--text-primary)] text-xs font-bold text-[var(--bg-primary)]">
+          <div className="flex h-6 w-6 items-center justify-center rounded-md border border-white/15 bg-[#111114] text-xs font-bold text-[#f4f4f6]">
             G
           </div>
           <span className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
