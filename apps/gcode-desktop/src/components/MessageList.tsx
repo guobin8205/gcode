@@ -14,6 +14,7 @@ import {
   Search,
   MessageSquare,
   Plus,
+  ArrowDown,
 } from "lucide-react";
 import { pickWorkspaceFolder } from "../api";
 import type {
@@ -309,7 +310,11 @@ export const MessageList: React.FC<MessageListProps> = ({
   onPickWorkspaceFolder,
   onForkTurn,
 }) => {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const autoFollowRef = useRef(true);
+  const prevUserBlockCountRef = useRef(0);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [projPickerOpen, setProjPickerOpen] = useState(false);
   const [projQuery, setProjQuery] = useState("");
   const [creatingNew, setCreatingNew] = useState(false);
@@ -318,8 +323,44 @@ export const MessageList: React.FC<MessageListProps> = ({
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const blocks = useMemo(() => buildTimeline(events), [events]);
 
+  const handleScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom < 64;
+    autoFollowRef.current = nearBottom;
+    setShowScrollBottom(!nearBottom);
+  };
+
+  const scrollToBottomNow = (smooth = false) => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    autoFollowRef.current = true;
+    setShowScrollBottom(false);
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  };
+
+  // 用户发送新消息时恢复自动贴底跟随
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const userCount = blocks.filter((b) => b.kind === "user").length;
+    if (userCount > prevUserBlockCountRef.current) {
+      autoFollowRef.current = true;
+      setShowScrollBottom(false);
+    }
+    prevUserBlockCountRef.current = userCount;
+  }, [blocks]);
+
+  // 仅当用户本来就处于底部附近时才跟随流式输出滚动，绝不打断用户上翻查看历史消息
+  useEffect(() => {
+    if (!autoFollowRef.current) return;
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [blocks.length, streamingText, streamingReasoning, activeTool?.toolName]);
 
   useEffect(() => {
@@ -572,8 +613,13 @@ export const MessageList: React.FC<MessageListProps> = ({
         : "max-w-3xl";
 
   return (
-    <div className="flex-1 overflow-y-auto overflow-x-hidden px-6 py-5 select-text">
-      <div className={`mx-auto ${containerWidthClass} min-w-0 space-y-4`}>
+    <div className="relative flex-1 min-h-0 flex flex-col">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto overflow-x-hidden px-6 py-5 select-text"
+      >
+        <div className={`mx-auto ${containerWidthClass} min-w-0 space-y-4`}>
         {blocks.map((block) => {
           // Codex 风格：用户消息统一左对齐中性暗块，不再使用蓝色右对齐聊天气泡
           if (block.kind === "user") {
@@ -699,7 +745,19 @@ export const MessageList: React.FC<MessageListProps> = ({
         )}
 
         <div ref={bottomRef} />
+        </div>
       </div>
+
+      {showScrollBottom && (
+        <button
+          onClick={() => scrollToBottomNow(true)}
+          title="回到底部并恢复自动跟随"
+          className="absolute bottom-4 right-6 z-20 flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs text-[var(--text-primary)] shadow-lg transition hover:bg-[var(--bg-hover)] select-none"
+        >
+          <ArrowDown className="h-3.5 w-3.5" />
+          <span>回到底部</span>
+        </button>
+      )}
     </div>
   );
 };

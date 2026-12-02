@@ -181,12 +181,47 @@ struct ServerState {
     task_tx: mpsc::UnboundedSender<ServerTask>,
     approval_broker: Arc<ChannelApprovalHandler>,
     question_broker: Arc<ChannelQuestionHandler>,
-    policy: Arc<PermissionPolicy>,
+    policy: std::sync::RwLock<Arc<PermissionPolicy>>,
     reasoning_effort: Arc<std::sync::RwLock<ReasoningEffort>>,
     broadcast_tx: broadcast::Sender<String>,
     snapshot: Arc<RwLock<AppStateSnapshot>>,
     cancel_queue: Mutex<VecDeque<CancellationToken>>,
     turn_counter: Mutex<u64>,
+}
+
+/// 切换/重建工作区 `AgentRuntime` 时，强制同步 `ServerState` 的共享 `policy` 与 `reasoning_effort` 句柄，
+/// 防止切换项目后在 UI 改权限模式（如 `yolo`）只改到了旧对象导致失效。
+fn sync_runtime_handles(
+    worker_state: &ServerState,
+    new_rt: &mut AgentRuntime,
+    mode: PermissionMode,
+) {
+    new_rt.policy.set_mode(mode);
+    *worker_state.policy.write().unwrap() = new_rt.policy.clone();
+    new_rt.reasoning_effort = worker_state.reasoning_effort.clone();
+}
+
+/// 持久化更新全局 `~/.gcode/config.toml` 中的上次使用偏好（模型/权限/思考深度）。
+fn persist_global_preferences(
+    profile: Option<String>,
+    model: Option<String>,
+    mode: Option<String>,
+    effort: Option<String>,
+) {
+    let mut cfg = load_global_gcode_config();
+    if let Some(p) = profile {
+        cfg.default_profile = Some(p);
+    }
+    if let Some(m) = model {
+        cfg.default_model = Some(m);
+    }
+    if let Some(md) = mode {
+        cfg.default_mode = Some(md);
+    }
+    if let Some(ef) = effort {
+        cfg.default_reasoning_effort = Some(ef);
+    }
+    let _ = gcode_models::save_global_gcode_config(&cfg);
 }
 
 /// 启动内嵌或独立的 `gcode-server`（HTTP REST + WebSocket），返回实际监听地址与后台句柄。
@@ -227,7 +262,7 @@ pub async fn start_server(
         task_tx,
         approval_broker: approval_broker.clone(),
         question_broker: question_broker.clone(),
-        policy,
+        policy: std::sync::RwLock::new(policy),
         reasoning_effort,
         broadcast_tx: broadcast_tx.clone(),
         snapshot: snapshot.clone(),
@@ -396,6 +431,12 @@ pub async fn start_server(
                             let new_id = cfg.model_id.clone();
                             runtime.switch_model(&cfg, &worker_notif_tx);
                             cur_profile = Some(profile.clone());
+                            persist_global_preferences(
+                                Some(profile.clone()),
+                                Some(new_id.clone()),
+                                None,
+                                None,
+                            );
                             {
                                 let mut snap = worker_snapshot.write().await;
                                 snap.model_id = new_id.clone();
@@ -442,7 +483,6 @@ pub async fn start_server(
                         }
                         register_known_workspace(&clean);
                         let current_mode = runtime.policy.mode();
-                        let current_effort = *runtime.reasoning_effort.read().unwrap();
                         match build_runtime_for_workspace(
                             &clean,
                             cur_profile.clone(),
@@ -452,9 +492,8 @@ pub async fn start_server(
                         )
                         .await
                         {
-                            Ok((new_rt, new_sid, new_prof)) => {
-                                new_rt.policy.set_mode(current_mode);
-                                *new_rt.reasoning_effort.write().unwrap() = current_effort;
+                            Ok((mut new_rt, new_sid, new_prof)) => {
+                                sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
                                 runtime = new_rt;
                                 cur_session_id = new_sid;
                                 cur_profile = new_prof;
@@ -502,8 +541,7 @@ pub async fn start_server(
                                 register_known_workspace(&clean);
                             }
                             let current_mode = runtime.policy.mode();
-                            let current_effort = *runtime.reasoning_effort.read().unwrap();
-                            if let Ok((new_rt, _sid, new_prof)) = build_runtime_for_workspace(
+                            if let Ok((mut new_rt, _sid, new_prof)) = build_runtime_for_workspace(
                                 &clean,
                                 cur_profile.clone(),
                                 worker_approval.clone(),
@@ -512,8 +550,7 @@ pub async fn start_server(
                             )
                             .await
                             {
-                                new_rt.policy.set_mode(current_mode);
-                                *new_rt.reasoning_effort.write().unwrap() = current_effort;
+                                sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
                                 runtime = new_rt;
                                 cur_profile = new_prof;
                             }
@@ -552,8 +589,7 @@ pub async fn start_server(
                 ServerTask::SwitchToNoProject => {
                     let scratch = no_project_workspace_dir();
                     let current_mode = runtime.policy.mode();
-                    let current_effort = *runtime.reasoning_effort.read().unwrap();
-                    if let Ok((new_rt, new_sid, new_prof)) = build_runtime_for_workspace(
+                    if let Ok((mut new_rt, new_sid, new_prof)) = build_runtime_for_workspace(
                         &scratch,
                         cur_profile.clone(),
                         worker_approval.clone(),
@@ -562,8 +598,7 @@ pub async fn start_server(
                     )
                     .await
                     {
-                        new_rt.policy.set_mode(current_mode);
-                        *new_rt.reasoning_effort.write().unwrap() = current_effort;
+                        sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
                         runtime = new_rt;
                         cur_session_id = new_sid;
                         cur_profile = new_prof;
@@ -594,7 +629,6 @@ pub async fn start_server(
                     let clean = clean_canonical_path(&new_dir);
                     register_known_workspace(&clean);
                     let current_mode = runtime.policy.mode();
-                    let current_effort = *runtime.reasoning_effort.read().unwrap();
                     match build_runtime_for_workspace(
                         &clean,
                         cur_profile.clone(),
@@ -604,9 +638,8 @@ pub async fn start_server(
                     )
                     .await
                     {
-                        Ok((new_rt, new_sid, new_prof)) => {
-                            new_rt.policy.set_mode(current_mode);
-                            *new_rt.reasoning_effort.write().unwrap() = current_effort;
+                        Ok((mut new_rt, new_sid, new_prof)) => {
+                            sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
                             runtime = new_rt;
                             cur_session_id = new_sid;
                             cur_profile = new_prof;
@@ -779,7 +812,6 @@ pub async fn start_server(
                     }
                     register_known_workspace(&clean);
                     let current_mode = runtime.policy.mode();
-                    let current_effort = *runtime.reasoning_effort.read().unwrap();
                     match build_runtime_for_workspace(
                         &clean,
                         cur_profile.clone(),
@@ -789,9 +821,8 @@ pub async fn start_server(
                     )
                     .await
                     {
-                        Ok((new_rt, new_sid, new_prof)) => {
-                            new_rt.policy.set_mode(current_mode);
-                            *new_rt.reasoning_effort.write().unwrap() = current_effort;
+                        Ok((mut new_rt, new_sid, new_prof)) => {
+                            sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
                             runtime = new_rt;
                             cur_session_id = new_sid;
                             cur_profile = new_prof;
@@ -870,7 +901,7 @@ pub async fn start_server(
 
 async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     let mut snap = state.snapshot.read().await.clone();
-    snap.permission_mode = state.policy.mode().label().to_string();
+    snap.permission_mode = state.policy.read().unwrap().mode().label().to_string();
     snap.reasoning_effort = state.reasoning_effort.read().unwrap().label().to_string();
     let reminder = gcode_core::compute_reflect_reminder(Path::new(&snap.workspace));
     snap.inbox_count = reminder.inbox_count;
@@ -1001,8 +1032,18 @@ async fn post_mode(
     Json(req): Json<ModeReq>,
 ) -> impl IntoResponse {
     if let Some(m) = PermissionMode::parse(&req.mode) {
-        state.policy.set_mode(m);
-        state.snapshot.write().await.permission_mode = m.label().to_string();
+        state.policy.read().unwrap().set_mode(m);
+        persist_global_preferences(None, None, Some(m.label().to_string()), None);
+        let mut snap = state.snapshot.write().await;
+        snap.permission_mode = m.label().to_string();
+        // 若切换到 yolo 模式时当前正卡着待审批弹窗，立刻自动放行并关闭弹窗
+        if m == PermissionMode::Yolo
+            && let Some(pending) = snap.pending_approval.take()
+        {
+            state
+                .approval_broker
+                .resolve(&pending.call_id, ApprovalOutcome::AllowOnce);
+        }
         (StatusCode::OK, Json(serde_json::json!({ "mode": m.label() })))
     } else {
         (
@@ -1023,6 +1064,7 @@ async fn post_reasoning(
 ) -> impl IntoResponse {
     if let Some(e) = ReasoningEffort::parse(&req.effort) {
         *state.reasoning_effort.write().unwrap() = e;
+        persist_global_preferences(None, None, None, Some(e.label().to_string()));
         state.snapshot.write().await.reasoning_effort = e.label().to_string();
         (StatusCode::OK, Json(serde_json::json!({ "effort": e.label() })))
     } else {
@@ -1571,7 +1613,7 @@ async fn build_runtime_for_workspace(
     let effective_profile = profile_opt.or_else(|| gcode_cfg.default_profile.clone());
 
     let (config, resolved_profile_name) = if let Some(p) = &effective_profile {
-        match resolve_profile(workspace, p) {
+        match resolve_provider_model(workspace, p, gcode_cfg.default_model.as_deref()) {
             Ok(cfg) => (cfg, Some(p.clone())),
             Err(_) => (default_fallback_config(), None),
         }
@@ -1627,6 +1669,11 @@ async fn build_runtime_for_workspace(
         && let Some(mode) = PermissionMode::parse(mode_str)
     {
         runtime.policy.set_mode(mode);
+    }
+    if let Some(effort_str) = &gcode_cfg.default_reasoning_effort
+        && let Some(effort) = ReasoningEffort::parse(effort_str)
+    {
+        *runtime.reasoning_effort.write().unwrap() = effort;
     }
     if let Some(ctx_win) = gcode_cfg.context_window {
         runtime.context_window = ctx_win.max(16_000);

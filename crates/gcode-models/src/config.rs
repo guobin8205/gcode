@@ -300,8 +300,14 @@ impl ModelRolesConfig {
 pub struct GcodeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
+    /// 记住上次在默认提供商下选择的具体模型 ID（如 `deepseek-reasoner`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<String>,
+    /// 记住上次使用的思考深度（`auto` / `off` / `low` / `medium` / `high`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<usize>,
     /// 单个 Turn 最大推理步数上限（默认 40，大任务可在 config.toml 中调高）。
@@ -325,8 +331,14 @@ impl GcodeConfig {
         if other.default_profile.is_some() {
             self.default_profile = other.default_profile;
         }
+        if other.default_model.is_some() {
+            self.default_model = other.default_model;
+        }
         if other.default_mode.is_some() {
             self.default_mode = other.default_mode;
+        }
+        if other.default_reasoning_effort.is_some() {
+            self.default_reasoning_effort = other.default_reasoning_effort;
         }
         if other.context_window.is_some() {
             self.context_window = other.context_window;
