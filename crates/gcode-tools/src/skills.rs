@@ -14,22 +14,21 @@ pub struct SkillMeta {
     pub paths: Vec<String>,
 }
 
-/// 扫描工作区与全局技能目录（兼容 `.claude/skills` 与 `.gcode/skills`）：
-/// 优先级从低到高：`~/.claude/skills` < `~/.gcode/skills` < `<ws>/.claude/skills` < `<ws>/.gcode/skills`；
+/// 扫描全局 `~/.gcode/skills` 与当前项目技能目录（兼容项目级 `.claude/skills`，不扫描全局 `~/.claude/skills`）：
+/// 优先级从低到高：`~/.gcode/skills` < `<ws>/.claude/skills` < `<ws>/.gcode/skills`；
 /// 结果按名称字典序稳定排序以保障 Prefix Cache。
 pub fn discover_skills(workspace_root: &Path) -> Vec<SkillMeta> {
     let mut map: BTreeMap<String, SkillMeta> = BTreeMap::new();
 
-    // 1. 先加载全局技能（兼容 Claude Code 全局技能，gcode 同名覆盖）
+    // 1. 先加载 gcode 全局技能（不加载全局 ~/.claude/skills，避免被外部旧技能刷屏）
     if let Some(home) = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
     {
-        scan_skills_dir(&home.join(".claude").join("skills"), &mut map);
         scan_skills_dir(&home.join(".gcode").join("skills"), &mut map);
     }
 
-    // 2. 再加载工作区技能（兼容 .claude/skills，.gcode/skills 优先级最高）
+    // 2. 再加载项目级技能（兼容项目内 .claude/skills，.gcode/skills 优先级最高）
     scan_skills_dir(&workspace_root.join(".claude").join("skills"), &mut map);
     scan_skills_dir(&workspace_root.join(".gcode").join("skills"), &mut map);
 
