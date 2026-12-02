@@ -21,6 +21,7 @@ import {
   Hash,
   FolderSearch,
   Trash2,
+  MessageSquare,
 } from "lucide-react";
 import { isTauriEnv, pickWorkspaceFolder } from "../api";
 import type {
@@ -318,7 +319,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     ) : (
                       <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                     )}
-                    {collapsed ? (
+                    {proj.name === "无项目" ? (
+                      <MessageSquare className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+                    ) : collapsed ? (
                       <Folder className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
                     ) : (
                       <FolderOpen className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
@@ -345,7 +348,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     >
                       <Plus className="h-3.5 w-3.5" />
                     </button>
-                    {!isCurrentProj && (
+                    {!isCurrentProj && proj.name !== "无项目" && (
                       <button
                         onClick={(e) => {
                           e.stopPropagation();

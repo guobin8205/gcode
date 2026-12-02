@@ -102,6 +102,8 @@ pub struct ProfileItemDto {
 pub struct AppStateSnapshot {
     pub workspace: String,
     pub workspace_name: String,
+    /// 当前是否处于「不在项目中工作（无项目通用对话）」模式。
+    pub is_no_project: bool,
     pub current_session_id: String,
     pub model_id: String,
     pub current_profile: Option<String>,
@@ -150,9 +152,15 @@ enum ServerTask {
     },
     NewSession {
         workspace: Option<PathBuf>,
+        no_project: bool,
     },
     SwitchWorkspace {
         path: PathBuf,
+    },
+    SwitchToNoProject,
+    CreateProject {
+        parent_dir: PathBuf,
+        name: String,
     },
     RemoveProject {
         path: PathBuf,
@@ -478,11 +486,21 @@ pub async fn start_server(
                     *worker_snapshot.write().await = rebuilt_snap;
                     let _ = worker_notif_tx.send(ServerNotification::SessionRebuilt { events });
                 }
-                ServerTask::NewSession { workspace: target_ws } => {
-                    if let Some(ws) = target_ws {
+                ServerTask::NewSession {
+                    workspace: target_ws,
+                    no_project,
+                } => {
+                    let desired_ws = if no_project {
+                        Some(no_project_workspace_dir())
+                    } else {
+                        target_ws
+                    };
+                    if let Some(ws) = desired_ws {
                         let clean = clean_canonical_path(&ws);
                         if clean.is_dir() && clean != runtime.workspace_root {
-                            register_known_workspace(&clean);
+                            if !is_no_project_path(&clean) {
+                                register_known_workspace(&clean);
+                            }
                             let current_mode = runtime.policy.mode();
                             let current_effort = *runtime.reasoning_effort.read().unwrap();
                             if let Ok((new_rt, _sid, new_prof)) = build_runtime_for_workspace(
@@ -529,6 +547,88 @@ pub async fn start_server(
                         *worker_snapshot.write().await = rebuilt_snap;
                         let _ = worker_notif_tx
                             .send(ServerNotification::SessionRebuilt { events: active });
+                    }
+                }
+                ServerTask::SwitchToNoProject => {
+                    let scratch = no_project_workspace_dir();
+                    let current_mode = runtime.policy.mode();
+                    let current_effort = *runtime.reasoning_effort.read().unwrap();
+                    if let Ok((new_rt, new_sid, new_prof)) = build_runtime_for_workspace(
+                        &scratch,
+                        cur_profile.clone(),
+                        worker_approval.clone(),
+                        worker_question.clone(),
+                        false,
+                    )
+                    .await
+                    {
+                        new_rt.policy.set_mode(current_mode);
+                        *new_rt.reasoning_effort.write().unwrap() = current_effort;
+                        runtime = new_rt;
+                        cur_session_id = new_sid;
+                        cur_profile = new_prof;
+                        *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
+                        let rebuilt_snap = build_snapshot(
+                            &runtime,
+                            cur_session_id.clone(),
+                            cur_profile.clone(),
+                        );
+                        let events = rebuilt_snap.events.clone();
+                        *worker_snapshot.write().await = rebuilt_snap;
+                        let _ = worker_notif_tx
+                            .send(ServerNotification::SessionRebuilt { events });
+                    }
+                }
+                ServerTask::CreateProject { parent_dir, name } => {
+                    let clean_name = name.trim().trim_matches(['/', '\\']);
+                    if clean_name.is_empty() {
+                        continue;
+                    }
+                    let new_dir = parent_dir.join(clean_name);
+                    if let Err(e) = std::fs::create_dir_all(&new_dir) {
+                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                            message: format!("创建项目目录失败: {e}"),
+                        });
+                        continue;
+                    }
+                    let clean = clean_canonical_path(&new_dir);
+                    register_known_workspace(&clean);
+                    let current_mode = runtime.policy.mode();
+                    let current_effort = *runtime.reasoning_effort.read().unwrap();
+                    match build_runtime_for_workspace(
+                        &clean,
+                        cur_profile.clone(),
+                        worker_approval.clone(),
+                        worker_question.clone(),
+                        false,
+                    )
+                    .await
+                    {
+                        Ok((new_rt, new_sid, new_prof)) => {
+                            new_rt.policy.set_mode(current_mode);
+                            *new_rt.reasoning_effort.write().unwrap() = current_effort;
+                            runtime = new_rt;
+                            cur_session_id = new_sid;
+                            cur_profile = new_prof;
+                            *worker_state.turn_counter.lock().unwrap() = 0;
+                            let rebuilt_snap = build_snapshot(
+                                &runtime,
+                                cur_session_id.clone(),
+                                cur_profile.clone(),
+                            );
+                            let events = rebuilt_snap.events.clone();
+                            *worker_snapshot.write().await = rebuilt_snap;
+                            let _ = worker_notif_tx
+                                .send(ServerNotification::SessionRebuilt { events });
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("已新建并打开项目 → {}", clean.display()),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("打开新建项目失败: {e}"),
+                            });
+                        }
                     }
                 }
                 ServerTask::RemoveProject { path } => {
@@ -739,6 +839,8 @@ pub async fn start_server(
         .route("/api/settings/profiles", post(post_upsert_profile))
         .route("/api/settings/profiles/delete", post(post_delete_profile))
         .route("/api/workspace", post(post_workspace))
+        .route("/api/workspace/no_project", post(post_no_project))
+        .route("/api/projects/create", post(post_create_project))
         .route("/api/projects/remove", post(post_remove_project))
         .route("/api/sessions/new", post(post_new_session))
         .route("/api/sessions/switch", post(post_switch_session))
@@ -1061,6 +1163,34 @@ async fn post_workspace(
     Json(serde_json::json!({ "ok": true }))
 }
 
+async fn post_no_project(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let _ = state.task_tx.send(ServerTask::SwitchToNoProject);
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct CreateProjectReq {
+    parent_dir: String,
+    name: String,
+}
+
+async fn post_create_project(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<CreateProjectReq>,
+) -> impl IntoResponse {
+    if req.parent_dir.trim().is_empty() || req.name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "父目录和项目名称不能为空" })),
+        );
+    }
+    let _ = state.task_tx.send(ServerTask::CreateProject {
+        parent_dir: PathBuf::from(req.parent_dir.trim()),
+        name: req.name.trim().to_string(),
+    });
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+}
+
 async fn post_remove_project(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<WorkspaceReq>,
@@ -1074,17 +1204,26 @@ async fn post_remove_project(
 #[derive(Deserialize, Default)]
 struct NewSessionReq {
     workspace: Option<String>,
+    #[serde(default)]
+    no_project: bool,
 }
 
 async fn post_new_session(
     State(state): State<Arc<ServerState>>,
     body: Option<Json<NewSessionReq>>,
 ) -> impl IntoResponse {
-    let workspace = body
-        .and_then(|Json(r)| r.workspace)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let _ = state.task_tx.send(ServerTask::NewSession { workspace });
+    let (workspace, no_project) = match body {
+        Some(Json(r)) => (
+            r.workspace
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
+            r.no_project,
+        ),
+        None => (None, false),
+    };
+    let _ = state
+        .task_tx
+        .send(ServerTask::NewSession { workspace, no_project });
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1528,17 +1667,23 @@ fn build_snapshot(
             description: d.description,
         })
         .collect();
-    let workspace_name = runtime
-        .workspace_root
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| runtime.workspace_root.display().to_string());
+    let is_no_project = is_no_project_path(&runtime.workspace_root);
+    let workspace_name = if is_no_project {
+        "无项目".to_string()
+    } else {
+        runtime
+            .workspace_root
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| runtime.workspace_root.display().to_string())
+    };
 
     let (available_profiles, profile_items) = collect_profile_items(&runtime.workspace_root);
 
     AppStateSnapshot {
         workspace: runtime.workspace_root.display().to_string(),
         workspace_name,
+        is_no_project,
         current_session_id,
         model_id: runtime.profile.model_id.clone(),
         current_profile,
@@ -1635,6 +1780,21 @@ fn collect_profile_items(workspace: &Path) -> (Vec<String>, Vec<ProfileItemDto>)
         })
         .collect();
     (available, items)
+}
+
+/// 返回「不在项目中工作（无项目通用对话）」专用的全局隔离目录 `~/.gcode/scratch`。
+fn no_project_workspace_dir() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(".gcode").join("scratch");
+    let _ = std::fs::create_dir_all(&dir);
+    clean_canonical_path(&dir)
+}
+
+fn is_no_project_path(path: &Path) -> bool {
+    clean_canonical_path(path) == no_project_workspace_dir()
 }
 
 fn workspaces_registry_path() -> Option<PathBuf> {
@@ -1779,14 +1939,41 @@ fn collect_projects_and_recent(
     current_workspace: &Path,
 ) -> (Vec<ProjectThreadsDto>, Vec<RecentThreadDto>) {
     let clean_cur = clean_canonical_path(current_workspace);
+    let scratch_dir = no_project_workspace_dir();
     let mut workspaces = load_known_workspaces();
-    if !workspaces.iter().any(|p| clean_canonical_path(p) == clean_cur) {
+    workspaces.retain(|p| clean_canonical_path(p) != scratch_dir);
+    if clean_cur != scratch_dir && !workspaces.iter().any(|p| clean_canonical_path(p) == clean_cur)
+    {
         workspaces.insert(0, clean_cur.clone());
     }
 
     let mut projects = Vec::new();
     let mut recent = Vec::new();
 
+    // 1. 收集无项目（通用对话）会话：若存在会话或当前就在无项目模式，则置于顶部独立分组
+    let scratch_sessions = collect_workspace_sessions(&scratch_dir);
+    let scratch_str = scratch_dir.display().to_string();
+    for s in &scratch_sessions {
+        recent.push(RecentThreadDto {
+            workspace: scratch_str.clone(),
+            workspace_name: "无项目".to_string(),
+            session_id: s.session_id.clone(),
+            turns: s.turns,
+            preview: s.preview.clone(),
+            title: s.title.clone(),
+            pinned: s.pinned,
+            updated_at_ms: s.updated_at_ms,
+        });
+    }
+    if !scratch_sessions.is_empty() || clean_cur == scratch_dir {
+        projects.push(ProjectThreadsDto {
+            path: scratch_str,
+            name: "无项目".to_string(),
+            sessions: scratch_sessions,
+        });
+    }
+
+    // 2. 收集各代码项目会话
     for ws in workspaces {
         if !ws.is_dir() {
             continue;

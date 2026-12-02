@@ -138,11 +138,19 @@ export const deleteModelProfile = (name: string) =>
 export const switchWorkspace = (path: string) =>
   postJson("/api/workspace", { path });
 
+export const switchToNoProject = () => postJson("/api/workspace/no_project");
+
+export const createProject = (parent_dir: string, name: string) =>
+  postJson("/api/projects/create", { parent_dir, name });
+
 export const removeProject = (path: string) =>
   postJson("/api/projects/remove", { path });
 
-export const createNewSession = (workspace?: string) =>
-  postJson("/api/sessions/new", workspace ? { workspace } : {});
+export const createNewSession = (workspace?: string, no_project = false) =>
+  postJson("/api/sessions/new", {
+    ...(workspace ? { workspace } : {}),
+    ...(no_project ? { no_project: true } : {}),
+  });
 
 export const switchSession = (session_id: string) =>
   postJson("/api/sessions/switch", { session_id });

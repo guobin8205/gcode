@@ -119,6 +119,7 @@ export interface ProfileItemDto {
 export interface AppStateSnapshot {
   workspace: string;
   workspace_name: string;
+  is_no_project?: boolean;
   current_session_id: string;
   model_id: string;
   current_profile: string | null;

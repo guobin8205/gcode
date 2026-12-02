@@ -11,7 +11,11 @@ import {
   Loader2,
   Folder,
   FolderPlus,
+  Search,
+  MessageSquare,
+  Plus,
 } from "lucide-react";
+import { pickWorkspaceFolder } from "../api";
 import type {
   ProjectThreadsDto,
   SessionEvent,
@@ -28,8 +32,11 @@ interface MessageListProps {
   prefs: UiPreferences;
   workspace: string;
   workspaceName: string;
+  isNoProject: boolean;
   projects: ProjectThreadsDto[];
   onSwitchWorkspace: (path: string) => void;
+  onSwitchToNoProject: () => void;
+  onCreateProject: (parentDir: string, name: string) => void;
   onPickWorkspaceFolder: () => void;
   onForkTurn: (turnId: number) => void;
 }
@@ -294,13 +301,20 @@ export const MessageList: React.FC<MessageListProps> = ({
   prefs,
   workspace,
   workspaceName,
+  isNoProject,
   projects,
   onSwitchWorkspace,
+  onSwitchToNoProject,
+  onCreateProject,
   onPickWorkspaceFolder,
   onForkTurn,
 }) => {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const [projPickerOpen, setProjPickerOpen] = useState(false);
+  const [projQuery, setProjQuery] = useState("");
+  const [creatingNew, setCreatingNew] = useState(false);
+  const [newProjName, setNewProjName] = useState("");
+  const [newProjParent, setNewProjParent] = useState("");
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const blocks = useMemo(() => buildTimeline(events), [events]);
 
@@ -313,22 +327,56 @@ export const MessageList: React.FC<MessageListProps> = ({
     const onDown = (e: MouseEvent) => {
       if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
         setProjPickerOpen(false);
+        setCreatingNew(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setProjPickerOpen(false);
+        setCreatingNew(false);
       }
     };
     window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
   }, [projPickerOpen]);
 
   const isEmpty = blocks.length === 0 && !streamingText && !streamingReasoning;
 
   if (isEmpty) {
-    const projectList =
-      projects.length > 0
-        ? projects
-        : [{ path: workspace, name: workspaceName, sessions: [] }];
+    const realProjects = projects.filter((p) => p.name !== "无项目");
+    const q = projQuery.trim().toLowerCase();
+    const filteredProjects = realProjects.filter(
+      (p) =>
+        !q ||
+        p.name.toLowerCase().includes(q) ||
+        p.path.toLowerCase().includes(q)
+    );
+
+    const openCreatePanel = () => {
+      // 默认以当前项目的上一级目录作为新项目的父目录，省去手动输入
+      const baseDir = !isNoProject
+        ? workspace.replace(/[\\/][^\\/]+[\\/]?$/, "")
+        : realProjects[0]?.path.replace(/[\\/][^\\/]+[\\/]?$/, "") || "";
+      setNewProjParent(baseDir);
+      setNewProjName("");
+      setCreatingNew(true);
+    };
+
+    const submitCreateProject = (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!newProjParent.trim() || !newProjName.trim()) return;
+      onCreateProject(newProjParent.trim(), newProjName.trim());
+      setCreatingNew(false);
+      setProjPickerOpen(false);
+    };
+
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-6 select-none">
-        {/* Codex 风格极简空状态：一个图标 + 一句话 + 可切换项目胶囊 */}
+        {/* Codex 风格极简空状态：一个图标 + 一句话 + 可搜索/新建/无项目选择器 */}
         <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--text-primary)] text-xl font-bold text-[var(--bg-primary)] shadow-sm">
           G
         </div>
@@ -336,57 +384,179 @@ export const MessageList: React.FC<MessageListProps> = ({
           今天想构建什么？
         </h2>
 
-        <div ref={pickerRef} className="relative mt-3">
+        <div ref={pickerRef} className="relative mt-3.5">
           <button
-            onClick={() => setProjPickerOpen((v) => !v)}
-            className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-sm text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            onClick={() => {
+              setProjQuery("");
+              setCreatingNew(false);
+              setProjPickerOpen((v) => !v);
+            }}
+            className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-sm text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <Folder className="h-4 w-4 text-[var(--text-muted)]" />
+            {isNoProject ? (
+              <MessageSquare className="h-4 w-4 text-[var(--text-muted)]" />
+            ) : (
+              <Folder className="h-4 w-4 text-[var(--text-muted)]" />
+            )}
             <span className="font-medium text-[var(--text-primary)]">
-              {workspaceName}
+              {isNoProject ? "不在项目中工作（通用对话）" : workspaceName}
             </span>
             <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           </button>
 
           {projPickerOpen && (
-            <div className="absolute left-1/2 top-full z-50 mt-1.5 w-64 -translate-x-1/2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
-              <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">
-                选择目标项目
-              </div>
-              <div className="max-h-56 overflow-y-auto space-y-0.5">
-                {projectList.map((p) => {
-                  const active = p.path === workspace;
-                  return (
+            <div className="absolute left-1/2 top-full z-50 mt-2 w-80 -translate-x-1/2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2 shadow-2xl">
+              {creatingNew ? (
+                <form onSubmit={submitCreateProject} className="space-y-2.5 p-1">
+                  <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
+                    <span>新建项目文件夹</span>
                     <button
-                      key={p.path}
+                      type="button"
+                      onClick={() => setCreatingNew(false)}
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      返回
+                    </button>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--text-muted)]">
+                      项目名称
+                    </label>
+                    <input
+                      value={newProjName}
+                      onChange={(e) => setNewProjName(e.target.value)}
+                      autoFocus
+                      placeholder="如 my-new-app"
+                      className="mt-1 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--text-muted)]">
+                      所在父目录
+                    </label>
+                    <div className="mt-1 flex gap-1">
+                      <input
+                        value={newProjParent}
+                        onChange={(e) => setNewProjParent(e.target.value)}
+                        placeholder="如 E:\repos"
+                        className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void pickWorkspaceFolder().then((picked) => {
+                            if (picked) setNewProjParent(picked);
+                          });
+                        }}
+                        className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        浏览
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!newProjName.trim() || !newProjParent.trim()}
+                    className="w-full rounded-lg bg-[var(--text-primary)] py-1.5 text-xs font-medium text-[var(--bg-primary)] transition hover:opacity-90 disabled:opacity-40"
+                  >
+                    创建并进入项目
+                  </button>
+                </form>
+              ) : (
+                <>
+                  {/* 搜索框 */}
+                  <div className="relative mb-1.5">
+                    <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    <input
+                      value={projQuery}
+                      onChange={(e) => setProjQuery(e.target.value)}
+                      autoFocus
+                      placeholder="搜索项目名称或路径…"
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)] py-1.5 pl-8 pr-2.5 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    />
+                  </div>
+
+                  {/* 不在项目中工作（通用自由对话） */}
+                  <button
+                    onClick={() => {
+                      setProjPickerOpen(false);
+                      onSwitchToNoProject();
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition ${
+                      isNoProject
+                        ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <MessageSquare className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                      <span className="truncate">不在项目中工作（通用对话）</span>
+                    </span>
+                    {isNoProject && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  </button>
+
+                  <div className="my-1.5 border-t border-[var(--border-subtle)]" />
+
+                  {/* 已有项目列表 */}
+                  <div className="max-h-52 overflow-y-auto space-y-0.5">
+                    {filteredProjects.length === 0 ? (
+                      <div className="px-2.5 py-3 text-center text-xs text-[var(--text-muted)]">
+                        未匹配到项目
+                      </div>
+                    ) : (
+                      filteredProjects.map((p) => {
+                        const active = !isNoProject && p.path === workspace;
+                        return (
+                          <button
+                            key={p.path}
+                            onClick={() => {
+                              setProjPickerOpen(false);
+                              if (p.path !== workspace) onSwitchWorkspace(p.path);
+                            }}
+                            title={p.path}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
+                              active
+                                ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
+                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-sm">{p.name}</div>
+                              <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                                {p.path}
+                              </div>
+                            </div>
+                            {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="my-1.5 border-t border-[var(--border-subtle)]" />
+
+                  {/* 底部操作：打开已有文件夹 + 新建项目 */}
+                  <div className="space-y-0.5">
+                    <button
                       onClick={() => {
                         setProjPickerOpen(false);
-                        if (p.path !== workspace) onSwitchWorkspace(p.path);
+                        onPickWorkspaceFolder();
                       }}
-                      title={p.path}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm transition ${
-                        active
-                          ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                      }`}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
-                      <span className="truncate">{p.name}</span>
-                      {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                      <FolderPlus className="h-4 w-4" />
+                      <span>打开已有文件夹…</span>
                     </button>
-                  );
-                })}
-              </div>
-              <div className="my-1 border-t border-[var(--border-subtle)]" />
-              <button
-                onClick={() => {
-                  setProjPickerOpen(false);
-                  onPickWorkspaceFolder();
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <FolderPlus className="h-4 w-4" />
-                <span>打开其他文件夹…</span>
-              </button>
+                    <button
+                      onClick={openCreatePanel}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Plus className="h-4 w-4" />
+                      <span>新建项目文件夹…</span>
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           )}
         </div>

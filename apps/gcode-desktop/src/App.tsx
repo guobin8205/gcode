@@ -4,6 +4,7 @@ import {
   compactContext,
   connectEventSocket,
   createNewSession,
+  createProject,
   deleteModelProfile,
   deleteSession,
   duplicateSession,
@@ -25,6 +26,7 @@ import {
   switchModel,
   switchPermissionMode,
   switchReasoningEffort,
+  switchToNoProject,
   switchWorkspace,
   undoLastTurn,
 } from "./api";
@@ -539,9 +541,16 @@ export default function App() {
           prefs={prefs}
           workspace={state.workspace}
           workspaceName={state.workspace_name}
+          isNoProject={Boolean(state.is_no_project)}
           projects={state.projects || []}
           onSwitchWorkspace={(path) => {
             void switchWorkspace(path).then(refreshState);
+          }}
+          onSwitchToNoProject={() => {
+            void switchToNoProject().then(refreshState);
+          }}
+          onCreateProject={(parentDir, name) => {
+            void createProject(parentDir, name).then(refreshState);
           }}
           onPickWorkspaceFolder={() => {
             void pickWorkspaceFolder().then((picked) => {
