@@ -268,6 +268,16 @@ impl EventStore {
                         tool_call_id: None,
                     });
                 }
+                EventKind::SystemNudge { content } => {
+                    seen_assistant_with_tools = false;
+                    messages.push(Message {
+                        role: Role::User,
+                        content: content.clone(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                    });
+                }
                 EventKind::AssistantMessage {
                     content,
                     reasoning_content,

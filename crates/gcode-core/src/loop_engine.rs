@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,6 +89,15 @@ impl AgentRuntime {
         let workspace_root = workspace_root.into();
         let hooks = HookRunner::load_from_workspace(&workspace_root);
         let policy = Arc::new(PermissionPolicy::load_for_workspace(&workspace_root));
+        let cfg = gcode_models::load_gcode_config(&workspace_root);
+        let max_steps_per_turn = cfg
+            .max_steps_per_turn
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_STEPS_PER_TURN);
+        let context_window = cfg
+            .context_window
+            .filter(|&v| v >= 8_000)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
         Self {
             workspace_root,
             provider,
@@ -101,8 +111,8 @@ impl AgentRuntime {
             system_prompt: system_prompt.into(),
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_ms: DEFAULT_RETRY_BASE_MS,
-            max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
-            context_window: DEFAULT_CONTEXT_WINDOW,
+            max_steps_per_turn,
+            context_window,
             micro_compact_threshold: DEFAULT_MICRO_COMPACT_THRESHOLD,
             auto_compact_threshold: DEFAULT_AUTO_COMPACT_THRESHOLD,
             reasoning_effort: Arc::new(std::sync::RwLock::new(ReasoningEffort::Auto)),
@@ -197,10 +207,8 @@ impl AgentRuntime {
         let has_tools = !tool_defs.is_empty();
         let mut step_id: u64 = 1;
         let mut last_auto_compact_tokens: usize = 0;
-        let mut last_tool_batch_sig: Option<String> = None;
-        let mut consecutive_same_batch: usize = 0;
+        let mut doom_detector = DoomLoopDetector::default();
         let mut truncation_continues: usize = 0;
-        let mut pending_ephemeral_nudge: Option<String> = None;
 
         loop {
             if cancel.is_cancelled() {
@@ -301,15 +309,6 @@ impl AgentRuntime {
                 tool_call_id: None,
             }];
             messages.extend(raw_history);
-            if let Some(nudge) = pending_ephemeral_nudge.take() {
-                messages.push(Message {
-                    role: Role::User,
-                    content: nudge,
-                    reasoning_content: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                });
-            }
 
             let current_effort = *self.reasoning_effort.read().unwrap();
             let req = ModelRequest {
@@ -374,12 +373,21 @@ impl AgentRuntime {
                 tool_calls.clone()
             };
             let is_empty_response = content.trim().is_empty() && persisted_tool_calls.is_empty();
-            if !aborted_during_stream || !content.is_empty() || !reasoning.is_empty() {
+            // 截断且无正文/无工具调用时填入非空占位，防止部分上游接口拒绝空 content 的 assistant 消息（HTTP 400）
+            let persisted_content = if !aborted_during_stream
+                && truncated_reason.is_some()
+                && is_empty_response
+            {
+                "[输出在生成正文前触及模型长度上限被截断]".to_string()
+            } else {
+                content
+            };
+            if !aborted_during_stream || !persisted_content.is_empty() || !reasoning.is_empty() {
                 let ev = self.store.append(
                     turn_id,
                     Some(step_id),
                     EventKind::AssistantMessage {
-                        content,
+                        content: persisted_content,
                         reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
                         tool_calls: persisted_tool_calls.clone(),
                         usage,
@@ -407,9 +415,15 @@ impl AgentRuntime {
                                 "模型输出触及长度上限（{reason}），正在自动续写恢复（第 {truncation_continues}/{MAX_TRUNCATION_CONTINUES} 次）…"
                             ),
                         });
-                        pending_ephemeral_nudge = Some(
-                            "你上一次输出因触及长度上限被截断（若正在调用工具，残缺参数已被丢弃）。请精简思考过程，紧接上文继续输出剩余内容，或将改动拆分为更小的单次工具调用。".to_string(),
-                        );
+                        // Model-visible means logged：将自动续写提示持久化写入事件流，而非仅存于内存
+                        let nudge_ev = self.store.append(
+                            turn_id,
+                            Some(step_id),
+                            EventKind::SystemNudge {
+                                content: "你上一次输出因触及长度上限被截断（若正在调用工具，残缺参数已被丢弃）。请精简思考过程，紧接上文继续输出剩余内容，或将改动拆分为更小的单次工具调用。".to_string(),
+                            },
+                        )?;
+                        let _ = tx.send(ServerNotification::EventAppended { event: nudge_ev });
                         step_id += 1;
                         continue;
                     }
@@ -440,66 +454,34 @@ impl AgentRuntime {
                 break;
             }
 
-            // 连续重复工具调用（Doom-loop）检测
-            let batch_sig = tool_batch_signature(&persisted_tool_calls);
-            if last_tool_batch_sig.as_deref() == Some(batch_sig.as_str()) {
-                consecutive_same_batch += 1;
-            } else {
-                last_tool_batch_sig = Some(batch_sig);
-                consecutive_same_batch = 1;
-            }
-
-            if consecutive_same_batch >= DOOM_LOOP_ABORT_THRESHOLD {
-                // 必须为已落盘的 tool_calls 补齐对应的 ToolResult，防止历史残留孤立 call_id 导致下轮 400
-                for call in persisted_tool_calls {
-                    let ev = self.store.append(
-                        turn_id,
-                        Some(step_id),
-                        EventKind::ToolResult {
-                            call_id: call.id,
-                            tool_name: call.name,
-                            output: format!(
-                                "已触发死循环保护：连续 {consecutive_same_batch} 次使用完全相同的参数调用同一工具，已中止本轮执行。"
-                            ),
-                            is_error: true,
-                        },
-                    )?;
-                    let _ = tx.send(ServerNotification::EventAppended { event: ev });
-                }
-                let err_ev = self.store.append(
-                    turn_id,
-                    Some(step_id),
-                    EventKind::Error {
-                        message: format!(
-                            "检测到模型连续 {consecutive_same_batch} 次重复调用完全相同的工具与参数，已自动熔断以防止死循环。"
-                        ),
-                    },
-                )?;
-                let _ = tx.send(ServerNotification::EventAppended { event: err_ev });
-                let ev = self.store.append(
-                    turn_id,
-                    Some(step_id),
-                    EventKind::TurnFinished { aborted: false },
-                )?;
-                let _ = tx.send(ServerNotification::EventAppended { event: ev });
-                break;
-            }
-
-            let call_count = persisted_tool_calls.len();
-            for (idx, call) in persisted_tool_calls.into_iter().enumerate() {
-                let (mut output, is_error) = if cancel.is_cancelled() {
+            // 执行本步全部工具并采集结果，再以“调用参数 + 结果哈希”判断死循环（避免误杀 bg_task 等正常轮询，同时覆盖 A/B 交替循环）
+            let call_sig = tool_batch_signature(&persisted_tool_calls);
+            let mut executed: Vec<(gcode_protocol::ToolCall, String, bool)> =
+                Vec::with_capacity(persisted_tool_calls.len());
+            for call in persisted_tool_calls {
+                let (output, is_error) = if cancel.is_cancelled() {
                     ("工具执行已被用户打断".to_string(), true)
                 } else {
                     self.dispatch_tool(&call, &cancel, tx).await
                 };
-                if !cancel.is_cancelled()
-                    && consecutive_same_batch >= DOOM_LOOP_WARN_THRESHOLD
-                    && idx + 1 == call_count
-                {
-                    output.push_str(&format!(
-                        "\n\n[系统警告：检测到你已连续 {consecutive_same_batch} 次使用完全相同的参数调用相同工具。请立即停止重复尝试，改用其他排查思路，或直接向用户说明当前阻塞原因。]"
-                    ));
-                }
+                executed.push((call, output, is_error));
+            }
+
+            let doom_state = if cancel.is_cancelled() {
+                DoomLoopState::Normal
+            } else {
+                let result_hash = hash_tool_results(&executed);
+                doom_detector.record(format!("{call_sig}==>{result_hash:016x}"))
+            };
+
+            if let DoomLoopState::Warn(ref warn_msg) = doom_state
+                && let Some((_, last_output, _)) = executed.last_mut()
+            {
+                last_output.push_str("\n\n");
+                last_output.push_str(warn_msg);
+            }
+
+            for (call, output, is_error) in executed {
                 let ev = self.store.append(
                     turn_id,
                     Some(step_id),
@@ -511,6 +493,22 @@ impl AgentRuntime {
                     },
                 )?;
                 let _ = tx.send(ServerNotification::EventAppended { event: ev });
+            }
+
+            if let DoomLoopState::Abort(abort_msg) = doom_state {
+                let err_ev = self.store.append(
+                    turn_id,
+                    Some(step_id),
+                    EventKind::Error { message: abort_msg },
+                )?;
+                let _ = tx.send(ServerNotification::EventAppended { event: err_ev });
+                let ev = self.store.append(
+                    turn_id,
+                    Some(step_id),
+                    EventKind::TurnFinished { aborted: false },
+                )?;
+                let _ = tx.send(ServerNotification::EventAppended { event: ev });
+                break;
             }
 
             if cancel.is_cancelled() {
@@ -874,6 +872,95 @@ fn tool_batch_signature(calls: &[gcode_protocol::ToolCall]) -> String {
         parts.push(format!("{}::{}", c.name, args_str));
     }
     parts.join("||")
+}
+
+/// 对本步全部工具输出计算 FNV-1a 64 位指纹，与参数签名组合判定死循环（输出有进展则不误杀）。
+fn hash_tool_results(results: &[(gcode_protocol::ToolCall, String, bool)]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (call, output, is_error) in results {
+        mix(&mut hash, call.name.as_bytes());
+        mix(&mut hash, if *is_error { b"|err|" } else { b"|ok|" });
+        mix(&mut hash, output.as_bytes());
+        mix(&mut hash, b"\x1e");
+    }
+    hash
+}
+
+enum DoomLoopState {
+    Normal,
+    Warn(String),
+    Abort(String),
+}
+
+/// 基于“调用参数 + 结果哈希”的死循环检测器：支持连续重复与 A/B 交替循环检测。
+#[derive(Default)]
+struct DoomLoopDetector {
+    recent: VecDeque<String>,
+}
+
+impl DoomLoopDetector {
+    fn record(&mut self, sig: String) -> DoomLoopState {
+        if self.recent.len() >= 8 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(sig);
+
+        let len = self.recent.len();
+        let last = &self.recent[len - 1];
+
+        // 1. 连续相同（周期 1）：参数与结果完全一致
+        let mut consecutive = 0usize;
+        for item in self.recent.iter().rev() {
+            if item == last {
+                consecutive += 1;
+            } else {
+                break;
+            }
+        }
+        if consecutive >= DOOM_LOOP_ABORT_THRESHOLD {
+            return DoomLoopState::Abort(format!(
+                "检测到模型连续 {consecutive} 次重复相同工具调用且输出完全一致，已自动熔断以防止死循环。"
+            ));
+        }
+        if consecutive >= DOOM_LOOP_WARN_THRESHOLD {
+            return DoomLoopState::Warn(format!(
+                "[系统警告：检测到你已连续 {consecutive} 次执行完全相同的工具调用且返回结果无任何变化。请立即停止重复尝试，换用其他排查思路，或直接向用户说明阻塞原因。]"
+            ));
+        }
+
+        // 2. A/B 交替循环（周期 2）：如 A -> B -> A -> B -> A -> B
+        if len >= 6 {
+            let a = &self.recent[len - 1];
+            let b = &self.recent[len - 2];
+            if a != b
+                && &self.recent[len - 3] == a
+                && &self.recent[len - 5] == a
+                && &self.recent[len - 4] == b
+                && &self.recent[len - 6] == b
+            {
+                return DoomLoopState::Abort(
+                    "检测到模型陷入 A/B 交替死循环（连续 3 轮相同工具调用且输出无变化），已自动熔断。".to_string(),
+                );
+            }
+        }
+        if len >= 4 {
+            let a = &self.recent[len - 1];
+            let b = &self.recent[len - 2];
+            if a != b && &self.recent[len - 3] == a && &self.recent[len - 4] == b {
+                return DoomLoopState::Warn(
+                    "[系统警告：检测到你正在 A/B 交替重复相同的工具调用且返回结果毫无变化。请立即打破循环，换用其他方案或向用户汇报当前状态。]".to_string(),
+                );
+            }
+        }
+
+        DoomLoopState::Normal
+    }
 }
 
 /// 计算第 `attempt` 次（从 1 开始）重试的等待时长：优先采用服务端 `Retry-After`，否则指数退避。
@@ -1383,8 +1470,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gcode_doom_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), "hi\n").unwrap();
 
-        let store = EventStore::open_or_create(dir.join("session.jsonl")).unwrap();
+        let store = EventStore::open_or_create(dir.join(".gcode/sessions/s1.jsonl")).unwrap();
         let mut runtime = AgentRuntime::new(
             &dir,
             Arc::new(EndlessToolProvider {
@@ -1501,5 +1589,97 @@ mod tests {
         } else {
             assert!(prompt.contains("POSIX `sh`"));
         }
+    }
+
+    #[test]
+    fn doom_loop_detector_allows_progressing_polls_and_catches_ab_oscillation() {
+        let mut det = DoomLoopDetector::default();
+        // 模拟 bg_task output 正常轮询：调用参数相同但每次结果哈希不同，连续 6 次不误杀
+        for i in 0..6 {
+            let state = det.record(format!("bg_task::{{\"action\":\"output\"}}==>{i:016x}"));
+            assert!(matches!(state, DoomLoopState::Normal));
+        }
+
+        // 模拟 A/B 交替死循环：第 4 步告警，第 6 步熔断
+        let mut ab = DoomLoopDetector::default();
+        assert!(matches!(ab.record("A==>1".into()), DoomLoopState::Normal));
+        assert!(matches!(ab.record("B==>2".into()), DoomLoopState::Normal));
+        assert!(matches!(ab.record("A==>1".into()), DoomLoopState::Normal));
+        assert!(matches!(ab.record("B==>2".into()), DoomLoopState::Warn(_)));
+        assert!(matches!(ab.record("A==>1".into()), DoomLoopState::Warn(_)));
+        assert!(matches!(ab.record("B==>2".into()), DoomLoopState::Abort(_)));
+    }
+
+    struct ReasoningOnlyTruncateProvider {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ReasoningOnlyTruncateProvider {
+        async fn stream_chat(&self, _req: ModelRequest) -> Result<ModelStream, ModelError> {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(StreamChunk::ReasoningDelta("思考太长被截断...".to_string())),
+                    Ok(StreamChunk::Truncated("length".to_string())),
+                    Ok(StreamChunk::Done(TokenUsage::default())),
+                ])))
+            } else {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(StreamChunk::TextDelta("精简后已完成。".to_string())),
+                    Ok(StreamChunk::Done(TokenUsage::default())),
+                ])))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn truncation_logs_system_nudge_and_avoids_empty_assistant_content() {
+        let dir = std::env::temp_dir().join(format!("gcode_nudge_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".gcode")).unwrap();
+        // 同时验证从项目 .gcode/config.toml 读取 max_steps_per_turn
+        std::fs::write(dir.join(".gcode").join("config.toml"), "max_steps_per_turn = 77\n")
+            .unwrap();
+
+        let store = EventStore::open_or_create(dir.join("session.jsonl")).unwrap();
+        let mut runtime = AgentRuntime::new(
+            &dir,
+            Arc::new(ReasoningOnlyTruncateProvider {
+                step: AtomicUsize::new(0),
+            }),
+            ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-reasoner"),
+            default_core_registry(),
+            store,
+            Arc::new(AutoApproveHandler),
+            "你是 gcode 编程助手。",
+        );
+        assert_eq!(runtime.max_steps_per_turn, 77);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        runtime
+            .run_turn(1, "分析架构".to_string(), CancellationToken::new(), &tx)
+            .await
+            .unwrap();
+
+        let events = runtime.store.events();
+        // 确认 SystemNudge 已持久化写入事件流
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::SystemNudge { .. })));
+        // 确认没有空 content 的 AssistantMessage
+        for ev in events {
+            if let EventKind::AssistantMessage { content, .. } = &ev.kind {
+                assert!(!content.trim().is_empty(), "截断时不应落盘空正文");
+            }
+        }
+        // 确认事件投影中包含 SystemNudge（User 角色）且不增加 Turn 计数
+        assert_eq!(runtime.store.active_turns().len(), 1);
+        let projected = runtime.store.project_messages();
+        assert!(projected
+            .iter()
+            .any(|m| m.role == Role::User && m.content.contains("触及长度上限被截断")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

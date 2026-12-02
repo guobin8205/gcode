@@ -253,6 +253,9 @@ pub struct GcodeConfig {
     pub default_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<usize>,
+    /// 单个 Turn 最大推理步数上限（默认 40，大任务可在 config.toml 中调高）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps_per_turn: Option<usize>,
     #[serde(default)]
     pub profiles: BTreeMap<String, TomlProfile>,
     /// 用户主动在界面中删除/隐藏的内置或 Claude 导入提供商（不破坏外部原文件）。
@@ -270,6 +273,9 @@ impl GcodeConfig {
         }
         if other.context_window.is_some() {
             self.context_window = other.context_window;
+        }
+        if other.max_steps_per_turn.is_some() {
+            self.max_steps_per_turn = other.max_steps_per_turn;
         }
         for (k, v) in other.profiles {
             self.profiles.insert(k, v);

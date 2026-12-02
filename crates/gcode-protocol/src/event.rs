@@ -66,6 +66,10 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         restored_git_tree: Option<String>,
     },
+    /// 系统内部自动注入的纠偏/续写提示（Model-visible means logged：持久化写入事件流，投影为 User 消息，但不计入用户 Turn）。
+    SystemNudge {
+        content: String,
+    },
     Error {
         message: String,
     },
