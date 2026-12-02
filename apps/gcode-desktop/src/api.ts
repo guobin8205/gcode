@@ -1,4 +1,8 @@
-import type { AppStateSnapshot, ServerNotification } from "./types";
+import type {
+  AppStateSnapshot,
+  ImageAttachment,
+  ServerNotification,
+} from "./types";
 
 let resolvedBaseUrl: string | null = null;
 
@@ -94,8 +98,37 @@ export async function fetchAppState(): Promise<AppStateSnapshot> {
   return res.json();
 }
 
-export const sendPrompt = (prompt: string, interrupt = false) =>
-  postJson<{ turn_id: number }>("/api/prompt", { prompt, interrupt });
+export function getCachedApiBaseUrl(): string {
+  return (
+    resolvedBaseUrl ||
+    (import.meta.env.VITE_GCODE_SERVER as string | undefined) ||
+    "http://127.0.0.1:18420"
+  );
+}
+
+/** 将本地或工作区相对媒体路径转为 gcode-server `/api/media` URL（支持图片预览与视频 Range 拖动）。 */
+export function buildMediaUrl(path: string, workspace?: string): string {
+  const base = getCachedApiBaseUrl();
+  const params = new URLSearchParams({ path });
+  if (workspace) params.set("workspace", workspace);
+  return `${base}/api/media?${params.toString()}`;
+}
+
+export const uploadImageAttachment = (
+  data_base64: string,
+  mime_type: string
+) => postJson<ImageAttachment>("/api/attachments", { data_base64, mime_type });
+
+export const sendPrompt = (
+  prompt: string,
+  interrupt = false,
+  images?: ImageAttachment[]
+) =>
+  postJson<{ turn_id: number }>("/api/prompt", {
+    prompt,
+    interrupt,
+    ...(images && images.length > 0 ? { images } : {}),
+  });
 
 export const abortTurn = () => postJson("/api/abort");
 

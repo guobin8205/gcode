@@ -69,6 +69,7 @@ impl Tool for EditFileTool {
                 return ToolOutput {
                     content: format!("参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -79,6 +80,7 @@ impl Tool for EditFileTool {
                 return ToolOutput {
                     content: e,
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -89,6 +91,7 @@ impl Tool for EditFileTool {
                 return ToolOutput {
                     content: format!("读取目标文件失败 {}: {e}", parsed.path),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -98,6 +101,7 @@ impl Tool for EditFileTool {
                 return ToolOutput {
                     content: "edits 数组不能为空。".to_string(),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
             batch
@@ -141,6 +145,7 @@ impl Tool for EditFileTool {
                     return ToolOutput {
                         content: format!("{prefix}{err_msg}"),
                         is_error: true,
+                        images: Vec::new(),
                     };
                 }
             }
@@ -154,6 +159,7 @@ impl Tool for EditFileTool {
             return ToolOutput {
                 content: format!("写入文件失败 {}: {e}", parsed.path),
                 is_error: true,
+                images: Vec::new(),
             };
         }
 
@@ -177,6 +183,7 @@ impl Tool for EditFileTool {
                 parsed.path, old_lines, new_lines, diff_hint, fresh_anchors
             ),
             is_error: false,
+            images: Vec::new(),
         }
     }
 }

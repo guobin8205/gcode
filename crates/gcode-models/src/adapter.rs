@@ -89,6 +89,7 @@ mod tests {
             reasoning_content: reasoning.map(str::to_string),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            images: Vec::new(),
         }
     }
 

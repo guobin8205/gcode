@@ -164,6 +164,7 @@ impl Tool for SpawnAgentTool {
                 return ToolOutput {
                     content: format!("spawn_agent 参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -179,6 +180,7 @@ impl Tool for SpawnAgentTool {
                     return ToolOutput {
                         content: e,
                         is_error: true,
+                        images: Vec::new(),
                     };
                 }
             }
@@ -200,6 +202,7 @@ impl Tool for SpawnAgentTool {
                 return ToolOutput {
                     content: format!("初始化子代理事件存储失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -270,10 +273,12 @@ impl Tool for SpawnAgentTool {
             Ok(()) => ToolOutput {
                 content: format!("[子代理汇报]\n{final_reply}{worktree_note}{log_note}"),
                 is_error: false,
+                images: Vec::new(),
             },
             Err(e) => ToolOutput {
                 content: format!("子代理执行出错: {e}\n已收集部分结论: {final_reply}{log_note}"),
                 is_error: true,
+                images: Vec::new(),
             },
         }
     }

@@ -225,6 +225,19 @@ impl AgentRuntime {
         cancel: CancellationToken,
         tx: &mpsc::UnboundedSender<ServerNotification>,
     ) -> Result<()> {
+        self.run_turn_with_images(turn_id, user_input, Vec::new(), cancel, tx)
+            .await
+    }
+
+    /// 执行单个用户 Turn（可附带本地图片附件列表），直到模型自然结束、出错或被 Abort Tree 令牌取消。
+    pub async fn run_turn_with_images(
+        &mut self,
+        turn_id: u64,
+        user_input: String,
+        images: Vec<gcode_protocol::ImageAttachment>,
+        cancel: CancellationToken,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) -> Result<()> {
         {
             let mut guard = self.active_cancel.write().await;
             *guard = cancel.clone();
@@ -300,6 +313,7 @@ impl AgentRuntime {
                 EventKind::TurnStarted {
                     user_input,
                     git_tree_hash: None,
+                    images: Vec::new(),
                 },
             )?;
             let _ = tx.send(ServerNotification::EventAppended { event: ev1 });
@@ -333,6 +347,7 @@ impl AgentRuntime {
             EventKind::TurnStarted {
                 user_input,
                 git_tree_hash,
+                images,
             },
         )?;
         let _ = tx.send(ServerNotification::EventAppended { event: ev });
@@ -521,6 +536,7 @@ impl AgentRuntime {
                 reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                images: Vec::new(),
             }];
             messages.extend(raw_history);
 
@@ -755,8 +771,12 @@ impl AgentRuntime {
                             == PermissionDecision::Allow
                 });
 
-            let mut executed: Vec<(gcode_protocol::ToolCall, String, bool)> =
-                Vec::with_capacity(persisted_tool_calls.len());
+            let mut executed: Vec<(
+                gcode_protocol::ToolCall,
+                String,
+                bool,
+                Vec<gcode_protocol::ImageAttachment>,
+            )> = Vec::with_capacity(persisted_tool_calls.len());
             let mut denied_calls: Vec<String> = Vec::new();
 
             if can_run_parallel {
@@ -767,18 +787,18 @@ impl AgentRuntime {
                     async move { runtime_ref.dispatch_tool(call, &cancel, &tx).await }
                 });
                 let results = futures::future::join_all(futs).await;
-                for (call, (output, is_error, denied)) in
+                for (call, (output, is_error, denied, images)) in
                     persisted_tool_calls.into_iter().zip(results.into_iter())
                 {
                     if denied {
                         denied_calls.push(call.name.clone());
                     }
-                    executed.push((call, output, is_error));
+                    executed.push((call, output, is_error, images));
                 }
             } else {
                 for call in persisted_tool_calls {
-                    let (output, is_error, denied) = if cancel.is_cancelled() {
-                        ("工具执行已被用户打断".to_string(), true, false)
+                    let (output, is_error, denied, images) = if cancel.is_cancelled() {
+                        ("工具执行已被用户打断".to_string(), true, false, Vec::new())
                     } else {
                         self.dispatch_tool(&call, &cancel, tx).await
                     };
@@ -788,7 +808,7 @@ impl AgentRuntime {
                     if !is_error && matches!(call.name.as_str(), "edit_file" | "write_file") {
                         did_modify_files = true;
                     }
-                    executed.push((call, output, is_error));
+                    executed.push((call, output, is_error, images));
                 }
             }
 
@@ -808,14 +828,14 @@ impl AgentRuntime {
 
             // 统计工具连续失败突发（ToolErrorBurst），用于识别隐式失败信号（即使模型微调参数未触发死循环熔断）
             if !cancel.is_cancelled() && !executed.is_empty() {
-                let all_failed = executed.iter().all(|(_, _, is_err)| *is_err);
+                let all_failed = executed.iter().all(|(_, _, is_err, _)| *is_err);
                 if all_failed {
                     consecutive_tool_errors += 1;
                     if consecutive_tool_errors >= 3 {
                         had_feedback_in_turn = true;
                         let summary = executed
                             .first()
-                            .map(|(c, out, _)| {
+                            .map(|(c, out, _, _)| {
                                 let short: String = out.chars().take(120).collect();
                                 format!("{}: {short}", c.name)
                             })
@@ -839,7 +859,7 @@ impl AgentRuntime {
 
             // 反复覆写同一文件（如不断重写 .tmp_probe.py 探测）时，给予温和的软收敛纠偏提示
             if !cancel.is_cancelled() {
-                for (call, output, is_err) in executed.iter_mut() {
+                for (call, output, is_err, _) in executed.iter_mut() {
                     if !*is_err && call.name == "write_file" {
                         if let Some(p) = call.arguments.get("path").and_then(|v| v.as_str()) {
                             if last_written_path.as_deref() == Some(p) {
@@ -867,13 +887,13 @@ impl AgentRuntime {
             };
 
             if let DoomLoopState::Warn(ref warn_msg) = doom_state
-                && let Some((_, last_output, _)) = executed.last_mut()
+                && let Some((_, last_output, _, _)) = executed.last_mut()
             {
                 last_output.push_str("\n\n");
                 last_output.push_str(warn_msg);
             }
 
-            for (call, output, is_error) in executed {
+            for (call, output, is_error, images) in executed {
                 let ev = self.store.append(
                     turn_id,
                     Some(step_id),
@@ -882,6 +902,7 @@ impl AgentRuntime {
                         tool_name: call.name,
                         output,
                         is_error,
+                        images,
                     },
                 )?;
                 let _ = tx.send(ServerNotification::EventAppended { event: ev });
@@ -934,7 +955,7 @@ impl AgentRuntime {
         call: &gcode_protocol::ToolCall,
         cancel: &CancellationToken,
         tx: &mpsc::UnboundedSender<ServerNotification>,
-    ) -> (String, bool, bool) {
+    ) -> (String, bool, bool, Vec<gcode_protocol::ImageAttachment>) {
         match self.policy.evaluate_call(&call.name, &call.arguments) {
             PermissionDecision::Deny => {
                 if self.policy.mode() == crate::governance::PermissionMode::Plan {
@@ -945,14 +966,20 @@ impl AgentRuntime {
                         ),
                         true,
                         false,
+                        Vec::new(),
                     );
                 }
-                return (format!("权限策略拒绝执行工具 {}", call.name), true, false);
+                return (
+                    format!("权限策略拒绝执行工具 {}", call.name),
+                    true,
+                    false,
+                    Vec::new(),
+                );
             }
             PermissionDecision::Ask => {
                 let summary = format_approval_summary(&self.workspace_root, &call.name, &call.arguments);
                 let outcome = tokio::select! {
-                    _ = cancel.cancelled() => return ("工具审批已被用户打断".to_string(), true, false),
+                    _ = cancel.cancelled() => return ("工具审批已被用户打断".to_string(), true, false, Vec::new()),
                     res = self.approval.request_approval(&call.id, &call.name, &summary) => res,
                 };
                 match outcome {
@@ -961,7 +988,12 @@ impl AgentRuntime {
                         self.policy.allow_call_for_session(&call.name, &call.arguments);
                     }
                     ApprovalOutcome::Deny => {
-                        return (format!("用户拒绝执行工具 {}", call.name), true, true);
+                        return (
+                            format!("用户拒绝执行工具 {}", call.name),
+                            true,
+                            true,
+                            Vec::new(),
+                        );
                     }
                 }
             }
@@ -969,7 +1001,12 @@ impl AgentRuntime {
         }
 
         let Some(tool) = self.tools.get(&call.name) else {
-            return (format!("未注册的工具: {}", call.name), true, false);
+            return (
+                format!("未注册的工具: {}", call.name),
+                true,
+                false,
+                Vec::new(),
+            );
         };
 
         // 生命周期钩子：PreToolUse（支持外部脚本确定性拦截）
@@ -978,7 +1015,7 @@ impl AgentRuntime {
             .run_pre_tool_use(&self.workspace_root, &call.name, &call.arguments)
             .await
         {
-            return (reason, true, false);
+            return (reason, true, false, Vec::new());
         }
 
         let ctx = ToolContext {
@@ -992,9 +1029,9 @@ impl AgentRuntime {
             action: summarize_tool_action(&call.name, &call.arguments),
         });
 
-        let (mut content, is_error) = tokio::select! {
-            _ = cancel.cancelled() => ("工具执行已被用户取消".to_string(), true),
-            out = tool.execute(ctx, call.arguments.clone()) => (out.content, out.is_error),
+        let (mut content, is_error, images) = tokio::select! {
+            _ = cancel.cancelled() => ("工具执行已被用户取消".to_string(), true, Vec::new()),
+            out = tool.execute(ctx, call.arguments.clone()) => (out.content, out.is_error, out.images),
         };
 
         // 生命周期钩子：PostToolUse（可将格式化/检查输出附加回传给模型）
@@ -1017,7 +1054,7 @@ impl AgentRuntime {
         // 工具输出过长时自动落盘至 `.gcode/outputs/<call_id>.log`，保留首尾摘要与文件路径指针（Overflow-to-File）
         let content = spool_large_tool_output(&self.workspace_root, &call.id, content);
 
-        (content, is_error, false)
+        (content, is_error, false, images)
     }
 
     /// 撤销最后一个活跃 Turn：同步回滚对话记忆与磁盘工作区快照。
@@ -1130,6 +1167,7 @@ impl AgentRuntime {
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 Message {
                     role: Role::User,
@@ -1137,6 +1175,7 @@ impl AgentRuntime {
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             tools: Vec::new(),
@@ -1305,6 +1344,7 @@ impl AgentRuntime {
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 Message {
                     role: Role::User,
@@ -1312,6 +1352,7 @@ impl AgentRuntime {
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             tools: Vec::new(),
@@ -1609,7 +1650,14 @@ impl AgentRuntime {
 fn is_parallel_readonly_tool(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "grep" | "glob" | "list_dir" | "session_search" | "web_fetch" | "web_search"
+        "read_file"
+            | "view_image"
+            | "grep"
+            | "glob"
+            | "list_dir"
+            | "session_search"
+            | "web_fetch"
+            | "web_search"
     )
 }
 
@@ -1743,7 +1791,14 @@ fn tool_batch_signature(calls: &[gcode_protocol::ToolCall]) -> String {
 }
 
 /// 对本步全部工具输出计算 FNV-1a 64 位指纹，与参数签名组合判定死循环（输出有进展则不误杀）。
-fn hash_tool_results(results: &[(gcode_protocol::ToolCall, String, bool)]) -> u64 {
+fn hash_tool_results(
+    results: &[(
+        gcode_protocol::ToolCall,
+        String,
+        bool,
+        Vec<gcode_protocol::ImageAttachment>,
+    )],
+) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -1751,7 +1806,7 @@ fn hash_tool_results(results: &[(gcode_protocol::ToolCall, String, bool)]) -> u6
             *h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    for (call, output, is_error) in results {
+    for (call, output, is_error, _) in results {
         mix(&mut hash, call.name.as_bytes());
         mix(&mut hash, if *is_error { b"|err|" } else { b"|ok|" });
         mix(&mut hash, output.as_bytes());
@@ -2210,6 +2265,7 @@ mod tests {
                     EventKind::TurnStarted {
                         user_input: format!("第 {t} 轮任务：{}", "详细上下文".repeat(40)),
                         git_tree_hash: None,
+                        images: Vec::new(),
                     },
                 )
                 .unwrap();

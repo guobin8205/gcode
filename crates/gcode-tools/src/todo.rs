@@ -102,6 +102,7 @@ impl Tool for TodoTool {
                 return ToolOutput {
                     content: format!("todo 参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -113,6 +114,7 @@ impl Tool for TodoTool {
                     return ToolOutput {
                         content: "当前任务清单为空。".to_string(),
                         is_error: false,
+                        images: Vec::new(),
                     };
                 }
                 match fs::read_to_string(&path)
@@ -122,10 +124,12 @@ impl Tool for TodoTool {
                     Some(items) => ToolOutput {
                         content: Self::format_items(&items),
                         is_error: false,
+                        images: Vec::new(),
                     },
                     None => ToolOutput {
                         content: "读取 .gcode/todo.json 失败或格式损坏。".to_string(),
                         is_error: true,
+                        images: Vec::new(),
                     },
                 }
             }
@@ -136,6 +140,7 @@ impl Tool for TodoTool {
                     return ToolOutput {
                         content: format!("创建 .gcode 目录失败: {e}"),
                         is_error: true,
+                        images: Vec::new(),
                     };
                 }
                 match serde_json::to_string_pretty(&parsed.items) {
@@ -144,22 +149,26 @@ impl Tool for TodoTool {
                             return ToolOutput {
                                 content: format!("写入 todo.json 失败: {e}"),
                                 is_error: true,
+                                images: Vec::new(),
                             };
                         }
                         ToolOutput {
                             content: Self::format_items(&parsed.items),
                             is_error: false,
+                            images: Vec::new(),
                         }
                     }
                     Err(e) => ToolOutput {
                         content: format!("序列化 todo 失败: {e}"),
                         is_error: true,
+                        images: Vec::new(),
                     },
                 }
             }
             other => ToolOutput {
                 content: format!("不支持的 action: {other}（仅支持 read 或 write）"),
                 is_error: true,
+                images: Vec::new(),
             },
         }
     }

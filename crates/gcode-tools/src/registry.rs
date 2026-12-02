@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use gcode_protocol::ToolDefinition;
+use gcode_protocol::{ImageAttachment, ToolDefinition};
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -12,10 +12,11 @@ pub struct ToolContext {
     pub call_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    pub images: Vec<ImageAttachment>,
 }
 
 #[async_trait]

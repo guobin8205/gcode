@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -21,7 +22,10 @@ use gcode_models::{
     delete_global_profile, infer_model_family, list_available_profiles, load_gcode_config,
     load_global_gcode_config, resolve_profile, resolve_provider_model, upsert_global_profile,
 };
-use gcode_protocol::{EventKind, ServerNotification, SessionEvent, TokenUsage};
+use gcode_protocol::{
+    EventKind, ImageAttachment, MAX_IMAGE_BYTES, ServerNotification, SessionEvent, TokenUsage,
+    decode_base64, media_mime_from_path,
+};
 use gcode_tools::default_core_registry;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -144,6 +148,7 @@ enum ServerTask {
     Prompt {
         turn_id: u64,
         prompt: String,
+        images: Vec<ImageAttachment>,
         cancel: CancellationToken,
     },
     Compact {
@@ -370,10 +375,11 @@ pub async fn start_server(
                 ServerTask::Prompt {
                     turn_id,
                     prompt,
+                    images,
                     cancel,
                 } => {
                     if let Err(e) = runtime
-                        .run_turn(turn_id, prompt, cancel, &worker_notif_tx)
+                        .run_turn_with_images(turn_id, prompt, images, cancel, &worker_notif_tx)
                         .await
                     {
                         let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
@@ -930,6 +936,11 @@ pub async fn start_server(
         .route("/api/sessions/delete", post(post_delete_session))
         .route("/api/sessions/export", post(post_export_session))
         .route("/api/reveal", post(post_reveal_path))
+        .route("/api/media", get(get_media))
+        .route(
+            "/api/attachments",
+            post(post_attachment).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/api/turns/undo", post(post_undo))
         .route("/api/turns/fork", post(post_fork))
         .route("/api/compact", post(post_compact))
@@ -1034,15 +1045,20 @@ struct PromptReq {
     prompt: String,
     #[serde(default)]
     interrupt: bool,
+    #[serde(default)]
+    images: Vec<ImageAttachment>,
 }
 
 async fn post_prompt(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<PromptReq>,
 ) -> impl IntoResponse {
-    let trimmed = req.prompt.trim().to_string();
-    if trimmed.is_empty() {
+    let mut trimmed = req.prompt.trim().to_string();
+    if trimmed.is_empty() && req.images.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "empty prompt" })));
+    }
+    if trimmed.is_empty() && !req.images.is_empty() {
+        trimmed = "请查看附带的图片。".to_string();
     }
 
     if req.interrupt {
@@ -1072,9 +1088,211 @@ async fn post_prompt(
     let _ = state.task_tx.send(ServerTask::Prompt {
         turn_id,
         prompt: trimmed,
+        images: req.images,
         cancel,
     });
     (StatusCode::OK, Json(serde_json::json!({ "turn_id": turn_id })))
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    path: String,
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+/// 只读本地媒体文件服务（图片 + 视频），支持 HTTP `Range`（206）以供 `<video>` 自由拖动进度条。
+async fn get_media(
+    State(state): State<Arc<ServerState>>,
+    Query(q): Query<MediaQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let raw = q.path.trim();
+    if raw.is_empty() {
+        return (StatusCode::BAD_REQUEST, "empty media path").into_response();
+    }
+    // 兼容 file:///C:/... 或 file:///path 格式
+    let cleaned = if let Some(rest) = raw.strip_prefix("file:///") {
+        // Windows 盘符路径 file:///C:/... 去掉前导斜杠；Unix 保留 /
+        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        }
+    } else if let Some(rest) = raw.strip_prefix("file://") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+
+    let candidate = PathBuf::from(&cleaned);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        let ws = match q.workspace.filter(|s| !s.trim().is_empty()) {
+            Some(w) => PathBuf::from(w),
+            None => PathBuf::from(state.snapshot.read().await.workspace.clone()),
+        };
+        ws.join(candidate)
+    };
+
+    let Some(mime) = media_mime_from_path(&resolved) else {
+        return (
+            StatusCode::FORBIDDEN,
+            "unsupported media extension (only image/video files are served)",
+        )
+            .into_response();
+    };
+
+    let meta = match tokio::fs::metadata(&resolved).await {
+        Ok(m) if m.is_file() => m,
+        _ => return (StatusCode::NOT_FOUND, "media file not found").into_response(),
+    };
+    let total_len = meta.len();
+
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some((start, end)) = parse_http_byte_range(range_val, total_len)
+    {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let chunk_len = (end - start + 1).min(4 * 1024 * 1024);
+        let actual_end = start + chunk_len - 1;
+        let Ok(mut file) = tokio::fs::File::open(&resolved).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to open media").into_response();
+        };
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return (StatusCode::RANGE_NOT_SATISFIABLE, "seek failed").into_response();
+        }
+        let mut buf = vec![0u8; chunk_len as usize];
+        if file.read_exact(&mut buf).await.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
+        }
+        return Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, chunk_len.to_string())
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{actual_end}/{total_len}"),
+            )
+            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .body(Body::from(buf))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    match tokio::fs::read(&resolved).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, bytes.len().to_string())
+            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed to read media").into_response(),
+    }
+}
+
+fn parse_http_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (s_part, e_part) = first.split_once('-')?;
+    if s_part.is_empty() {
+        let suffix: u64 = e_part.parse().ok()?;
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = s_part.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if e_part.is_empty() {
+        total - 1
+    } else {
+        e_part.parse::<u64>().ok()?.min(total - 1)
+    };
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+#[derive(Deserialize)]
+struct UploadAttachmentReq {
+    data_base64: String,
+    mime_type: String,
+}
+
+/// 接收前端粘贴或拖入的截图，落盘至 `~/.gcode/attachments/` 并返回本地路径引用。
+async fn post_attachment(Json(req): Json<UploadAttachmentReq>) -> impl IntoResponse {
+    let ext = match req.mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("不支持的图片 MIME: {other}") })),
+            );
+        }
+    };
+    let raw_b64 = req
+        .data_base64
+        .split_once(",")
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(&req.data_base64);
+    let Some(bytes) = decode_base64(raw_b64) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "无效的 base64 图片数据" })),
+        );
+    };
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": format!("图片大小超限（上限 {} MB）", MAX_IMAGE_BYTES / 1024 / 1024) })),
+        );
+    }
+
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = home.join(".gcode").join("attachments");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("创建附件目录失败: {e}") })),
+        );
+    }
+    static ATT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = ATT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts = Utc::now().timestamp_millis();
+    let filename = format!("att_{ts}_{seq}.{ext}");
+    let dest = dir.join(filename);
+    if let Err(e) = tokio::fs::write(&dest, &bytes).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("写入附件失败: {e}") })),
+        );
+    }
+    let normalized_mime = match ext {
+        "jpg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/png",
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "path": dest.to_string_lossy().to_string(),
+            "mime_type": normalized_mime,
+        })),
+    )
 }
 
 async fn post_abort(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
@@ -1826,6 +2044,7 @@ fn is_builtin_core_tool(name: &str) -> bool {
     matches!(
         name,
         "read_file"
+            | "view_image"
             | "edit_file"
             | "write_file"
             | "list_dir"

@@ -262,6 +262,7 @@ impl PermissionPolicy {
         let is_readonly = matches!(
             tool_name,
             "read_file"
+                | "view_image"
                 | "grep"
                 | "glob"
                 | "list_dir"

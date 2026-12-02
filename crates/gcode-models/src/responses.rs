@@ -4,7 +4,7 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
-use gcode_protocol::{Role, TokenUsage, ToolCall};
+use gcode_protocol::{ImageAttachment, Role, TokenUsage, ToolCall, read_image_base64};
 use reqwest::Client;
 use serde_json::{Value, json};
 
@@ -45,10 +45,15 @@ impl OpenAiResponsesProvider {
                     }
                 }
                 Role::User => {
+                    let content = if msg.images.is_empty() {
+                        Value::String(msg.content.clone())
+                    } else {
+                        build_responses_multimodal_content(&msg.content, &msg.images)
+                    };
                     input_items.push(json!({
                         "type": "message",
                         "role": "user",
-                        "content": msg.content,
+                        "content": content,
                     }));
                 }
                 Role::Assistant => {
@@ -69,10 +74,15 @@ impl OpenAiResponsesProvider {
                     }
                 }
                 Role::Tool => {
+                    let output = if msg.images.is_empty() {
+                        Value::String(msg.content.clone())
+                    } else {
+                        build_responses_multimodal_content(&msg.content, &msg.images)
+                    };
                     input_items.push(json!({
                         "type": "function_call_output",
                         "call_id": msg.tool_call_id.clone().unwrap_or_default(),
-                        "output": msg.content,
+                        "output": output,
                     }));
                 }
             }
@@ -121,6 +131,38 @@ impl OpenAiResponsesProvider {
 
         body
     }
+}
+
+fn build_responses_multimodal_content(text: &str, images: &[ImageAttachment]) -> Value {
+    let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+    let mut notes = String::new();
+    for img in images {
+        match read_image_base64(&img.path, &img.mime_type) {
+            Ok((_b64, data_url)) => {
+                parts.push(json!({
+                    "type": "input_image",
+                    "image_url": data_url,
+                }));
+            }
+            Err(err) => {
+                notes.push_str(&format!("\n[图片不可用: {err}]"));
+            }
+        }
+    }
+    let full_text = if notes.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}{notes}")
+    };
+    if parts.is_empty() {
+        return Value::String(full_text);
+    }
+    let mut out = Vec::with_capacity(parts.len() + 1);
+    if !full_text.is_empty() {
+        out.push(json!({ "type": "input_text", "text": full_text }));
+    }
+    out.extend(parts);
+    Value::Array(out)
 }
 
 #[async_trait]

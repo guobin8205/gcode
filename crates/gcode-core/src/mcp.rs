@@ -290,10 +290,11 @@ impl Tool for McpProxyTool {
 
     async fn execute(&self, _ctx: ToolContext, args: Value) -> ToolOutput {
         match self.client.call_tool(&self.remote_name, args).await {
-            Ok((content, is_error)) => ToolOutput { content, is_error },
+            Ok((content, is_error)) => ToolOutput { content, is_error, images: Vec::new() },
             Err(e) => ToolOutput {
                 content: format!("MCP 工具 `{}` 调用失败: {e}", self.qualified_name),
                 is_error: true,
+                images: Vec::new(),
             },
         }
     }

@@ -62,6 +62,7 @@ impl Tool for WebFetchTool {
                 return ToolOutput {
                     content: format!("web_fetch 参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -71,6 +72,7 @@ impl Tool for WebFetchTool {
             return ToolOutput {
                 content: "web_fetch 仅支持 http:// 或 https:// 协议地址".to_string(),
                 is_error: true,
+                images: Vec::new(),
             };
         }
 
@@ -80,6 +82,7 @@ impl Tool for WebFetchTool {
                 return ToolOutput {
                     content: format!("请求失败 ({url}): {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -96,6 +99,7 @@ impl Tool for WebFetchTool {
             return ToolOutput {
                 content: format!("HTTP {status}: {url}"),
                 is_error: true,
+                images: Vec::new(),
             };
         }
 
@@ -105,6 +109,7 @@ impl Tool for WebFetchTool {
                 return ToolOutput {
                     content: format!("读取响应正文失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -127,6 +132,7 @@ impl Tool for WebFetchTool {
         ToolOutput {
             content: format!("[web_fetch {url} | {total_chars} 字]\n{snippet}{suffix}"),
             is_error: false,
+            images: Vec::new(),
         }
     }
 }
@@ -181,6 +187,7 @@ impl Tool for WebSearchTool {
                 return ToolOutput {
                     content: format!("web_search 参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -190,6 +197,7 @@ impl Tool for WebSearchTool {
             return ToolOutput {
                 content: "搜索关键词不能为空".to_string(),
                 is_error: true,
+                images: Vec::new(),
             };
         }
         let limit = parsed.limit.clamp(1, 10);
@@ -225,6 +233,7 @@ impl WebSearchTool {
                 return ToolOutput {
                     content: format!("Tavily 搜索请求失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -232,12 +241,14 @@ impl WebSearchTool {
             return ToolOutput {
                 content: format!("Tavily 返回 HTTP {}", resp.status()),
                 is_error: true,
+                images: Vec::new(),
             };
         }
         let Ok(val) = resp.json::<Value>().await else {
             return ToolOutput {
                 content: "Tavily 响应 JSON 解析失败".to_string(),
                 is_error: true,
+                images: Vec::new(),
             };
         };
 
@@ -259,6 +270,7 @@ impl WebSearchTool {
         ToolOutput {
             content: lines.join("\n"),
             is_error: false,
+            images: Vec::new(),
         }
     }
 
@@ -275,6 +287,7 @@ impl WebSearchTool {
                 return ToolOutput {
                     content: format!("联网搜索请求失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -282,6 +295,7 @@ impl WebSearchTool {
             return ToolOutput {
                 content: format!("搜索引擎返回 HTTP {}", resp.status()),
                 is_error: true,
+                images: Vec::new(),
             };
         }
         let body = match resp.text().await {
@@ -290,6 +304,7 @@ impl WebSearchTool {
                 return ToolOutput {
                     content: format!("读取搜索结果失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -299,6 +314,7 @@ impl WebSearchTool {
             return ToolOutput {
                 content: format!("[web_search: {query}]\n未解析到搜索结果（可尝试调整关键词，或配置 TAVILY_API_KEY 获得更稳定结果）。"),
                 is_error: false,
+                images: Vec::new(),
             };
         }
 
@@ -309,6 +325,7 @@ impl WebSearchTool {
         ToolOutput {
             content: lines.join("\n"),
             is_error: false,
+            images: Vec::new(),
         }
     }
 }

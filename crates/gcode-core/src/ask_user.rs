@@ -56,6 +56,7 @@ impl Tool for AskUserTool {
                 return ToolOutput {
                     content: format!("ask_user 参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -64,6 +65,7 @@ impl Tool for AskUserTool {
             return ToolOutput {
                 content: "ask_user 至少需要提供 2 个候选项".to_string(),
                 is_error: true,
+                images: Vec::new(),
             };
         }
 
@@ -72,10 +74,12 @@ impl Tool for AskUserTool {
             Some(choice) => ToolOutput {
                 content: format!("用户选择了：{choice}"),
                 is_error: false,
+                images: Vec::new(),
             },
             None => ToolOutput {
                 content: "用户取消了选择".to_string(),
                 is_error: true,
+                images: Vec::new(),
             },
         }
     }

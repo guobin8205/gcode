@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use gcode_protocol::{Role, TokenUsage, ToolCall};
+use gcode_protocol::{ImageAttachment, Role, TokenUsage, ToolCall, read_image_base64};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -57,10 +57,15 @@ impl AnthropicProvider {
 
         for msg in &request.messages {
             if msg.role == Role::Tool {
+                let content = if msg.images.is_empty() {
+                    Value::String(msg.content.clone())
+                } else {
+                    build_anthropic_multimodal_content(&msg.content, &msg.images)
+                };
                 pending_tool_results.push(json!({
                     "type": "tool_result",
                     "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
-                    "content": msg.content,
+                    "content": content,
                 }));
                 continue;
             }
@@ -74,9 +79,14 @@ impl AnthropicProvider {
                     }
                 }
                 Role::User => {
+                    let content = if msg.images.is_empty() {
+                        Value::String(msg.content.clone())
+                    } else {
+                        build_anthropic_multimodal_content(&msg.content, &msg.images)
+                    };
                     anthropic_messages.push(json!({
                         "role": "user",
-                        "content": msg.content,
+                        "content": content,
                     }));
                 }
                 Role::Assistant => {
@@ -162,6 +172,42 @@ impl AnthropicProvider {
 
         body
     }
+}
+
+fn build_anthropic_multimodal_content(text: &str, images: &[ImageAttachment]) -> Value {
+    let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+    let mut notes = String::new();
+    for img in images {
+        match read_image_base64(&img.path, &img.mime_type) {
+            Ok((b64, _data_url)) => {
+                parts.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": img.mime_type,
+                        "data": b64,
+                    },
+                }));
+            }
+            Err(err) => {
+                notes.push_str(&format!("\n[图片不可用: {err}]"));
+            }
+        }
+    }
+    let full_text = if notes.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}{notes}")
+    };
+    if parts.is_empty() {
+        return Value::String(full_text);
+    }
+    let mut out = Vec::with_capacity(parts.len() + 1);
+    if !full_text.is_empty() {
+        out.push(json!({ "type": "text", "text": full_text }));
+    }
+    out.extend(parts);
+    Value::Array(out)
 }
 
 struct ActiveToolBlock {

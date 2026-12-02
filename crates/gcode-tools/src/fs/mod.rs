@@ -2,6 +2,7 @@ pub mod edit;
 pub mod list;
 pub mod read;
 pub mod search;
+pub mod view_image;
 pub mod write;
 
 use std::collections::BTreeMap;
@@ -52,7 +53,7 @@ pub fn resolve_readable_path(workspace_root: &Path, raw_path: &str) -> Result<Pa
     ))
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

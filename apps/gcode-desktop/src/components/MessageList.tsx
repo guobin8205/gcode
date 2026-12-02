@@ -16,13 +16,31 @@ import {
   Plus,
   ArrowDown,
 } from "lucide-react";
-import { pickWorkspaceFolder } from "../api";
+import { buildMediaUrl, pickWorkspaceFolder } from "../api";
 import type {
+  ImageAttachment,
   ProjectThreadsDto,
   SessionEvent,
   ToolCall,
   UiPreferences,
 } from "../types";
+
+const VIDEO_EXT_RE = /\.(mp4|webm|mov)(\?.*)?$/i;
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg)(\?.*)?$/i;
+
+function isVideoSrc(src?: string): boolean {
+  return Boolean(src && VIDEO_EXT_RE.test(src.trim()));
+}
+
+function isImageSrc(src?: string): boolean {
+  return Boolean(src && IMAGE_EXT_RE.test(src.trim()));
+}
+
+function resolveMediaSrc(raw: string, workspace: string): string {
+  const s = raw.trim();
+  if (/^(https?:|data:|blob:)/i.test(s)) return s;
+  return buildMediaUrl(s, workspace);
+}
 
 interface MessageListProps {
   events: SessionEvent[];
@@ -48,10 +66,18 @@ interface ToolRunItem {
   action: string;
   output: string;
   isError: boolean;
+  images?: ImageAttachment[];
 }
 
 type TimelineBlock =
-  | { kind: "user"; key: string; turnId: number; text: string; hasSnapshot: boolean }
+  | {
+      kind: "user";
+      key: string;
+      turnId: number;
+      text: string;
+      hasSnapshot: boolean;
+      images?: ImageAttachment[];
+    }
   | { kind: "thinking"; key: string; text: string }
   | { kind: "tools"; key: string; items: ToolRunItem[] }
   | { kind: "assistant"; key: string; text: string }
@@ -92,6 +118,7 @@ function buildTimeline(events: SessionEvent[]): TimelineBlock[] {
         turnId: ev.turn_id,
         text: k.user_input,
         hasSnapshot: Boolean(k.git_tree_hash),
+        images: k.images && k.images.length > 0 ? k.images : undefined,
       });
     } else if (k.type === "assistant_message") {
       for (const tc of k.tool_calls || []) {
@@ -119,6 +146,7 @@ function buildTimeline(events: SessionEvent[]): TimelineBlock[] {
           action: callActions.get(k.call_id) || "",
           output: k.output,
           isError: k.is_error,
+          images: k.images && k.images.length > 0 ? k.images : undefined,
         },
         `tl-${ev.seq}-${i}`
       );
@@ -200,10 +228,12 @@ const ThinkingRow: React.FC<{ text: string; defaultOpen: boolean }> = ({
   );
 };
 
-const ToolGroupRow: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = ({
-  items,
-  defaultOpen,
-}) => {
+const ToolGroupRow: React.FC<{
+  items: ToolRunItem[];
+  defaultOpen: boolean;
+  workspace: string;
+  onPreviewImage: (src: string, label: string) => void;
+}> = ({ items, defaultOpen, workspace, onPreviewImage }) => {
   const [expandedAll, setExpandedAll] = useState(defaultOpen);
   const [openItems, setOpenItems] = useState<Record<number, boolean>>({});
 
@@ -271,6 +301,29 @@ const ToolGroupRow: React.FC<{ items: ToolRunItem[]; defaultOpen: boolean }> = (
                   {showBody ? "隐藏" : "详情"}
                 </span>
               </button>
+              {item.images && item.images.length > 0 && (
+                <div className="flex flex-wrap gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 px-3.5 py-2.5">
+                  {item.images.map((img, imgIdx) => {
+                    const src = resolveMediaSrc(img.path, workspace);
+                    return (
+                      <button
+                        key={`${img.path}-${imgIdx}`}
+                        type="button"
+                        onClick={() => onPreviewImage(src, img.path)}
+                        title={`点击放大预览：${img.path}`}
+                        className="group relative overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--code-bg)] transition hover:border-[var(--text-muted)]"
+                      >
+                        <img
+                          src={src}
+                          alt={img.path}
+                          loading="lazy"
+                          className="max-h-48 max-w-xs object-contain"
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               {showBody && (
                 <div className="relative border-t border-[var(--border-subtle)] bg-[var(--code-bg)] px-3 py-2 select-text">
                   <div className="absolute right-2 top-1.5">
@@ -315,6 +368,16 @@ export const MessageList: React.FC<MessageListProps> = ({
   const autoFollowRef = useRef(true);
   const prevUserBlockCountRef = useRef(0);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [lightbox, setLightbox] = useState<{ src: string; label: string } | null>(null);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightbox(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
   const [projPickerOpen, setProjPickerOpen] = useState(false);
   const [projQuery, setProjQuery] = useState("");
   const [creatingNew, setCreatingNew] = useState(false);
@@ -646,6 +709,29 @@ export const MessageList: React.FC<MessageListProps> = ({
                     <CopyButton text={block.text} />
                   </div>
                 </div>
+                {block.images && block.images.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {block.images.map((img, idx) => {
+                      const src = resolveMediaSrc(img.path, workspace);
+                      return (
+                        <button
+                          key={`${img.path}-${idx}`}
+                          type="button"
+                          onClick={() => setLightbox({ src, label: img.path })}
+                          title={`点击放大预览：${img.path}`}
+                          className="overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] transition hover:border-[var(--text-muted)]"
+                        >
+                          <img
+                            src={src}
+                            alt={img.path}
+                            loading="lazy"
+                            className="max-h-36 max-w-[220px] object-contain"
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           }
@@ -666,6 +752,8 @@ export const MessageList: React.FC<MessageListProps> = ({
                 key={block.key}
                 items={block.items}
                 defaultOpen={prefs.defaultExpandTools}
+                workspace={workspace}
+                onPreviewImage={(src, label) => setLightbox({ src, label })}
               />
             );
           }
@@ -716,6 +804,81 @@ export const MessageList: React.FC<MessageListProps> = ({
                       </div>
                     );
                   },
+                  img({ src, alt }) {
+                    if (!src) return null;
+                    const resolved = resolveMediaSrc(src, workspace);
+                    if (isVideoSrc(src)) {
+                      return (
+                        <div className="my-2.5 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-black">
+                          <video
+                            src={resolved}
+                            controls
+                            preload="metadata"
+                            className="max-h-96 w-full max-w-2xl"
+                          />
+                          {alt && (
+                            <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-muted)]">
+                              {alt}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+                    return (
+                      <span className="my-2 inline-block">
+                        <img
+                          src={resolved}
+                          alt={alt || src}
+                          loading="lazy"
+                          onClick={() => setLightbox({ src: resolved, label: alt || src })}
+                          title="点击放大预览"
+                          className="max-h-80 max-w-full cursor-zoom-in rounded-lg border border-[var(--border-strong)] bg-[var(--code-bg)] object-contain transition hover:opacity-95"
+                        />
+                      </span>
+                    );
+                  },
+                  a({ href, children, ...props }) {
+                    if (href && isVideoSrc(href)) {
+                      const resolved = resolveMediaSrc(href, workspace);
+                      return (
+                        <span className="my-2.5 block overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-black">
+                          <video
+                            src={resolved}
+                            controls
+                            preload="metadata"
+                            className="max-h-96 w-full max-w-2xl"
+                          />
+                          <span className="block border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-xs text-[var(--text-muted)]">
+                            {children}
+                          </span>
+                        </span>
+                      );
+                    }
+                    if (href && isImageSrc(href) && !/^https?:/i.test(href)) {
+                      const resolved = resolveMediaSrc(href, workspace);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setLightbox({ src: resolved, label: href })}
+                          className="inline text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
+                          title={`预览图片：${href}`}
+                        >
+                          {children}
+                        </button>
+                      );
+                    }
+                    return (
+                      <a
+                        href={href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
+                        {...props}
+                      >
+                        {children}
+                      </a>
+                    );
+                  },
                 }}
               >
                 {block.text}
@@ -757,6 +920,43 @@ export const MessageList: React.FC<MessageListProps> = ({
           <ArrowDown className="h-3.5 w-3.5" />
           <span>回到底部</span>
         </button>
+      )}
+
+      {/* 图片点击灯箱放大预览（Esc 或点击背景关闭） */}
+      {lightbox && (
+        <div
+          onClick={() => setLightbox(null)}
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-6 backdrop-blur-xs select-none"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[90vh] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-[var(--border-subtle)] px-3.5 py-2">
+              <span className="truncate font-mono text-xs text-[var(--text-secondary)]">
+                {lightbox.label}
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <CopyButton text={lightbox.label} />
+                <button
+                  type="button"
+                  onClick={() => setLightbox(null)}
+                  className="rounded p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="关闭 (Esc)"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center justify-center overflow-auto bg-black/40 p-3">
+              <img
+                src={lightbox.src}
+                alt={lightbox.label}
+                className="max-h-[80vh] max-w-[88vw] object-contain"
+              />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

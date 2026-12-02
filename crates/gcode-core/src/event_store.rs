@@ -134,6 +134,7 @@ impl EventStore {
                 EventKind::TurnStarted {
                     user_input,
                     git_tree_hash,
+                    ..
                 } => Some((ev.turn_id, user_input, git_tree_hash.is_some())),
                 _ => None,
             })
@@ -257,6 +258,7 @@ impl EventStore {
                 reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                images: Vec::new(),
             });
             first_kept_seq
         } else {
@@ -269,7 +271,9 @@ impl EventStore {
                 continue;
             }
             match &ev.kind {
-                EventKind::TurnStarted { user_input, .. } => {
+                EventKind::TurnStarted {
+                    user_input, images, ..
+                } => {
                     seen_assistant_with_tools = false;
                     messages.push(Message {
                         role: Role::User,
@@ -277,6 +281,7 @@ impl EventStore {
                         reasoning_content: None,
                         tool_calls: Vec::new(),
                         tool_call_id: None,
+                        images: images.clone(),
                     });
                 }
                 EventKind::SystemNudge { content } => {
@@ -287,6 +292,7 @@ impl EventStore {
                         reasoning_content: None,
                         tool_calls: Vec::new(),
                         tool_call_id: None,
+                        images: Vec::new(),
                     });
                 }
                 EventKind::AssistantMessage {
@@ -302,10 +308,14 @@ impl EventStore {
                         reasoning_content: reasoning_content.clone(),
                         tool_calls: tool_calls.clone(),
                         tool_call_id: None,
+                        images: Vec::new(),
                     });
                 }
                 EventKind::ToolResult {
-                    call_id, output, ..
+                    call_id,
+                    output,
+                    images,
+                    ..
                 } => {
                     // 防止压缩边界恰好截断在 tool_call 之后产生孤立 Tool 消息导致上游 400
                     if !seen_assistant_with_tools {
@@ -317,6 +327,7 @@ impl EventStore {
                         reasoning_content: None,
                         tool_calls: Vec::new(),
                         tool_call_id: Some(call_id.clone()),
+                        images: images.clone(),
                     });
                 }
                 _ => {}
@@ -382,10 +393,10 @@ mod tests {
         let p1 = sessions_dir.join("20261126_100000.jsonl");
         let p2 = sessions_dir.join("20261126_120000.jsonl");
         let mut s1 = EventStore::open_or_create(&p1).unwrap();
-        s1.append(1, None, EventKind::TurnStarted { user_input: "old".into(), git_tree_hash: None }).unwrap();
+        s1.append(1, None, EventKind::TurnStarted { user_input: "old".into(), git_tree_hash: None, images: Vec::new() }).unwrap();
 
         let mut s2 = EventStore::open_or_create(&p2).unwrap();
-        s2.append(1, None, EventKind::TurnStarted { user_input: "hi".into(), git_tree_hash: None }).unwrap();
+        s2.append(1, None, EventKind::TurnStarted { user_input: "hi".into(), git_tree_hash: None, images: Vec::new() }).unwrap();
         s2.append(
             1,
             Some(1),
@@ -423,6 +434,7 @@ mod tests {
                 EventKind::TurnStarted {
                     user_input: "第一轮任务".into(),
                     git_tree_hash: None,
+                    images: Vec::new(),
                 },
             )
             .unwrap();
@@ -446,6 +458,7 @@ mod tests {
                 EventKind::TurnStarted {
                     user_input: "第二轮任务".into(),
                     git_tree_hash: None,
+                    images: Vec::new(),
                 },
             )
             .unwrap();

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use gcode_protocol::{Message, Role, TokenUsage, ToolCall};
+use gcode_protocol::{ImageAttachment, Message, Role, TokenUsage, ToolCall, read_image_base64};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,7 +39,33 @@ impl OpenAiCompatibleProvider {
     }
 
     pub fn build_payload(&self, request: &ModelRequest) -> Value {
-        let messages: Vec<Value> = request.messages.iter().map(serialize_openai_message).collect();
+        let mut messages: Vec<Value> = Vec::with_capacity(request.messages.len());
+        let mut pending_tool_images: Vec<ImageAttachment> = Vec::new();
+        let flush_tool_images = |pending: &mut Vec<ImageAttachment>, out: &mut Vec<Value>| {
+            if pending.is_empty() {
+                return;
+            }
+            let imgs = std::mem::take(pending);
+            let content = build_openai_multimodal_content(
+                "以下是工具返回的图片附件，请结合前一条工具结果查看：",
+                &imgs,
+            );
+            out.push(json!({
+                "role": "user",
+                "content": content,
+            }));
+        };
+        for msg in &request.messages {
+            if msg.role != Role::Tool {
+                flush_tool_images(&mut pending_tool_images, &mut messages);
+            }
+            messages.push(serialize_openai_message(msg));
+            if msg.role == Role::Tool && !msg.images.is_empty() {
+                pending_tool_images.extend(msg.images.iter().cloned());
+            }
+        }
+        flush_tool_images(&mut pending_tool_images, &mut messages);
+
         let mut body = json!({
             "model": request.model_id,
             "messages": messages,
@@ -112,6 +138,38 @@ impl OpenAiCompatibleProvider {
     }
 }
 
+fn build_openai_multimodal_content(text: &str, images: &[ImageAttachment]) -> Value {
+    let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+    let mut notes = String::new();
+    for img in images {
+        match read_image_base64(&img.path, &img.mime_type) {
+            Ok((_b64, data_url)) => {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": data_url },
+                }));
+            }
+            Err(err) => {
+                notes.push_str(&format!("\n[图片不可用: {err}]"));
+            }
+        }
+    }
+    let full_text = if notes.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}{notes}")
+    };
+    if parts.is_empty() {
+        return Value::String(full_text);
+    }
+    let mut out = Vec::with_capacity(parts.len() + 1);
+    if !full_text.is_empty() {
+        out.push(json!({ "type": "text", "text": full_text }));
+    }
+    out.extend(parts);
+    Value::Array(out)
+}
+
 fn serialize_openai_message(msg: &Message) -> Value {
     let role = match msg.role {
         Role::System => "system",
@@ -120,9 +178,15 @@ fn serialize_openai_message(msg: &Message) -> Value {
         Role::Tool => "tool",
     };
 
+    let content_val = if msg.role == Role::User && !msg.images.is_empty() {
+        build_openai_multimodal_content(&msg.content, &msg.images)
+    } else {
+        Value::String(msg.content.clone())
+    };
+
     let mut obj = json!({
         "role": role,
-        "content": msg.content,
+        "content": content_val,
     });
 
     if let Some(reasoning) = &msg.reasoning_content {

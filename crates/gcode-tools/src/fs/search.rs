@@ -48,6 +48,7 @@ impl Tool for GrepTool {
                 return ToolOutput {
                     content: format!("参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -58,6 +59,7 @@ impl Tool for GrepTool {
                 return ToolOutput {
                     content: e,
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -68,6 +70,7 @@ impl Tool for GrepTool {
                 return ToolOutput {
                     content: format!("无效正则表达式: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -79,6 +82,7 @@ impl Tool for GrepTool {
                     return ToolOutput {
                         content: format!("无效 glob 模式: {e}"),
                         is_error: true,
+                        images: Vec::new(),
                     };
                 }
             },
@@ -126,14 +130,17 @@ impl Tool for GrepTool {
             Ok(hits) if hits.is_empty() => ToolOutput {
                 content: "未找到匹配内容。".to_string(),
                 is_error: false,
+                images: Vec::new(),
             },
             Ok(hits) => ToolOutput {
                 content: hits.join("\n"),
                 is_error: false,
+                images: Vec::new(),
             },
             Err(e) => ToolOutput {
                 content: format!("搜索任务异常: {e}"),
                 is_error: true,
+                images: Vec::new(),
             },
         }
     }
@@ -172,6 +179,7 @@ impl Tool for GlobTool {
                 return ToolOutput {
                     content: format!("参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -182,6 +190,7 @@ impl Tool for GlobTool {
                 return ToolOutput {
                     content: e,
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -192,6 +201,7 @@ impl Tool for GlobTool {
                 return ToolOutput {
                     content: format!("无效 glob 模式: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -225,14 +235,17 @@ impl Tool for GlobTool {
             Ok(files) if files.is_empty() => ToolOutput {
                 content: "未找到匹配文件。".to_string(),
                 is_error: false,
+                images: Vec::new(),
             },
             Ok(files) => ToolOutput {
                 content: files.join("\n"),
                 is_error: false,
+                images: Vec::new(),
             },
             Err(e) => ToolOutput {
                 content: format!("查找任务异常: {e}"),
                 is_error: true,
+                images: Vec::new(),
             },
         }
     }

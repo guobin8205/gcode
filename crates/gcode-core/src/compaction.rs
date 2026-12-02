@@ -307,6 +307,7 @@ mod tests {
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: Some(format!("c{i}")),
+                    images: Vec::new(),
                 })
                 .collect()
         };

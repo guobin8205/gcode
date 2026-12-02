@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::media::ImageAttachment;
 use crate::message::ToolCall;
 
 /// 记录单次推理 Step 的 Token 消耗与前缀缓存命中指标。
@@ -52,6 +53,8 @@ pub enum EventKind {
         user_input: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         git_tree_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     AssistantMessage {
         content: String,
@@ -69,6 +72,8 @@ pub enum EventKind {
         tool_name: String,
         output: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     TurnFinished {
         aborted: bool,

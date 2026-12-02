@@ -59,6 +59,7 @@ impl Tool for ListDirTool {
                 return ToolOutput {
                     content: format!("list_dir 参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -69,6 +70,7 @@ impl Tool for ListDirTool {
                 return ToolOutput {
                     content: e,
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -77,6 +79,7 @@ impl Tool for ListDirTool {
             return ToolOutput {
                 content: format!("目标路径不是目录: {}", parsed.path),
                 is_error: true,
+                images: Vec::new(),
             };
         }
 
@@ -124,6 +127,7 @@ impl Tool for ListDirTool {
             return ToolOutput {
                 content: format!("[{} | 空目录]", parsed.path),
                 is_error: false,
+                images: Vec::new(),
             };
         }
 
@@ -144,6 +148,7 @@ impl Tool for ListDirTool {
         ToolOutput {
             content: out.join("\n"),
             is_error: false,
+            images: Vec::new(),
         }
     }
 }

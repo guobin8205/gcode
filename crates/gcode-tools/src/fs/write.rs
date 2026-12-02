@@ -38,6 +38,7 @@ impl Tool for WriteFileTool {
                 return ToolOutput {
                     content: format!("参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -48,6 +49,7 @@ impl Tool for WriteFileTool {
                 return ToolOutput {
                     content: e,
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -58,6 +60,7 @@ impl Tool for WriteFileTool {
             return ToolOutput {
                 content: format!("创建父目录失败: {e}"),
                 is_error: true,
+                images: Vec::new(),
             };
         }
 
@@ -65,6 +68,7 @@ impl Tool for WriteFileTool {
             return ToolOutput {
                 content: format!("写入文件失败 {}: {e}", parsed.path),
                 is_error: true,
+                images: Vec::new(),
             };
         }
 
@@ -72,6 +76,7 @@ impl Tool for WriteFileTool {
         ToolOutput {
             content: format!("已写入 {}（共 {lines} 行）", parsed.path),
             is_error: false,
+            images: Vec::new(),
         }
     }
 }

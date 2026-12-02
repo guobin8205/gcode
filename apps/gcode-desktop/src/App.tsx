@@ -340,10 +340,14 @@ export default function App() {
     return disconnect;
   }, [refreshState, showToast]);
 
-  const handleSend = async (prompt: string, interrupt = false) => {
+  const handleSend = async (
+    prompt: string,
+    interrupt = false,
+    images?: import("./types").ImageAttachment[]
+  ) => {
     try {
       setState((prev) => (prev ? { ...prev, is_running: true } : prev));
-      await sendPrompt(prompt, interrupt);
+      await sendPrompt(prompt, interrupt, images);
     } catch (e) {
       showToast(`发送失败: ${String(e)}`);
     }
@@ -595,8 +599,8 @@ export default function App() {
           onSwitchReasoning={(effort) => {
             void switchReasoningEffort(effort).then(refreshState);
           }}
-          onSend={(p, interrupt) => {
-            void handleSend(p, interrupt);
+          onSend={(p, interrupt, images) => {
+            void handleSend(p, interrupt, images);
           }}
           onAbort={() => {
             void abortTurn();

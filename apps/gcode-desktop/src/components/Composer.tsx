@@ -10,8 +10,13 @@ import {
   Cpu,
   Brain,
   Shield,
+  ImagePlus,
+  X,
+  Loader2,
 } from "lucide-react";
+import { buildMediaUrl, uploadImageAttachment } from "../api";
 import type {
+  ImageAttachment,
   PendingApprovalDto,
   PendingQuestionDto,
   ProfileItemDto,
@@ -32,7 +37,7 @@ interface ComposerProps {
   onSwitchModel: (profile: string, modelId?: string) => void;
   onSwitchMode: (mode: string) => void;
   onSwitchReasoning: (effort: string) => void;
-  onSend: (prompt: string, interrupt?: boolean) => void;
+  onSend: (prompt: string, interrupt?: boolean, images?: ImageAttachment[]) => void;
   onAbort: () => void;
   onApprove: (callId: string, decision: "allow_once" | "allow_session" | "deny") => void;
   onAnswerQuestion: (callId: string, choice: string | null) => void;
@@ -76,9 +81,66 @@ export const Composer: React.FC<ComposerProps> = ({
   onAnswerQuestion,
 }) => {
   const [text, setText] = useState("");
+  const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([]);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<OpenPopover>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const readAndUploadImages = async (files: File[]) => {
+    const imgs = files.filter((f) => f.type.startsWith("image/"));
+    if (imgs.length === 0) return;
+    setUploadingImage(true);
+    try {
+      const uploaded: ImageAttachment[] = [];
+      for (const file of imgs) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("读取图片失败"));
+          reader.readAsDataURL(file);
+        });
+        const mime = file.type || "image/png";
+        const att = await uploadImageAttachment(dataUrl, mime);
+        uploaded.push(att);
+      }
+      if (uploaded.length > 0) {
+        setAttachedImages((prev) => [...prev, ...uploaded]);
+      }
+    } catch (err) {
+      console.error("uploadImageAttachment failed:", err);
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      void readAndUploadImages(files);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragOver(false);
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length > 0) {
+      void readAndUploadImages(files);
+    }
+  };
 
   useEffect(() => {
     if (!openMenu) return;
@@ -100,9 +162,10 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const handleSubmit = (interrupt = false) => {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    onSend(trimmed, interrupt);
+    if (!trimmed && attachedImages.length === 0) return;
+    onSend(trimmed, interrupt, attachedImages.length > 0 ? attachedImages : undefined);
     setText("");
+    setAttachedImages([]);
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
@@ -220,19 +283,79 @@ export const Composer: React.FC<ComposerProps> = ({
         )}
 
         {/* Codex 风格输入框 + 底部集成模型/思考深度/权限选择器 */}
-        <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2.5 transition focus-within:border-[var(--text-muted)]">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!dragOver) setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={handleDrop}
+          className={`rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition focus-within:border-[var(--text-muted)] ${
+            dragOver
+              ? "border-sky-400/70 ring-1 ring-sky-400/40"
+              : "border-[var(--border-strong)]"
+          }`}
+        >
+          {/* 已附带的截图缩略图（支持 Ctrl+V 贴图、拖拽或选图） */}
+          {(attachedImages.length > 0 || uploadingImage) && (
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              {attachedImages.map((img, idx) => (
+                <div
+                  key={`${img.path}-${idx}`}
+                  className="group relative h-14 w-14 overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                  title={img.path}
+                >
+                  <img
+                    src={buildMediaUrl(img.path)}
+                    alt="attached"
+                    className="h-full w-full object-cover"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttachedImages((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                    className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/75 text-white opacity-80 transition hover:opacity-100"
+                    title="移除图片"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              ))}
+              {uploadingImage && (
+                <div className="flex h-14 w-14 items-center justify-center rounded-lg border border-dashed border-[var(--border-strong)] text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                </div>
+              )}
+            </div>
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const files = Array.from(e.target.files || []);
+              if (files.length > 0) void readAndUploadImages(files);
+              e.target.value = "";
+            }}
+          />
+
           <textarea
             ref={textareaRef}
             rows={1}
             value={text}
             onChange={handleInput}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             placeholder={
               isRunning
                 ? "执行中… Enter 加入队列，Ctrl+Enter 立即打断"
                 : sendOnEnter
-                  ? "输入任务指令… (Enter 发送，Shift+Enter 换行)"
-                  : "输入任务指令… (Ctrl+Enter 发送，Enter 换行)"
+                  ? "输入任务指令… (Enter 发送，Shift+Enter 换行，Ctrl+V 可粘贴截图)"
+                  : "输入任务指令… (Ctrl+Enter 发送，Enter 换行，Ctrl+V 可粘贴截图)"
             }
             className="chat-user-text max-h-44 w-full resize-none bg-transparent py-1 text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none select-text"
           />
@@ -435,11 +558,21 @@ export const Composer: React.FC<ComposerProps> = ({
               )}
             </div>
 
-            {/* 右侧：打断 / 停止 / 发送按钮 */}
+            {/* 右侧：附带图片 / 打断 / 停止 / 发送按钮 */}
             <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploadingImage}
+                title="附带图片（也支持 Ctrl+V 粘贴截图或拖拽）"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                <ImagePlus className="h-4 w-4" />
+              </button>
+
               {isRunning && (
                 <>
-                  {text.trim() && (
+                  {(text.trim() || attachedImages.length > 0) && (
                     <button
                       onClick={() => handleSubmit(true)}
                       title="打断当前任务并立即执行"
@@ -462,7 +595,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               <button
                 onClick={() => handleSubmit(false)}
-                disabled={!text.trim()}
+                disabled={!text.trim() && attachedImages.length === 0}
                 className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] transition hover:opacity-90 disabled:bg-[var(--bg-hover)] disabled:text-[var(--text-muted)]"
                 title="发送"
               >

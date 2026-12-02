@@ -51,6 +51,7 @@ impl Tool for ReadFileTool {
                 return ToolOutput {
                     content: format!("参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -61,6 +62,7 @@ impl Tool for ReadFileTool {
                 return ToolOutput {
                     content: e,
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -71,6 +73,7 @@ impl Tool for ReadFileTool {
                 return ToolOutput {
                     content: format!("读取文件失败 {}: {e}", parsed.path),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -81,6 +84,7 @@ impl Tool for ReadFileTool {
             return ToolOutput {
                 content: format!("[{} | 空文件 (0 行)]", parsed.path),
                 is_error: false,
+                images: Vec::new(),
             };
         }
 
@@ -89,6 +93,7 @@ impl Tool for ReadFileTool {
             return ToolOutput {
                 content: format!("起始行 {start} 超出文件总行数 {total}"),
                 is_error: true,
+                images: Vec::new(),
             };
         }
 
@@ -100,6 +105,7 @@ impl Tool for ReadFileTool {
         ToolOutput {
             content: format!("[{} | 第 {start}-{end} 行 / 共 {total} 行]\n{body}", parsed.path),
             is_error: false,
+            images: Vec::new(),
         }
     }
 }

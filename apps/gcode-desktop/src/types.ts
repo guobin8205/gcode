@@ -10,6 +10,11 @@ export interface ToolCall {
   arguments: Record<string, unknown>;
 }
 
+export interface ImageAttachment {
+  path: string;
+  mime_type: string;
+}
+
 export type EventKind =
   | {
       type: "session_started";
@@ -21,6 +26,7 @@ export type EventKind =
       type: "turn_started";
       user_input: string;
       git_tree_hash?: string | null;
+      images?: ImageAttachment[];
     }
   | {
       type: "assistant_message";
@@ -35,6 +41,7 @@ export type EventKind =
       tool_name: string;
       output: string;
       is_error: boolean;
+      images?: ImageAttachment[];
     }
   | {
       type: "turn_finished";

@@ -56,6 +56,7 @@ impl Tool for SessionSearchTool {
                 return ToolOutput {
                     content: format!("session_search 参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -70,6 +71,7 @@ impl Tool for SessionSearchTool {
             return ToolOutput {
                 content: "query 不能为空。".to_string(),
                 is_error: true,
+                images: Vec::new(),
             };
         }
 
@@ -79,6 +81,7 @@ impl Tool for SessionSearchTool {
             return ToolOutput {
                 content: format!("未在历史会话与子代理记录中找到与 `{}` 匹配的内容。", parsed.query),
                 is_error: false,
+                images: Vec::new(),
             };
         }
 
@@ -102,6 +105,7 @@ impl Tool for SessionSearchTool {
         ToolOutput {
             content: lines.join("\n\n"),
             is_error: false,
+            images: Vec::new(),
         }
     }
 }

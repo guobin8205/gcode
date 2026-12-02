@@ -108,6 +108,7 @@ impl Tool for ShellTool {
                 return ToolOutput {
                     content: format!("参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -126,12 +127,14 @@ impl Tool for ShellTool {
                 return ToolOutput {
                     content: format!("命令启动失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
             Err(_) => {
                 return ToolOutput {
                     content: format!("命令执行超时（>{} 秒）并已终止。", timeout.as_secs()),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -161,6 +164,7 @@ impl Tool for ShellTool {
         ToolOutput {
             content: format!("[exit_code: {code}]\n{combined}"),
             is_error: !output.status.success(),
+            images: Vec::new(),
         }
     }
 }
@@ -194,6 +198,7 @@ async fn spawn_background_command(ctx: &ToolContext, command: &str) -> ToolOutpu
             return ToolOutput {
                 content: format!("后台命令启动失败: {e}"),
                 is_error: true,
+                images: Vec::new(),
             };
         }
     };
@@ -277,6 +282,7 @@ async fn spawn_background_command(ctx: &ToolContext, command: &str) -> ToolOutpu
     ToolOutput {
         content: format!("[{task_id} | {status_note}]\n命令: {command}\n初始输出:\n{preview}"),
         is_error: false,
+        images: Vec::new(),
     }
 }
 
@@ -320,6 +326,7 @@ impl Tool for BgTaskTool {
                 return ToolOutput {
                     content: format!("bg_task 参数解析失败: {e}"),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -330,6 +337,7 @@ impl Tool for BgTaskTool {
                 return ToolOutput {
                     content: "后台任务注册表锁定失败".to_string(),
                     is_error: true,
+                    images: Vec::new(),
                 };
             }
         };
@@ -340,6 +348,7 @@ impl Tool for BgTaskTool {
                     return ToolOutput {
                         content: "当前没有后台进程记录。".to_string(),
                         is_error: false,
+                        images: Vec::new(),
                     };
                 }
                 let mut lines = vec![format!("后台任务列表（共 {} 个）：", map.len())];
@@ -357,6 +366,7 @@ impl Tool for BgTaskTool {
                 ToolOutput {
                     content: lines.join("\n"),
                     is_error: false,
+                    images: Vec::new(),
                 }
             }
             "output" => {
@@ -364,12 +374,14 @@ impl Tool for BgTaskTool {
                     return ToolOutput {
                         content: "action=output 必须提供 task_id".to_string(),
                         is_error: true,
+                        images: Vec::new(),
                     };
                 };
                 let Some(entry) = map.get(tid) else {
                     return ToolOutput {
                         content: format!("未找到后台任务: {tid}"),
                         is_error: true,
+                        images: Vec::new(),
                     };
                 };
                 let state = match entry.exit_code.lock().ok().and_then(|g| *g) {
@@ -387,6 +399,7 @@ impl Tool for BgTaskTool {
                 ToolOutput {
                     content: format!("[{tid} | {state}]\n{body}"),
                     is_error: false,
+                    images: Vec::new(),
                 }
             }
             "kill" => {
@@ -394,12 +407,14 @@ impl Tool for BgTaskTool {
                     return ToolOutput {
                         content: "action=kill 必须提供 task_id".to_string(),
                         is_error: true,
+                        images: Vec::new(),
                     };
                 };
                 let Some(entry) = map.get_mut(tid) else {
                     return ToolOutput {
                         content: format!("未找到后台任务: {tid}"),
                         is_error: true,
+                        images: Vec::new(),
                     };
                 };
                 if let Some(tx) = entry.kill_tx.take() {
@@ -411,11 +426,13 @@ impl Tool for BgTaskTool {
                 ToolOutput {
                     content: format!("已终止后台任务 {tid}（{}）", entry.command),
                     is_error: false,
+                    images: Vec::new(),
                 }
             }
             other => ToolOutput {
                 content: format!("不支持的 bg_task action: {other}（支持 list / output / kill）"),
                 is_error: true,
+                images: Vec::new(),
             },
         }
     }
