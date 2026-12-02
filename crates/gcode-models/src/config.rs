@@ -256,6 +256,9 @@ pub struct GcodeConfig {
     /// 单个 Turn 最大推理步数上限（默认 40，大任务可在 config.toml 中调高）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps_per_turn: Option<usize>,
+    /// 可选：代码修改完成后的自动验证命令（如 `cargo check` / `npm run typecheck`），失败时自动回喂模型修复。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, TomlProfile>,
     /// 用户主动在界面中删除/隐藏的内置或 Claude 导入提供商（不破坏外部原文件）。
@@ -276,6 +279,9 @@ impl GcodeConfig {
         }
         if other.max_steps_per_turn.is_some() {
             self.max_steps_per_turn = other.max_steps_per_turn;
+        }
+        if other.verify_command.is_some() {
+            self.verify_command = other.verify_command;
         }
         for (k, v) in other.profiles {
             self.profiles.insert(k, v);

@@ -247,11 +247,7 @@ impl OpenAiStreamAccumulator {
             .into_values()
             .filter(|t| !t.name.is_empty())
             .map(|t| {
-                let arguments = if t.arguments_buf.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&t.arguments_buf).unwrap_or_else(|_| Value::String(t.arguments_buf))
-                };
+                let arguments = crate::json_repair::parse_tool_arguments(&t.arguments_buf);
                 StreamChunk::ToolCallCompleted(ToolCall {
                     id: t.id,
                     name: t.name,

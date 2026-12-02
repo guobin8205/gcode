@@ -25,6 +25,20 @@ pub struct SessionEvent {
     pub kind: EventKind,
 }
 
+/// 隐式反馈信号类型：用于分模型统计与后续轻反思 / `/reflect` 复盘。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackSignal {
+    Undo,
+    Rollback,
+    ApprovalDenied,
+    UserCorrection,
+    ToolErrorBurst,
+    DoomLoop,
+    Truncated,
+    VerifyFailed,
+}
+
 /// 核心领域事件；UI、对话上下文与统计指标均是对该事件流的投影。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,6 +60,9 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
         usage: TokenUsage,
+        /// 生成该消息的模型 ID（支持 `/model` 热切换后的分模型归因统计）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
     },
     ToolResult {
         call_id: String,
@@ -66,9 +83,15 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         restored_git_tree: Option<String>,
     },
-    /// 系统内部自动注入的纠偏/续写提示（Model-visible means logged：持久化写入事件流，投影为 User 消息，但不计入用户 Turn）。
+    /// 系统内部自动注入的纠偏/续写/验证提示（Model-visible means logged：持久化写入事件流，投影为 User 消息，但不计入用户 Turn）。
     SystemNudge {
         content: String,
+    },
+    /// 隐式反馈埋点事件（Undo/拒绝/纠正/熔断/截断/验证失败等），供 `/stats models` 与 `/reflect` 使用。
+    Feedback {
+        signal: FeedbackSignal,
+        model_id: String,
+        detail: String,
     },
     Error {
         message: String,

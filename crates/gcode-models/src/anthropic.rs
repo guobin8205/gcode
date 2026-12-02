@@ -238,11 +238,7 @@ impl AnthropicStreamAccumulator {
             "content_block_stop" => {
                 let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(tool) = self.active_tools.remove(&index) {
-                    let arguments = if tool.input_json.trim().is_empty() {
-                        json!({})
-                    } else {
-                        serde_json::from_str(&tool.input_json).unwrap_or_else(|_| Value::String(tool.input_json))
-                    };
+                    let arguments = crate::json_repair::parse_tool_arguments(&tool.input_json);
                     out.push(StreamChunk::ToolCallCompleted(ToolCall {
                         id: tool.id,
                         name: tool.name,

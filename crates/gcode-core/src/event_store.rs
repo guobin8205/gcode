@@ -66,12 +66,32 @@ impl EventStore {
     }
 
     pub fn append(&mut self, turn_id: u64, step_id: Option<u64>, kind: EventKind) -> Result<SessionEvent> {
+        self.append_with_ignorable(turn_id, step_id, kind, false)
+    }
+
+    /// 追加一条仅用于 UI 展示/本地指令反馈的事件（投影给 LLM 时自动忽略，不污染模型上下文与缓存）。
+    pub fn append_ignorable(
+        &mut self,
+        turn_id: u64,
+        step_id: Option<u64>,
+        kind: EventKind,
+    ) -> Result<SessionEvent> {
+        self.append_with_ignorable(turn_id, step_id, kind, true)
+    }
+
+    fn append_with_ignorable(
+        &mut self,
+        turn_id: u64,
+        step_id: Option<u64>,
+        kind: EventKind,
+        ignorable: bool,
+    ) -> Result<SessionEvent> {
         let event = SessionEvent {
             seq: self.next_seq,
             timestamp: Utc::now(),
             turn_id,
             step_id,
-            ignorable: false,
+            ignorable,
             kind,
         };
         self.next_seq += 1;
@@ -109,6 +129,7 @@ impl EventStore {
     pub fn active_turns(&self) -> Vec<(u64, String, bool)> {
         self.active_events()
             .into_iter()
+            .filter(|ev| !ev.ignorable)
             .filter_map(|ev| match ev.kind {
                 EventKind::TurnStarted {
                     user_input,
@@ -254,7 +275,7 @@ impl EventStore {
 
         let mut seen_assistant_with_tools = false;
         for ev in &active {
-            if ev.seq < min_seq {
+            if ev.seq < min_seq || ev.ignorable {
                 continue;
             }
             match &ev.kind {
@@ -342,6 +363,7 @@ mod tests {
                 reasoning_content: None,
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
+                model_id: None,
             },
         )
         .unwrap();
@@ -382,6 +404,7 @@ mod tests {
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
+                    model_id: None,
                 },
             )
             .unwrap();

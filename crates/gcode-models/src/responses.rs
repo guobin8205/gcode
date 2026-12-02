@@ -294,8 +294,7 @@ impl ResponsesSseStream {
                         .map(str::to_string)
                         .or_else(|| removed.map(|r| r.args_buf))
                         .unwrap_or_else(|| "{}".to_string());
-                    let arguments =
-                        serde_json::from_str::<Value>(&raw_args).unwrap_or_else(|_| json!({}));
+                    let arguments = crate::json_repair::parse_tool_arguments(&raw_args);
                     if !name.is_empty() {
                         self.pending.push(Ok(StreamChunk::ToolCallCompleted(ToolCall {
                             id: call_id,

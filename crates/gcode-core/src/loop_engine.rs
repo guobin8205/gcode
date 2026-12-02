@@ -8,7 +8,7 @@ use futures::StreamExt;
 use gcode_models::{
     ModelError, ModelProfile, ModelProvider, ModelRequest, ReasoningEffort, StreamChunk,
 };
-use gcode_protocol::{EventKind, Message, Role, ServerNotification, TokenUsage};
+use gcode_protocol::{EventKind, FeedbackSignal, Message, Role, ServerNotification, TokenUsage};
 use gcode_tools::{ToolContext, ToolRegistry, discover_skills, format_skills_prompt};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,12 @@ use crate::governance::{
 };
 use crate::hooks::{HookRunner, PreHookDecision};
 use crate::mcp::McpManager;
+use crate::memory::{
+    MemoryScope, QuickMemoryAction, add_memory_entry, compute_workspace_model_stats,
+    detect_user_correction, forget_memory_entries, format_memory_overview,
+    format_model_stats_report, load_model_memory, load_user_memory, load_workspace_memory,
+    parse_quick_memory_command,
+};
 use crate::snapshot::{capture_tree_snapshot, restore_tree_snapshot};
 use crate::subagent::SpawnAgentTool;
 
@@ -68,6 +74,8 @@ pub struct AgentRuntime {
     pub max_retries: usize,
     pub retry_base_ms: u64,
     pub max_steps_per_turn: usize,
+    /// 可选：代码修改完成后的自动验证命令（显式配置于 config.toml 时启用）。
+    pub verify_command: Option<String>,
     pub context_window: usize,
     pub micro_compact_threshold: usize,
     pub auto_compact_threshold: usize,
@@ -98,6 +106,10 @@ impl AgentRuntime {
             .context_window
             .filter(|&v| v >= 8_000)
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let verify_command = cfg
+            .verify_command
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             workspace_root,
             provider,
@@ -112,6 +124,7 @@ impl AgentRuntime {
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_ms: DEFAULT_RETRY_BASE_MS,
             max_steps_per_turn,
+            verify_command,
             context_window,
             micro_compact_threshold: DEFAULT_MICRO_COMPACT_THRESHOLD,
             auto_compact_threshold: DEFAULT_AUTO_COMPACT_THRESHOLD,
@@ -192,6 +205,72 @@ impl AgentRuntime {
             let mut guard = self.active_cancel.write().await;
             *guard = cancel.clone();
         }
+
+        // 零摩擦本地快捷指令拦截（`# ` / `#p ` / `/remember` / `/forget` / `/memory` / `/stats models`）：
+        // 不调用模型、不污染模型上下文（ignorable=true），同时在 UI 中以 Markdown 清晰回显结果。
+        if let Some(action) = parse_quick_memory_command(&user_input) {
+            let reply = match action {
+                QuickMemoryAction::Remember { scope, content } => {
+                    match add_memory_entry(scope, &self.workspace_root, &content) {
+                        Ok((id, path)) => {
+                            let label = match scope {
+                                MemoryScope::User => "全局个人画像 (`USER.md`)",
+                                MemoryScope::Project => "项目长期记忆 (`MEMORY.md`)",
+                            };
+                            format!(
+                                "已记住到 {label}（条目 `[{id}]`，将在下次新建会话时自动注入前缀）：\n> {content}\n\n文件路径：`{}`",
+                                path.display()
+                            )
+                        }
+                        Err(e) => format!("写入记忆失败：{e}"),
+                    }
+                }
+                QuickMemoryAction::Forget { query } => {
+                    match forget_memory_entries(&self.workspace_root, &query) {
+                        Ok(0) => format!("未在全局或项目记忆中找到包含 `{query}` 的条目。"),
+                        Ok(n) => format!("已删除 {n} 条匹配 `{query}` 的记忆条目（下次新建会话生效）。"),
+                        Err(e) => format!("删除记忆失败：{e}"),
+                    }
+                }
+                QuickMemoryAction::ShowMemory => format_memory_overview(&self.workspace_root),
+                QuickMemoryAction::ShowModelStats => {
+                    match compute_workspace_model_stats(&self.workspace_root) {
+                        Ok(stats) => format_model_stats_report(&stats),
+                        Err(e) => format!("统计分模型数据失败：{e}"),
+                    }
+                }
+            };
+            let ev1 = self.store.append_ignorable(
+                turn_id,
+                None,
+                EventKind::TurnStarted {
+                    user_input,
+                    git_tree_hash: None,
+                },
+            )?;
+            let _ = tx.send(ServerNotification::EventAppended { event: ev1 });
+            let ev2 = self.store.append_ignorable(
+                turn_id,
+                Some(1),
+                EventKind::AssistantMessage {
+                    content: reply,
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    model_id: None,
+                },
+            )?;
+            let _ = tx.send(ServerNotification::EventAppended { event: ev2 });
+            let ev3 = self.store.append_ignorable(
+                turn_id,
+                Some(1),
+                EventKind::TurnFinished { aborted: false },
+            )?;
+            let _ = tx.send(ServerNotification::EventAppended { event: ev3 });
+            return Ok(());
+        }
+        let is_correction = detect_user_correction(&user_input);
+        let correction_preview: String = user_input.chars().take(120).collect();
         let git_tree_hash = capture_tree_snapshot(&self.workspace_root).ok().flatten();
         let ev = self.store.append(
             turn_id,
@@ -203,12 +282,27 @@ impl AgentRuntime {
         )?;
         let _ = tx.send(ServerNotification::EventAppended { event: ev });
 
+        if is_correction {
+            let fb = self.store.append(
+                turn_id,
+                None,
+                EventKind::Feedback {
+                    signal: FeedbackSignal::UserCorrection,
+                    model_id: self.profile.model_id.clone(),
+                    detail: correction_preview,
+                },
+            )?;
+            let _ = tx.send(ServerNotification::EventAppended { event: fb });
+        }
+
         let tool_defs = self.tools.definitions();
         let has_tools = !tool_defs.is_empty();
         let mut step_id: u64 = 1;
         let mut last_auto_compact_tokens: usize = 0;
         let mut doom_detector = DoomLoopDetector::default();
         let mut truncation_continues: usize = 0;
+        let mut did_modify_files = false;
+        let mut verify_retries: usize = 0;
 
         loop {
             if cancel.is_cancelled() {
@@ -391,6 +485,7 @@ impl AgentRuntime {
                         reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
                         tool_calls: persisted_tool_calls.clone(),
                         usage,
+                        model_id: Some(self.profile.model_id.clone()),
                     },
                 )?;
                 let _ = tx.send(ServerNotification::EventAppended { event: ev });
@@ -408,6 +503,17 @@ impl AgentRuntime {
 
             if persisted_tool_calls.is_empty() {
                 if let Some(reason) = truncated_reason {
+                    let fb = self.store.append(
+                        turn_id,
+                        Some(step_id),
+                        EventKind::Feedback {
+                            signal: FeedbackSignal::Truncated,
+                            model_id: self.profile.model_id.clone(),
+                            detail: reason.clone(),
+                        },
+                    )?;
+                    let _ = tx.send(ServerNotification::EventAppended { event: fb });
+
                     if truncation_continues < MAX_TRUNCATION_CONTINUES {
                         truncation_continues += 1;
                         let _ = tx.send(ServerNotification::StatusMessage {
@@ -446,6 +552,50 @@ impl AgentRuntime {
                         },
                     )?;
                     let _ = tx.send(ServerNotification::EventAppended { event: err_ev });
+                } else if did_modify_files
+                    && verify_retries < 2
+                    && let Some(verify_cmd) = self.verify_command.clone()
+                {
+                    // 完成前自动验证门禁（显式配置 verify_command 时启用）：失败则把报错回喂给模型修复
+                    let _ = tx.send(ServerNotification::StatusMessage {
+                        message: format!("正在执行自动验证门禁：`{verify_cmd}` …"),
+                    });
+                    match run_verify_command(&self.workspace_root, &verify_cmd, &cancel).await {
+                        Ok(None) => {
+                            let _ = tx.send(ServerNotification::StatusMessage {
+                                message: format!("自动验证门禁通过：`{verify_cmd}`"),
+                            });
+                        }
+                        Ok(Some(err_output)) => {
+                            verify_retries += 1;
+                            let short_err: String = err_output.chars().take(240).collect();
+                            let fb = self.store.append(
+                                turn_id,
+                                Some(step_id),
+                                EventKind::Feedback {
+                                    signal: FeedbackSignal::VerifyFailed,
+                                    model_id: self.profile.model_id.clone(),
+                                    detail: format!("{verify_cmd}: {short_err}"),
+                                },
+                            )?;
+                            let _ = tx.send(ServerNotification::EventAppended { event: fb });
+                            let nudge = self.store.append(
+                                turn_id,
+                                Some(step_id),
+                                EventKind::SystemNudge {
+                                    content: format!(
+                                        "自动验证门禁 `{verify_cmd}` 未通过（第 {verify_retries}/2 次检查），请根据以下报错修复代码后再完成回复：\n```\n{err_output}\n```"
+                                    ),
+                                },
+                            )?;
+                            let _ = tx.send(ServerNotification::EventAppended { event: nudge });
+                            step_id += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            // 取消或执行器不可用时直接放行结束
+                        }
+                    }
                 }
                 let ev = self
                     .store
@@ -454,17 +604,64 @@ impl AgentRuntime {
                 break;
             }
 
-            // 执行本步全部工具并采集结果，再以“调用参数 + 结果哈希”判断死循环（避免误杀 bg_task 等正常轮询，同时覆盖 A/B 交替循环）
+            // 执行本步全部工具（纯只读批次并发执行，其余按顺序执行）
             let call_sig = tool_batch_signature(&persisted_tool_calls);
+            let can_run_parallel = persisted_tool_calls.len() > 1
+                && !cancel.is_cancelled()
+                && persisted_tool_calls.iter().all(|c| {
+                    is_parallel_readonly_tool(&c.name)
+                        && self.policy.evaluate_call(&c.name, &c.arguments)
+                            == PermissionDecision::Allow
+                });
+
             let mut executed: Vec<(gcode_protocol::ToolCall, String, bool)> =
                 Vec::with_capacity(persisted_tool_calls.len());
-            for call in persisted_tool_calls {
-                let (output, is_error) = if cancel.is_cancelled() {
-                    ("工具执行已被用户打断".to_string(), true)
-                } else {
-                    self.dispatch_tool(&call, &cancel, tx).await
-                };
-                executed.push((call, output, is_error));
+            let mut denied_calls: Vec<String> = Vec::new();
+
+            if can_run_parallel {
+                let runtime_ref: &AgentRuntime = &*self;
+                let futs = persisted_tool_calls.iter().map(|call| {
+                    let cancel = cancel.clone();
+                    let tx = tx.clone();
+                    async move { runtime_ref.dispatch_tool(call, &cancel, &tx).await }
+                });
+                let results = futures::future::join_all(futs).await;
+                for (call, (output, is_error, denied)) in
+                    persisted_tool_calls.into_iter().zip(results.into_iter())
+                {
+                    if denied {
+                        denied_calls.push(call.name.clone());
+                    }
+                    executed.push((call, output, is_error));
+                }
+            } else {
+                for call in persisted_tool_calls {
+                    let (output, is_error, denied) = if cancel.is_cancelled() {
+                        ("工具执行已被用户打断".to_string(), true, false)
+                    } else {
+                        self.dispatch_tool(&call, &cancel, tx).await
+                    };
+                    if denied {
+                        denied_calls.push(call.name.clone());
+                    }
+                    if !is_error && matches!(call.name.as_str(), "edit_file" | "write_file") {
+                        did_modify_files = true;
+                    }
+                    executed.push((call, output, is_error));
+                }
+            }
+
+            for denied_tool in denied_calls {
+                let fb = self.store.append(
+                    turn_id,
+                    Some(step_id),
+                    EventKind::Feedback {
+                        signal: FeedbackSignal::ApprovalDenied,
+                        model_id: self.profile.model_id.clone(),
+                        detail: denied_tool,
+                    },
+                )?;
+                let _ = tx.send(ServerNotification::EventAppended { event: fb });
             }
 
             let doom_state = if cancel.is_cancelled() {
@@ -496,6 +693,16 @@ impl AgentRuntime {
             }
 
             if let DoomLoopState::Abort(abort_msg) = doom_state {
+                let fb = self.store.append(
+                    turn_id,
+                    Some(step_id),
+                    EventKind::Feedback {
+                        signal: FeedbackSignal::DoomLoop,
+                        model_id: self.profile.model_id.clone(),
+                        detail: call_sig,
+                    },
+                )?;
+                let _ = tx.send(ServerNotification::EventAppended { event: fb });
                 let err_ev = self.store.append(
                     turn_id,
                     Some(step_id),
@@ -532,7 +739,7 @@ impl AgentRuntime {
         call: &gcode_protocol::ToolCall,
         cancel: &CancellationToken,
         tx: &mpsc::UnboundedSender<ServerNotification>,
-    ) -> (String, bool) {
+    ) -> (String, bool, bool) {
         match self.policy.evaluate_call(&call.name, &call.arguments) {
             PermissionDecision::Deny => {
                 if self.policy.mode() == crate::governance::PermissionMode::Plan {
@@ -542,14 +749,15 @@ impl AgentRuntime {
                             call.name
                         ),
                         true,
+                        false,
                     );
                 }
-                return (format!("权限策略拒绝执行工具 {}", call.name), true);
+                return (format!("权限策略拒绝执行工具 {}", call.name), true, false);
             }
             PermissionDecision::Ask => {
                 let summary = format_approval_summary(&self.workspace_root, &call.name, &call.arguments);
                 let outcome = tokio::select! {
-                    _ = cancel.cancelled() => return ("工具审批已被用户打断".to_string(), true),
+                    _ = cancel.cancelled() => return ("工具审批已被用户打断".to_string(), true, false),
                     res = self.approval.request_approval(&call.id, &call.name, &summary) => res,
                 };
                 match outcome {
@@ -558,7 +766,7 @@ impl AgentRuntime {
                         self.policy.allow_call_for_session(&call.name, &call.arguments);
                     }
                     ApprovalOutcome::Deny => {
-                        return (format!("用户拒绝执行工具 {}", call.name), true);
+                        return (format!("用户拒绝执行工具 {}", call.name), true, true);
                     }
                 }
             }
@@ -566,7 +774,7 @@ impl AgentRuntime {
         }
 
         let Some(tool) = self.tools.get(&call.name) else {
-            return (format!("未注册的工具: {}", call.name), true);
+            return (format!("未注册的工具: {}", call.name), true, false);
         };
 
         // 生命周期钩子：PreToolUse（支持外部脚本确定性拦截）
@@ -575,7 +783,7 @@ impl AgentRuntime {
             .run_pre_tool_use(&self.workspace_root, &call.name, &call.arguments)
             .await
         {
-            return (reason, true);
+            return (reason, true, false);
         }
 
         let ctx = ToolContext {
@@ -614,7 +822,7 @@ impl AgentRuntime {
         // 工具输出过长时自动落盘至 `.gcode/outputs/<call_id>.log`，保留首尾摘要与文件路径指针（Overflow-to-File）
         let content = spool_large_tool_output(&self.workspace_root, &call.id, content);
 
-        (content, is_error)
+        (content, is_error, false)
     }
 
     /// 撤销最后一个活跃 Turn：同步回滚对话记忆与磁盘工作区快照。
@@ -653,6 +861,18 @@ impl AgentRuntime {
             },
         )?;
         let _ = tx.send(ServerNotification::EventAppended { event: ev });
+        // 写入 Undo 反馈埋点（仅记录用于分模型统计与离线复盘，不影响事件投影）
+        if let Ok(fb) = self.store.append(
+            target_turn_id,
+            None,
+            EventKind::Feedback {
+                signal: FeedbackSignal::Undo,
+                model_id: self.profile.model_id.clone(),
+                detail: format!("rollback_to_turn:{target_turn_id}"),
+            },
+        ) {
+            let _ = tx.send(ServerNotification::EventAppended { event: fb });
+        }
         let _ = tx.send(ServerNotification::SessionRebuilt {
             events: self.store.active_events(),
         });
@@ -856,12 +1076,74 @@ impl AgentRuntime {
     }
 
     fn build_system_prompt(&self) -> String {
-        if self.profile.system_nudge.is_empty() {
-            self.system_prompt.clone()
-        } else {
-            format!("{}\n\n{}", self.system_prompt, self.profile.system_nudge)
+        let mut out = self.system_prompt.clone();
+        if let Some(model_notes) = load_model_memory(self.profile.family) {
+            out.push_str(&format!("\n\n## 当前模型经验提示\n{model_notes}"));
         }
+        if !self.profile.system_nudge.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(self.profile.system_nudge);
+        }
+        out
     }
+}
+
+/// 判断工具是否属于纯只读、可安全并发执行的查询工具。
+fn is_parallel_readonly_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "grep" | "glob" | "list_dir" | "web_fetch" | "web_search"
+    )
+}
+
+/// 运行 `config.toml` 配置的完成前自动验证门禁命令：
+/// - `Ok(None)`：退出码为 0，验证通过；
+/// - `Ok(Some(output))`：退出码非 0，返回截断后的标准输出/错误以便回喂模型修复；
+/// - `Err(())`：命令被用户取消或无法启动。
+async fn run_verify_command(
+    workspace_root: &Path,
+    command: &str,
+    cancel: &CancellationToken,
+) -> std::result::Result<Option<String>, ()> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(workspace_root);
+
+    let output = tokio::select! {
+        _ = cancel.cancelled() => return Err(()),
+        res = tokio::time::timeout(Duration::from_secs(90), cmd.output()) => {
+            match res {
+                Ok(Ok(out)) => out,
+                _ => return Err(()),
+            }
+        }
+    };
+
+    if output.status.success() {
+        return Ok(None);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}").trim().to_string();
+    let snippet: String = combined.chars().take(3_000).collect();
+    Ok(Some(if snippet.is_empty() {
+        format!("命令退出码 {:?}", output.status.code())
+    } else {
+        snippet
+    }))
 }
 
 /// 为单步内的一组工具调用生成确定性签名，用于检测连续重复调用（Doom-loop）。
@@ -1147,6 +1429,10 @@ pub fn build_default_system_prompt(workspace_root: &Path) -> String {
          5. 保持回答简洁直接，默认使用中文与用户交流。"
     );
 
+    if let Some(user_mem) = load_user_memory() {
+        prompt.push_str(&format!("\n\n## 用户个人画像 (~/.gcode/USER.md)\n{user_mem}"));
+    }
+
     for rule_file in ["GCODE.md", "AGENTS.md"] {
         let path = workspace_root.join(rule_file);
         if let Ok(content) = std::fs::read_to_string(&path)
@@ -1156,11 +1442,8 @@ pub fn build_default_system_prompt(workspace_root: &Path) -> String {
         }
     }
 
-    let memory_path = workspace_root.join(".gcode").join("MEMORY.md");
-    if let Ok(content) = std::fs::read_to_string(&memory_path)
-        && !content.trim().is_empty()
-    {
-        prompt.push_str(&format!("\n\n## 项目长期记忆 (.gcode/MEMORY.md)\n{content}"));
+    if let Some(mem) = load_workspace_memory(workspace_root) {
+        prompt.push_str(&format!("\n\n## 项目长期记忆 (.gcode/MEMORY.md)\n{mem}"));
     }
 
     let skills = discover_skills(workspace_root);
@@ -1349,6 +1632,7 @@ mod tests {
                         reasoning_content: None,
                         tool_calls: Vec::new(),
                         usage: TokenUsage::default(),
+                        model_id: None,
                     },
                 )
                 .unwrap();

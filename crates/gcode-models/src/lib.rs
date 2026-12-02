@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod anthropic;
 pub mod config;
+pub mod json_repair;
 pub mod openai;
 pub mod provider;
 pub mod responses;

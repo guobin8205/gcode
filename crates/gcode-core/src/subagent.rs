@@ -188,10 +188,12 @@ impl Tool for SpawnAgentTool {
         };
 
         let seq = SUBAGENT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let log_path = std::env::temp_dir().join(format!(
-            "gcode_subagent_{}_{seq}.jsonl",
-            std::process::id()
-        ));
+        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let log_path = ctx
+            .workspace_root
+            .join(".gcode")
+            .join("subagents")
+            .join(format!("sub_{ts}_{}_{seq}.jsonl", std::process::id()));
         let store = match EventStore::open_or_create(&log_path) {
             Ok(s) => s,
             Err(e) => {
@@ -261,15 +263,16 @@ impl Tool for SpawnAgentTool {
             String::new()
         };
 
-        let _ = fs::remove_file(&log_path);
+        // 保留子代理事件日志于 `.gcode/subagents/`，便于事后审计与 `/reflect` 复盘
+        let log_note = format!("\n\n[子代理轨迹已存档: {}]", log_path.display());
 
         match run_res {
             Ok(()) => ToolOutput {
-                content: format!("[子代理汇报]\n{final_reply}{worktree_note}"),
+                content: format!("[子代理汇报]\n{final_reply}{worktree_note}{log_note}"),
                 is_error: false,
             },
             Err(e) => ToolOutput {
-                content: format!("子代理执行出错: {e}\n已收集部分结论: {final_reply}"),
+                content: format!("子代理执行出错: {e}\n已收集部分结论: {final_reply}{log_note}"),
                 is_error: true,
             },
         }
