@@ -55,8 +55,13 @@ const DEFAULT_MAX_RETRIES: usize = 4;
 const DEFAULT_RETRY_BASE_MS: u64 = 2_000;
 /// 单次退避等待上限（秒），避免异常大的 `Retry-After` 无限阻塞。
 const MAX_RETRY_DELAY_SECS: u64 = 60;
-/// 单个 Turn 默认最大推理步数，防止弱模型陷入无限工具循环。
-pub const DEFAULT_MAX_STEPS_PER_TURN: usize = 40;
+/// 单个 Turn 默认最大推理步数：`0` 表示默认不设硬上限（改由软收敛提醒与精确死循环熔断兜底）；
+/// 若用户在 `config.toml` 中显式配置了大于 0 的 `max_steps_per_turn`，则按该硬上限执行。
+pub const DEFAULT_MAX_STEPS_PER_TURN: usize = 0;
+/// 软收敛节奏提醒步数间隔（第 30、60、90... 步注入温和收敛提示，不中断正常长任务）。
+const SOFT_CONVERGENCE_INTERVAL: u64 = 30;
+/// 反复覆写同一临时文件的节奏提醒阈值（连续 5 次写同一路径时提醒合并探测脚本）。
+const REPEATED_WRITE_NUDGE_THRESHOLD: usize = 5;
 /// 连续重复调用相同工具与参数的告警阈值（注入确定性纠偏提示）。
 const DOOM_LOOP_WARN_THRESHOLD: usize = 3;
 /// 连续重复调用相同工具与参数的熔断阈值（强制终止本轮）。
@@ -386,6 +391,8 @@ impl AgentRuntime {
         let mut did_modify_files = false;
         let mut verify_retries: usize = 0;
         let mut consecutive_tool_errors: usize = 0;
+        let mut last_written_path: Option<String> = None;
+        let mut repeated_write_count: usize = 0;
 
         loop {
             if cancel.is_cancelled() {
@@ -396,13 +403,13 @@ impl AgentRuntime {
                 break;
             }
 
-            if step_id > self.max_steps_per_turn as u64 {
+            if self.max_steps_per_turn > 0 && step_id > self.max_steps_per_turn as u64 {
                 let err_ev = self.store.append(
                     turn_id,
                     Some(step_id),
                     EventKind::Error {
                         message: format!(
-                            "当前轮次已达到最大推理步数上限（{} 步），已安全终止以防止无限循环。如需继续，请拆分任务或发送“继续”。",
+                            "当前轮次已达到你在 config.toml 中配置的最大推理步数上限（{} 步），已安全终止。如需继续，请发送“继续”。",
                             self.max_steps_per_turn
                         ),
                     },
@@ -415,6 +422,27 @@ impl AgentRuntime {
                 )?;
                 let _ = tx.send(ServerNotification::EventAppended { event: ev });
                 break;
+            }
+
+            // 软收敛节奏提醒：每满 30 步注入温和提示，引导合并零碎探测并尽快收尾，但不强行掐断长任务
+            if step_id > 1 && (step_id - 1) % SOFT_CONVERGENCE_INTERVAL == 0 {
+                let completed_steps = step_id - 1;
+                let _ = tx.send(ServerNotification::StatusMessage {
+                    message: format!("本轮已执行 {completed_steps} 步，已向模型发送软收敛提醒…"),
+                });
+                let nudge = self.store.append(
+                    turn_id,
+                    Some(step_id),
+                    EventKind::SystemNudge {
+                        content: format!(
+                            "【节奏提醒】本轮已执行 {completed_steps} 步。请审视当前进展：\n\
+                             1. 尽量将零碎的试探性操作合并为一次完整脚本或批量只读调用，减少无谓往返；\n\
+                             2. 若核心目标已接近完成，请优先完成关键落盘、清理临时探测文件并汇总结果；\n\
+                             3. 若遇到外部环境阻塞无法继续，请直接向用户说明阻塞点与备选方案。"
+                        ),
+                    },
+                )?;
+                let _ = tx.send(ServerNotification::EventAppended { event: nudge });
             }
 
             // 第一步：先按模型规范清洗旧思考链，并在超阈值时执行无损 Micro-Compaction 折叠早期大工具输出
@@ -797,6 +825,28 @@ impl AgentRuntime {
                     }
                 } else {
                     consecutive_tool_errors = 0;
+                }
+            }
+
+            // 反复覆写同一文件（如不断重写 .tmp_probe.py 探测）时，给予温和的软收敛纠偏提示
+            if !cancel.is_cancelled() {
+                for (call, output, is_err) in executed.iter_mut() {
+                    if !*is_err && call.name == "write_file" {
+                        if let Some(p) = call.arguments.get("path").and_then(|v| v.as_str()) {
+                            if last_written_path.as_deref() == Some(p) {
+                                repeated_write_count += 1;
+                                if repeated_write_count == REPEATED_WRITE_NUDGE_THRESHOLD {
+                                    output.push_str(&format!(
+                                        "\n\n[节奏建议：你已连续 {repeated_write_count} 次覆写 `{p}`。建议把剩余探测逻辑一次性写全再运行，避免单步微调浪费轮次；任务结束前记得清理临时文件。]"
+                                    ));
+                                    repeated_write_count = 0;
+                                }
+                            } else {
+                                last_written_path = Some(p.to_string());
+                                repeated_write_count = 1;
+                            }
+                        }
+                    }
                 }
             }
 
