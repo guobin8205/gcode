@@ -244,6 +244,57 @@ impl TomlProfile {
     }
 }
 
+/// 多模型角色路由配置（`[roles]`）：让主执行、规划/复盘、轻量压缩反思与子代理调研各用最合适的模型。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelRolesConfig {
+    /// 日常主执行（工具调用）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
+    /// 复杂规划、`/reflect`、`/memory tidy`、`/learn`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner: Option<String>,
+    /// 上下文压缩、Turn 结束轻反思、摘要生成
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cheap: Option<String>,
+    /// 子代理调研、超长文件/日志分析
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader: Option<String>,
+}
+
+impl ModelRolesConfig {
+    pub fn is_empty(&self) -> bool {
+        self.main.is_none()
+            && self.planner.is_none()
+            && self.cheap.is_none()
+            && self.reader.is_none()
+    }
+
+    pub fn merge_from(&mut self, other: ModelRolesConfig) {
+        if other.main.is_some() {
+            self.main = other.main;
+        }
+        if other.planner.is_some() {
+            self.planner = other.planner;
+        }
+        if other.cheap.is_some() {
+            self.cheap = other.cheap;
+        }
+        if other.reader.is_some() {
+            self.reader = other.reader;
+        }
+    }
+
+    pub fn get(&self, role: &str) -> Option<&str> {
+        match role {
+            "main" => self.main.as_deref(),
+            "planner" => self.planner.as_deref(),
+            "cheap" => self.cheap.as_deref(),
+            "reader" => self.reader.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 /// `gcode` 独立配置文件结构（支持 `~/.gcode/config.toml` 全局 + `<workspace>/.gcode/config.toml` 项目级覆盖）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GcodeConfig {
@@ -259,6 +310,9 @@ pub struct GcodeConfig {
     /// 可选：代码修改完成后的自动验证命令（如 `cargo check` / `npm run typecheck`），失败时自动回喂模型修复。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_command: Option<String>,
+    /// 可选：多模型角色路由配置（`[roles]`）。
+    #[serde(default, skip_serializing_if = "ModelRolesConfig::is_empty")]
+    pub roles: ModelRolesConfig,
     #[serde(default)]
     pub profiles: BTreeMap<String, TomlProfile>,
     /// 用户主动在界面中删除/隐藏的内置或 Claude 导入提供商（不破坏外部原文件）。
@@ -283,6 +337,7 @@ impl GcodeConfig {
         if other.verify_command.is_some() {
             self.verify_command = other.verify_command;
         }
+        self.roles.merge_from(other.roles);
         for (k, v) in other.profiles {
             self.profiles.insert(k, v);
         }
@@ -441,6 +496,21 @@ pub fn resolve_provider_model(
         cfg.family = infer_model_family(&cfg.model_id, &cfg.base_url);
     }
     Ok(cfg)
+}
+
+/// 按 `[roles]` 角色名（`main` / `planner` / `cheap` / `reader`）解析对应的模型配置。
+/// 支持 `"profile"` 或 `"profile/model_id"` 两种写法；未配置或解析失败时返回 `None`（由调用方回退主模型）。
+pub fn resolve_role_profile(workspace_root: &Path, role: &str) -> Option<ProviderConfig> {
+    let cfg = load_gcode_config(workspace_root);
+    let raw = cfg.roles.get(role)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((provider, model)) = raw.split_once('/') {
+        resolve_provider_model(workspace_root, provider.trim(), Some(model.trim())).ok()
+    } else {
+        resolve_profile(workspace_root, raw).ok()
+    }
 }
 
 /// 加载并合并 `~/.gcode/config.toml`（全局）与 `<workspace>/.gcode/config.toml`（项目级覆盖）。

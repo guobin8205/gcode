@@ -261,7 +261,15 @@ impl PermissionPolicy {
         }
         let is_readonly = matches!(
             tool_name,
-            "read_file" | "grep" | "glob" | "list_dir" | "web_fetch" | "web_search" | "todo" | "ask_user"
+            "read_file"
+                | "grep"
+                | "glob"
+                | "list_dir"
+                | "session_search"
+                | "web_fetch"
+                | "web_search"
+                | "todo"
+                | "ask_user"
         );
         if mode == PermissionMode::Plan {
             return if is_readonly {

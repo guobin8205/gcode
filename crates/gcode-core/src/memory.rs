@@ -15,15 +15,34 @@ pub enum MemoryScope {
     User,
     /// 当前项目记忆 `<workspace>/.gcode/MEMORY.md`
     Project,
+    /// 当前模型家族经验 `~/.gcode/models/<family>.md`
+    Model(ModelFamily),
 }
 
-/// 快捷记忆指令解析结果（不发送给模型，直接由 Harness 确定性处理）。
+/// 快捷记忆与自迭代指令解析结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickMemoryAction {
     Remember { scope: MemoryScope, content: String },
     Forget { query: String },
     ShowMemory,
+    ReviewInbox,
+    AcceptInbox { target: String },
+    DropInbox { target: String },
+    TidyMemory,
+    LearnSkill { name: String },
+    Reflect,
+    ReflectReject { reason: String },
     ShowModelStats,
+}
+
+/// 后台轻反思 / `/reflect` 产出的待确认候选记忆条目（落盘于 `.gcode/memory_inbox.md`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryInboxItem {
+    pub id: String,
+    pub scope: String,
+    pub text: String,
+    pub hits: usize,
+    pub date: String,
 }
 
 /// 分模型运行表现统计（供 `/stats models` 展示）。
@@ -132,6 +151,8 @@ pub fn add_memory_entry(
         MemoryScope::User => global_user_memory_path()
             .ok_or_else(|| anyhow::anyhow!("无法定位用户主目录，写入 USER.md 失败"))?,
         MemoryScope::Project => workspace_memory_path(workspace_root),
+        MemoryScope::Model(family) => global_model_memory_path(family)
+            .ok_or_else(|| anyhow::anyhow!("无法定位用户主目录，写入模型经验失败"))?,
     };
 
     if let Some(parent) = path.parent() {
@@ -144,6 +165,7 @@ pub fn add_memory_entry(
         let title = match scope {
             MemoryScope::User => "# gcode 个人画像与偏好 (USER.md)\n",
             MemoryScope::Project => "# gcode 项目长期记忆 (MEMORY.md)\n",
+            MemoryScope::Model(_) => "# gcode 分模型经验提示\n",
         };
         writeln!(file, "{title}")?;
     }
@@ -245,10 +267,283 @@ pub fn parse_quick_memory_command(input: &str) -> Option<QuickMemoryAction> {
     if trimmed == "/memory" {
         return Some(QuickMemoryAction::ShowMemory);
     }
+    if trimmed == "/memory review" {
+        return Some(QuickMemoryAction::ReviewInbox);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/memory accept") {
+        let target = rest.trim();
+        let target = if target.is_empty() { "all" } else { target };
+        return Some(QuickMemoryAction::AcceptInbox {
+            target: target.to_string(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("/memory drop") {
+        let target = rest.trim();
+        if !target.is_empty() {
+            return Some(QuickMemoryAction::DropInbox {
+                target: target.to_string(),
+            });
+        }
+    }
+    if trimmed == "/memory tidy" {
+        return Some(QuickMemoryAction::TidyMemory);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/learn") {
+        let name = rest.trim();
+        let name = if name.is_empty() {
+            "learned-workflow"
+        } else {
+            name
+        };
+        return Some(QuickMemoryAction::LearnSkill {
+            name: name.to_string(),
+        });
+    }
+    if trimmed == "/reflect" {
+        return Some(QuickMemoryAction::Reflect);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/reflect reject") {
+        let reason = rest.trim();
+        if !reason.is_empty() {
+            return Some(QuickMemoryAction::ReflectReject {
+                reason: reason.to_string(),
+            });
+        }
+    }
     if trimmed == "/stats models" {
         return Some(QuickMemoryAction::ShowModelStats);
     }
     None
+}
+
+/// 返回候选记忆收件箱路径 `<workspace>/.gcode/memory_inbox.md`。
+pub fn memory_inbox_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".gcode").join("memory_inbox.md")
+}
+
+/// 返回 `/reflect` 拒绝记录路径 `<workspace>/.gcode/reflect_rejected.md`（防止重复提议）。
+pub fn reflect_rejected_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".gcode").join("reflect_rejected.md")
+}
+
+/// 读取候选记忆收件箱中的全部待审核条目。
+pub fn load_memory_inbox(workspace_root: &Path) -> Vec<MemoryInboxItem> {
+    let path = memory_inbox_path(workspace_root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        // 格式：- [in-xxxx] [scope] 内容 (hits: 1, 2026-12-02)
+        let Some(rest) = trimmed.strip_prefix("- [") else {
+            continue;
+        };
+        let Some((id, after_id)) = rest.split_once("] [") else {
+            continue;
+        };
+        let Some((scope, after_scope)) = after_id.split_once("] ") else {
+            continue;
+        };
+        let (text, hits, date) = if let Some((body, meta)) = after_scope.rsplit_once(" (hits: ") {
+            let meta = meta.trim_end_matches(')');
+            let mut parts = meta.split(',');
+            let hits = parts
+                .next()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(1);
+            let date = parts.next().map(|s| s.trim().to_string()).unwrap_or_default();
+            (body.trim().to_string(), hits, date)
+        } else {
+            (after_scope.trim().to_string(), 1, String::new())
+        };
+        if !text.is_empty() {
+            items.push(MemoryInboxItem {
+                id: id.to_string(),
+                scope: scope.to_string(),
+                text,
+                hits,
+                date,
+            });
+        }
+    }
+    items
+}
+
+fn save_memory_inbox(workspace_root: &Path, items: &[MemoryInboxItem]) -> Result<()> {
+    let path = memory_inbox_path(workspace_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = String::from("# gcode 候选记忆收件箱 (memory_inbox.md)\n\n");
+    for item in items {
+        out.push_str(&format!(
+            "- [{}] [{}] {} (hits: {}, {})\n",
+            item.id, item.scope, item.text, item.hits, item.date
+        ));
+    }
+    fs::write(&path, out)?;
+    Ok(())
+}
+
+/// 向候选收件箱写入一条候选记忆（若已有相同文本则累加 `hits` 去重）。
+pub fn push_memory_inbox(
+    workspace_root: &Path,
+    scope: &str,
+    text: &str,
+) -> Result<MemoryInboxItem> {
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        anyhow::bail!("候选记忆不能为空");
+    }
+    let norm_scope = match scope.trim().to_lowercase().as_str() {
+        "user" | "global" => "user",
+        "model" | "glm" | "deepseek" | "kimi" | "openai" | "anthropic" => scope.trim(),
+        _ => "project",
+    };
+
+    let mut items = load_memory_inbox(workspace_root);
+    let lower = cleaned.to_lowercase();
+    if let Some(existing) = items
+        .iter_mut()
+        .find(|i| i.scope == norm_scope && i.text.to_lowercase() == lower)
+    {
+        existing.hits += 1;
+        let cloned = existing.clone();
+        save_memory_inbox(workspace_root, &items)?;
+        return Ok(cloned);
+    }
+
+    let id = make_entry_id(cleaned).replacen("m-", "in-", 1);
+    let item = MemoryInboxItem {
+        id,
+        scope: norm_scope.to_string(),
+        text: cleaned.to_string(),
+        hits: 1,
+        date: Utc::now().format("%Y-%m-%d").to_string(),
+    };
+    items.push(item.clone());
+    save_memory_inbox(workspace_root, &items)?;
+    Ok(item)
+}
+
+/// 将候选收件箱中的指定 ID（或 `all`）转正写入对应长期记忆文件，返回转正条数。
+pub fn accept_memory_inbox(
+    workspace_root: &Path,
+    target: &str,
+    current_family: ModelFamily,
+) -> Result<usize> {
+    let items = load_memory_inbox(workspace_root);
+    let accept_all = target.eq_ignore_ascii_case("all");
+    let mut kept = Vec::new();
+    let mut accepted = 0usize;
+
+    for item in items {
+        if accept_all || item.id.eq_ignore_ascii_case(target) {
+            let scope = match item.scope.as_str() {
+                "user" => MemoryScope::User,
+                "model" => MemoryScope::Model(current_family),
+                "glm" => MemoryScope::Model(ModelFamily::Glm),
+                "deepseek" => MemoryScope::Model(ModelFamily::DeepSeek),
+                "kimi" => MemoryScope::Model(ModelFamily::Kimi),
+                "openai" => MemoryScope::Model(ModelFamily::OpenAi),
+                "anthropic" => MemoryScope::Model(ModelFamily::Anthropic),
+                _ => MemoryScope::Project,
+            };
+            add_memory_entry(scope, workspace_root, &item.text)?;
+            accepted += 1;
+        } else {
+            kept.push(item);
+        }
+    }
+
+    save_memory_inbox(workspace_root, &kept)?;
+    Ok(accepted)
+}
+
+/// 丢弃候选收件箱中的指定 ID（或 `all`），返回丢弃条数。
+pub fn drop_memory_inbox(workspace_root: &Path, target: &str) -> Result<usize> {
+    let items = load_memory_inbox(workspace_root);
+    let drop_all = target.eq_ignore_ascii_case("all");
+    let before = items.len();
+    let kept: Vec<_> = items
+        .into_iter()
+        .filter(|i| !(drop_all || i.id.eq_ignore_ascii_case(target)))
+        .collect();
+    let dropped = before.saturating_sub(kept.len());
+    save_memory_inbox(workspace_root, &kept)?;
+    Ok(dropped)
+}
+
+/// 格式化展示候选记忆收件箱列表。
+pub fn format_memory_inbox(workspace_root: &Path) -> String {
+    let items = load_memory_inbox(workspace_root);
+    if items.is_empty() {
+        return "候选记忆收件箱为空。当复杂任务完成或触发 `/reflect` 时，新提炼的经验会进入这里等待确认。".to_string();
+    }
+    let mut lines = vec![
+        format!("### 待确认候选记忆（共 {} 条）", items.len()),
+        "使用 `/memory accept <id>`（或 `/memory accept all`）采纳转正；`/memory drop <id>`（或 `all`）丢弃。".to_string(),
+        String::new(),
+    ];
+    for item in items {
+        lines.push(format!(
+            "- `[{}]` **{}** — {} *(出现 {} 次, {})*",
+            item.id, item.scope, item.text, item.hits, item.date
+        ));
+    }
+    lines.join("\n")
+}
+
+/// 记录被用户拒绝的 `/reflect` 提案原因，避免后续离线复盘重复提议。
+pub fn record_reflect_rejection(workspace_root: &Path, reason: &str) -> Result<PathBuf> {
+    let path = reflect_rejected_path(workspace_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let date = Utc::now().format("%Y-%m-%d");
+    writeln!(file, "- ({date}) {}", reason.trim())?;
+    Ok(path)
+}
+
+/// 收集当前工作区最近 N 个会话中的 `Feedback` 隐式信号摘要（供 `/reflect` 离线复盘使用）。
+pub fn collect_recent_feedback_summary(workspace_root: &Path, max_sessions: usize) -> String {
+    let dir = workspace_root.join(".gcode").join("sessions");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return String::new();
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .collect();
+    files.sort();
+    files.reverse();
+
+    let mut lines = Vec::new();
+    for path in files.into_iter().take(max_sessions) {
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let Ok(ev) = serde_json::from_str::<SessionEvent>(&line) else {
+                continue;
+            };
+            if let EventKind::Feedback {
+                signal,
+                model_id,
+                detail,
+            } = ev.kind
+            {
+                lines.push(format!("- [{signal:?}] ({model_id}) {detail}"));
+                if lines.len() >= 40 {
+                    return lines.join("\n");
+                }
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 /// 规则判断用户输入是否属于纠正/反驳模型行为（用于隐式 `FeedbackSignal::UserCorrection` 埋点）。
@@ -506,6 +801,27 @@ mod tests {
         assert_eq!(removed, 1);
         let after = fs::read_to_string(&path).unwrap();
         assert!(!after.contains("编译用 cargo check"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_inbox_deduplicates_and_promotes_on_accept() {
+        let dir = std::env::temp_dir().join(format!("gcode_inbox_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let i1 = push_memory_inbox(&dir, "project", "桌面端需单独编译").unwrap();
+        assert_eq!(i1.hits, 1);
+        let i2 = push_memory_inbox(&dir, "project", "桌面端需单独编译").unwrap();
+        assert_eq!(i2.hits, 2);
+        assert_eq!(load_memory_inbox(&dir).len(), 1);
+
+        let accepted = accept_memory_inbox(&dir, &i1.id, ModelFamily::DeepSeek).unwrap();
+        assert_eq!(accepted, 1);
+        assert!(load_memory_inbox(&dir).is_empty());
+        let mem = load_workspace_memory(&dir).unwrap();
+        assert!(mem.contains("桌面端需单独编译"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -9,7 +9,10 @@ use gcode_models::{
     ModelError, ModelProfile, ModelProvider, ModelRequest, ReasoningEffort, StreamChunk,
 };
 use gcode_protocol::{EventKind, FeedbackSignal, Message, Role, ServerNotification, TokenUsage};
-use gcode_tools::{ToolContext, ToolRegistry, discover_skills, format_skills_prompt};
+use gcode_tools::{
+    ToolContext, ToolRegistry, discover_skills, format_skills_prompt, format_with_hashlines,
+    match_skills_for_turn, upsert_skill_with_audit,
+};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -28,10 +31,12 @@ use crate::governance::{
 use crate::hooks::{HookRunner, PreHookDecision};
 use crate::mcp::McpManager;
 use crate::memory::{
-    MemoryScope, QuickMemoryAction, add_memory_entry, compute_workspace_model_stats,
-    detect_user_correction, forget_memory_entries, format_memory_overview,
+    MemoryScope, QuickMemoryAction, accept_memory_inbox, add_memory_entry,
+    collect_recent_feedback_summary, compute_workspace_model_stats, detect_user_correction,
+    drop_memory_inbox, forget_memory_entries, format_memory_inbox, format_memory_overview,
     format_model_stats_report, load_model_memory, load_user_memory, load_workspace_memory,
-    parse_quick_memory_command,
+    parse_quick_memory_command, push_memory_inbox, record_reflect_rejection, reflect_rejected_path,
+    workspace_memory_path,
 };
 use crate::snapshot::{capture_tree_snapshot, restore_tree_snapshot};
 use crate::subagent::SpawnAgentTool;
@@ -133,11 +138,25 @@ impl AgentRuntime {
         }
     }
 
-    /// 启用 `spawn_agent` 隔离上下文子代理工具（主运行时按需调用，子代理不递归开启）。
+    /// 按 `config.toml` 的 `[roles]` 解析指定角色（`main` / `planner` / `cheap` / `reader`）的模型与 Provider；
+    /// 未配置或缺少凭证时自动回退至当前主模型。
+    pub fn provider_for_role(&self, role: &str) -> (Arc<dyn ModelProvider>, ModelProfile) {
+        if let Some(cfg) = gcode_models::resolve_role_profile(&self.workspace_root, role)
+            && !cfg.api_key.trim().is_empty()
+        {
+            let prov = gcode_models::build_provider(&cfg);
+            let prof = ModelProfile::for_model(cfg.family, &cfg.model_id);
+            return (prov, prof);
+        }
+        (self.provider.clone(), self.profile.clone())
+    }
+
+    /// 启用 `spawn_agent` 隔离上下文子代理工具（优先采用 `roles.reader` 角色模型；子代理不递归开启）。
     pub fn enable_subagent_tool(&mut self) {
+        let (sub_provider, sub_profile) = self.provider_for_role("reader");
         self.tools.register(Arc::new(SpawnAgentTool::new(
-            self.provider.clone(),
-            self.profile.clone(),
+            sub_provider,
+            sub_profile,
             self.policy.clone(),
             self.approval.clone(),
             self.active_cancel.clone(),
@@ -206,8 +225,8 @@ impl AgentRuntime {
             *guard = cancel.clone();
         }
 
-        // 零摩擦本地快捷指令拦截（`# ` / `#p ` / `/remember` / `/forget` / `/memory` / `/stats models`）：
-        // 不调用模型、不污染模型上下文（ignorable=true），同时在 UI 中以 Markdown 清晰回显结果。
+        // 零摩擦本地快捷与自迭代指令拦截：
+        // 不污染模型主对话历史（ignorable=true），同时在 UI 中以 Markdown 清晰回显结果。
         if let Some(action) = parse_quick_memory_command(&user_input) {
             let reply = match action {
                 QuickMemoryAction::Remember { scope, content } => {
@@ -216,6 +235,7 @@ impl AgentRuntime {
                             let label = match scope {
                                 MemoryScope::User => "全局个人画像 (`USER.md`)",
                                 MemoryScope::Project => "项目长期记忆 (`MEMORY.md`)",
+                                MemoryScope::Model(_) => "分模型经验 (`models/*.md`)",
                             };
                             format!(
                                 "已记住到 {label}（条目 `[{id}]`，将在下次新建会话时自动注入前缀）：\n> {content}\n\n文件路径：`{}`",
@@ -233,6 +253,35 @@ impl AgentRuntime {
                     }
                 }
                 QuickMemoryAction::ShowMemory => format_memory_overview(&self.workspace_root),
+                QuickMemoryAction::ReviewInbox => format_memory_inbox(&self.workspace_root),
+                QuickMemoryAction::AcceptInbox { target } => {
+                    match accept_memory_inbox(&self.workspace_root, &target, self.profile.family) {
+                        Ok(0) => format!("未在候选收件箱中找到匹配 `{target}` 的条目。"),
+                        Ok(n) => format!("已采纳并转正 {n} 条候选记忆（下次新建会话自动生效）。"),
+                        Err(e) => format!("采纳候选记忆失败：{e}"),
+                    }
+                }
+                QuickMemoryAction::DropInbox { target } => {
+                    match drop_memory_inbox(&self.workspace_root, &target) {
+                        Ok(0) => format!("未在候选收件箱中找到匹配 `{target}` 的条目。"),
+                        Ok(n) => format!("已丢弃 {n} 条候选记忆。"),
+                        Err(e) => format!("丢弃候选记忆失败：{e}"),
+                    }
+                }
+                QuickMemoryAction::TidyMemory => self.run_memory_tidy(&cancel, tx).await,
+                QuickMemoryAction::LearnSkill { name } => {
+                    self.run_learn_skill(&name, &cancel, tx).await
+                }
+                QuickMemoryAction::Reflect => self.run_reflect(&cancel, tx).await,
+                QuickMemoryAction::ReflectReject { reason } => {
+                    match record_reflect_rejection(&self.workspace_root, &reason) {
+                        Ok(p) => format!(
+                            "已将拒绝原因记录至 `{}`，后续 `/reflect` 将自动避开同类提案。",
+                            p.display()
+                        ),
+                        Err(e) => format!("记录拒绝原因失败：{e}"),
+                    }
+                }
                 QuickMemoryAction::ShowModelStats => {
                     match compute_workspace_model_stats(&self.workspace_root) {
                         Ok(stats) => format_model_stats_report(&stats),
@@ -271,6 +320,7 @@ impl AgentRuntime {
         }
         let is_correction = detect_user_correction(&user_input);
         let correction_preview: String = user_input.chars().take(120).collect();
+        let raw_user_input = user_input.clone();
         let git_tree_hash = capture_tree_snapshot(&self.workspace_root).ok().flatten();
         let ev = self.store.append(
             turn_id,
@@ -282,7 +332,9 @@ impl AgentRuntime {
         )?;
         let _ = tx.send(ServerNotification::EventAppended { event: ev });
 
+        let mut had_feedback_in_turn = false;
         if is_correction {
+            had_feedback_in_turn = true;
             let fb = self.store.append(
                 turn_id,
                 None,
@@ -293,6 +345,36 @@ impl AgentRuntime {
                 },
             )?;
             let _ = tx.send(ServerNotification::EventAppended { event: fb });
+        }
+
+        // 确定性上下文装填：`@file` / `@diff` 展开 + Skill triggers/paths/斜杠命中尾部注入（不改动系统前缀，保 KV Cache）
+        let (at_context_blocks, referenced_paths) =
+            expand_at_mentions(&self.workspace_root, &raw_user_input);
+        let skills = discover_skills(&self.workspace_root);
+        let matched_skills = match_skills_for_turn(&skills, &raw_user_input, &referenced_paths);
+        if !at_context_blocks.is_empty() || !matched_skills.is_empty() {
+            let mut tail_parts = Vec::new();
+            if !at_context_blocks.is_empty() {
+                tail_parts.push(at_context_blocks.join("\n\n"));
+            }
+            for (skill, body) in &matched_skills {
+                let _ = tx.send(ServerNotification::StatusMessage {
+                    message: format!("已自动加载命中技能：`{}`", skill.name),
+                });
+                tail_parts.push(format!(
+                    "[自动路由加载技能 `{}` ({})]\n{body}",
+                    skill.name,
+                    skill.path.display()
+                ));
+            }
+            let nudge = self.store.append(
+                turn_id,
+                None,
+                EventKind::SystemNudge {
+                    content: tail_parts.join("\n\n---\n\n"),
+                },
+            )?;
+            let _ = tx.send(ServerNotification::EventAppended { event: nudge });
         }
 
         let tool_defs = self.tools.definitions();
@@ -503,6 +585,7 @@ impl AgentRuntime {
 
             if persisted_tool_calls.is_empty() {
                 if let Some(reason) = truncated_reason {
+                    had_feedback_in_turn = true;
                     let fb = self.store.append(
                         turn_id,
                         Some(step_id),
@@ -567,6 +650,7 @@ impl AgentRuntime {
                             });
                         }
                         Ok(Some(err_output)) => {
+                            had_feedback_in_turn = true;
                             verify_retries += 1;
                             let short_err: String = err_output.chars().take(240).collect();
                             let fb = self.store.append(
@@ -601,6 +685,16 @@ impl AgentRuntime {
                     .store
                     .append(turn_id, Some(step_id), EventKind::TurnFinished { aborted: false })?;
                 let _ = tx.send(ServerNotification::EventAppended { event: ev });
+
+                // Turn 结束轻反思（仅在出现隐式反馈信号或复杂多步修改时触发，日常闲聊不消耗 Token）
+                if had_feedback_in_turn || (step_id >= 6 && did_modify_files) {
+                    self.maybe_light_reflect(turn_id, &cancel, tx).await;
+                }
+                if step_id >= 8 && did_modify_files {
+                    let _ = tx.send(ServerNotification::StatusMessage {
+                        message: "本次复杂任务已顺利完成，可输入 `/learn <技能名>` 将本轮流程沉淀为可复用 Skill。".to_string(),
+                    });
+                }
                 break;
             }
 
@@ -652,6 +746,7 @@ impl AgentRuntime {
             }
 
             for denied_tool in denied_calls {
+                had_feedback_in_turn = true;
                 let fb = self.store.append(
                     turn_id,
                     Some(step_id),
@@ -924,8 +1019,9 @@ impl AgentRuntime {
         let transcript = render_events_for_compaction(previous_summary, to_compact);
         let prompt = build_compaction_prompt(&transcript);
 
+        let (compact_provider, compact_profile) = self.provider_for_role("cheap");
         let req = ModelRequest {
-            model_id: self.profile.model_id.clone(),
+            model_id: compact_profile.model_id.clone(),
             messages: vec![
                 Message {
                     role: Role::System,
@@ -947,7 +1043,10 @@ impl AgentRuntime {
             reasoning_effort: Some(ReasoningEffort::Low),
         };
 
-        let Some(mut stream) = self.stream_chat_with_retry(req, &cancel, tx).await? else {
+        let Some(mut stream) = self
+            .stream_chat_with_provider(&compact_provider, req, &cancel, tx)
+            .await?
+        else {
             return Ok(CompactionReport {
                 compacted: false,
                 before_tokens,
@@ -1023,11 +1122,22 @@ impl AgentRuntime {
         cancel: &CancellationToken,
         tx: &mpsc::UnboundedSender<ServerNotification>,
     ) -> Result<Option<gcode_models::provider::ModelStream>> {
+        self.stream_chat_with_provider(&self.provider, req, cancel, tx)
+            .await
+    }
+
+    async fn stream_chat_with_provider(
+        &self,
+        provider: &Arc<dyn ModelProvider>,
+        req: ModelRequest,
+        cancel: &CancellationToken,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) -> Result<Option<gcode_models::provider::ModelStream>> {
         let mut attempt = 0usize;
         loop {
             let call_res = tokio::select! {
                 _ = cancel.cancelled() => return Ok(None),
-                res = self.provider.stream_chat(req.clone()) => res,
+                res = provider.stream_chat(req.clone()) => res,
             };
 
             match call_res {
@@ -1075,6 +1185,308 @@ impl AgentRuntime {
         }
     }
 
+    /// 使用指定角色模型（`cheap` / `planner` / `reader` / `main`）执行单轮纯文本推理。
+    async fn run_single_prompt_with_role(
+        &self,
+        role: &str,
+        system: &str,
+        user: &str,
+        effort: ReasoningEffort,
+        cancel: &CancellationToken,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) -> Result<Option<String>> {
+        let (provider, profile) = self.provider_for_role(role);
+        let req = ModelRequest {
+            model_id: profile.model_id,
+            messages: vec![
+                Message {
+                    role: Role::System,
+                    content: system.to_string(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::User,
+                    content: user.to_string(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ],
+            tools: Vec::new(),
+            reasoning_effort: Some(effort),
+        };
+
+        let Some(mut stream) = self
+            .stream_chat_with_provider(&provider, req, cancel, tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut out = String::new();
+        while let Some(chunk) = tokio::select! {
+            _ = cancel.cancelled() => None,
+            next = stream.next() => next,
+        } {
+            if let StreamChunk::TextDelta(delta) = chunk? {
+                out.push_str(&delta);
+            }
+        }
+        if cancel.is_cancelled() || out.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    /// Turn 结束轻反思：用 `cheap` 角色模型从本 Turn 轨迹提炼 0~2 条经验进入 `.gcode/memory_inbox.md`。
+    async fn maybe_light_reflect(
+        &self,
+        turn_id: u64,
+        cancel: &CancellationToken,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) {
+        let turn_events: Vec<_> = self
+            .store
+            .active_events()
+            .into_iter()
+            .filter(|e| e.turn_id == turn_id)
+            .collect();
+        if turn_events.is_empty() {
+            return;
+        }
+        let transcript = render_events_for_compaction(None, &turn_events);
+        let prompt = format!(
+            "请快速复盘以下单轮编程对话，仅提取值得长期记住的新经验（最多 2 条；若无明显新教训或偏好，请直接返回空数组 `[]`）。\n\
+             严格只输出 JSON 数组，每项格式为 `{{\"scope\":\"user\"|\"project\"|\"model\",\"text\":\"一句话具体经验\"}}`，不要输出任何其他解释。\n\n\
+             ---\n{transcript}"
+        );
+        let Ok(Some(raw)) = self
+            .run_single_prompt_with_role(
+                "cheap",
+                "你是克制的经验提炼助手，宁缺毋滥，只输出严格 JSON 数组。",
+                &prompt,
+                ReasoningEffort::Off,
+                cancel,
+                tx,
+            )
+            .await
+        else {
+            return;
+        };
+
+        let parsed_val = gcode_models::json_repair::parse_tool_arguments(&raw);
+        let Some(arr) = parsed_val.as_array() else {
+            return;
+        };
+        let mut added = 0usize;
+        for item in arr.iter().take(2) {
+            let scope = item
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .unwrap_or("project");
+            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !text.is_empty()
+                && push_memory_inbox(&self.workspace_root, scope, text).is_ok()
+            {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            let _ = tx.send(ServerNotification::StatusMessage {
+                message: format!(
+                    "后台轻反思提炼出 {added} 条候选经验，输入 `/memory review` 查看并一键采纳。"
+                ),
+            });
+        }
+    }
+
+    /// `/memory tidy`：调用 `planner` 角色模型对 `.gcode/MEMORY.md` 去重、合并冲突并分节整理（自动备份 `.bak`）。
+    async fn run_memory_tidy(
+        &self,
+        cancel: &CancellationToken,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) -> String {
+        let Some(current) = load_workspace_memory(&self.workspace_root) else {
+            return "当前项目尚无 `.gcode/MEMORY.md`，无需整理。".to_string();
+        };
+        let _ = tx.send(ServerNotification::StatusMessage {
+            message: "正在调用 planner 模型整理项目长期记忆…".to_string(),
+        });
+        let prompt = format!(
+            "请整理以下项目记忆 Markdown：合并重复条目、解决冲突（以较新的为准）、精简措辞，并严格按四个二级标题输出：\n\
+             `# gcode 项目长期记忆 (MEMORY.md)`\n\
+             `## 命令`\n`## 约定`\n`## 踩坑`\n`## 决策`\n\
+             保留原有 `[m-xxxx]` 短 ID，无 ID 的新条目无需编造。只输出整理后的完整 Markdown。\n\n---\n{current}"
+        );
+        match self
+            .run_single_prompt_with_role(
+                "planner",
+                "你是严谨的知识库整理助手，只输出整理后的干净 Markdown。",
+                &prompt,
+                ReasoningEffort::Low,
+                cancel,
+                tx,
+            )
+            .await
+        {
+            Ok(Some(cleaned)) => {
+                let path = workspace_memory_path(&self.workspace_root);
+                let backup = path.with_extension("md.bak");
+                let _ = std::fs::write(&backup, &current);
+                if let Err(e) = std::fs::write(&path, format!("{}\n", cleaned.trim())) {
+                    return format!("写回整理后的 MEMORY.md 失败：{e}");
+                }
+                format!(
+                    "已完成项目记忆去重与分节整理（原文件已备份至 `{}`）：\n\n{}",
+                    backup.display(),
+                    cleaned.trim()
+                )
+            }
+            Ok(None) => "记忆整理已取消或模型未返回有效内容。".to_string(),
+            Err(e) => format!("记忆整理失败：{e}"),
+        }
+    }
+
+    /// `/learn <技能名>`：提取最近一次活跃 Turn 的成功轨迹，由 `planner` 模型沉淀为可复用 `SKILL.md`（带审计账本）。
+    async fn run_learn_skill(
+        &self,
+        skill_name: &str,
+        cancel: &CancellationToken,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) -> String {
+        let active = self.store.active_events();
+        let Some(last_turn) = active
+            .iter()
+            .rev()
+            .find(|e| !e.ignorable && matches!(e.kind, EventKind::TurnStarted { .. }))
+            .map(|e| e.turn_id)
+        else {
+            return "当前会话暂无可提炼的历史任务轨迹，请先完成一个任务后再执行 `/learn <技能名>`。".to_string();
+        };
+        let turn_events: Vec<_> = active
+            .into_iter()
+            .filter(|e| e.turn_id == last_turn)
+            .collect();
+        let transcript = render_events_for_compaction(None, &turn_events);
+
+        let _ = tx.send(ServerNotification::StatusMessage {
+            message: format!("正在从 Turn #{last_turn} 提炼技能 `{skill_name}`…"),
+        });
+        let prompt = format!(
+            "请根据以下成功完成的编程会话轨迹，提炼一份可复用的 `SKILL.md` 技能手册（名称：`{skill_name}`）。\n\
+             必须包含 YAML Frontmatter：`name`、`description`、`triggers`（3~5 个中文/英文触发关键词数组）和可选 `paths`；\n\
+             正文剔除试错弯路，只保留清晰的操作步骤、关键命令与避坑要点。\n\n---\n{transcript}"
+        );
+        match self
+            .run_single_prompt_with_role(
+                "planner",
+                "你是严谨的工程技能沉淀助手，只输出标准 SKILL.md 内容。",
+                &prompt,
+                ReasoningEffort::Low,
+                cancel,
+                tx,
+            )
+            .await
+        {
+            Ok(Some(md)) => {
+                match upsert_skill_with_audit(
+                    &self.workspace_root,
+                    skill_name,
+                    md.trim(),
+                    &format!("learned from Turn #{last_turn}"),
+                ) {
+                    Ok((path, is_patch)) => {
+                        let mode = if is_patch { "增量补充（已备份旧版）" } else { "新建" };
+                        format!(
+                            "已{mode}技能 `{skill_name}` 并记录审计账本（`.curator_ledger.jsonl`）：\n文件路径：`{}`\n\n下次用户输入命中 `triggers` 或显式输入 `/{skill_name}` 时将自动加载。",
+                            path.display()
+                        )
+                    }
+                    Err(e) => format!("保存技能文件失败：{e}"),
+                }
+            }
+            Ok(None) => "技能提炼已取消或模型未返回有效内容。".to_string(),
+            Err(e) => format!("技能提炼失败：{e}"),
+        }
+    }
+
+    /// `/reflect`：离线深度复盘近 15 个会话的隐式 `Feedback` 与分模型指标，输出改进提案并将候选写入 `memory_inbox.md`。
+    async fn run_reflect(
+        &self,
+        cancel: &CancellationToken,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) -> String {
+        let feedback = collect_recent_feedback_summary(&self.workspace_root, 15);
+        let stats_text = compute_workspace_model_stats(&self.workspace_root)
+            .map(|s| format_model_stats_report(&s))
+            .unwrap_or_default();
+        let rejected = std::fs::read_to_string(reflect_rejected_path(&self.workspace_root))
+            .unwrap_or_default();
+
+        if feedback.is_empty() && stats_text.contains("暂无分模型统计数据") {
+            return "当前工作区尚无足够的会话与反馈数据，多使用几轮后再执行 `/reflect` 即可生成针对性复盘提案。".to_string();
+        }
+
+        let _ = tx.send(ServerNotification::StatusMessage {
+            message: "正在调用 planner 模型执行离线深度复盘 (`/reflect`)…".to_string(),
+        });
+        let prompt = format!(
+            "请基于以下近 15 个会话的隐式失败反馈与分模型表现数据，输出简洁的改进提案：\n\
+             1. 总结主要瓶颈（按模型/工具归类）；\n\
+             2. 给出最多 3 条可落地的改进建议（记住：严禁重复以下“历史已拒绝提案”中的建议）；\n\
+             3. 在回复最末尾附一个 ```json ... ``` 数组，列出值得写入候选记忆的条目，格式：`[{{\"scope\":\"user\"|\"project\"|\"model\",\"text\":\"具体规则\"}}]`。\n\n\
+             ### 分模型统计\n{stats_text}\n\n\
+             ### 近期隐式反馈信号\n{feedback}\n\n\
+             ### 历史已拒绝提案（请避开）\n{rejected}"
+        );
+
+        match self
+            .run_single_prompt_with_role(
+                "planner",
+                "你是严谨的 Agent 工程复盘专家，只基于真实统计数据提出可执行、克制的改进建议。",
+                &prompt,
+                ReasoningEffort::Medium,
+                cancel,
+                tx,
+            )
+            .await
+        {
+            Ok(Some(report)) => {
+                // 尝试从末尾 JSON 块提取候选记忆写入 memory_inbox.md
+                let mut inbox_added = 0usize;
+                if let Some(json_start) = report.rfind("```json") {
+                    let snippet = &report[json_start..];
+                    let val = gcode_models::json_repair::parse_tool_arguments(snippet);
+                    if let Some(arr) = val.as_array() {
+                        for item in arr.iter().take(3) {
+                            let scope = item
+                                .get("scope")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("project");
+                            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            if !text.is_empty()
+                                && push_memory_inbox(&self.workspace_root, scope, text).is_ok()
+                            {
+                                inbox_added += 1;
+                            }
+                        }
+                    }
+                }
+                let footer = if inbox_added > 0 {
+                    format!(
+                        "\n\n---\n已自动将 {inbox_added} 条建议写入候选收件箱：输入 `/memory review` 查看并采纳，或 `/reflect reject <原因>` 屏蔽不需要的方向。"
+                    )
+                } else {
+                    "\n\n---\n如对某条提案不满意，可输入 `/reflect reject <原因>` 避免下次重复提议。".to_string()
+                };
+                format!("{}{footer}", report.trim())
+            }
+            Ok(None) => "离线复盘已取消或模型未返回有效内容。".to_string(),
+            Err(e) => format!("离线复盘失败：{e}"),
+        }
+    }
+
     fn build_system_prompt(&self) -> String {
         let mut out = self.system_prompt.clone();
         if let Some(model_notes) = load_model_memory(self.profile.family) {
@@ -1092,8 +1504,77 @@ impl AgentRuntime {
 fn is_parallel_readonly_tool(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "grep" | "glob" | "list_dir" | "web_fetch" | "web_search"
+        "read_file" | "grep" | "glob" | "list_dir" | "session_search" | "web_fetch" | "web_search"
     )
+}
+
+/// 确定性展开用户输入中的 `@diff` 与 `@<相对路径>` 上下文引用（最多展开 3 个文件，返回 `(展开块, 命中相对路径列表)`）。
+fn expand_at_mentions(workspace_root: &Path, input: &str) -> (Vec<String>, Vec<String>) {
+    let mut blocks = Vec::new();
+    let mut paths = Vec::new();
+    let mut included_diff = false;
+
+    for raw_tok in input.split_whitespace() {
+        let tok = raw_tok
+            .trim_matches(|c: char| matches!(c, ',' | '，' | '.' | '。' | ';' | '；' | '(' | ')' | '（' | '）' | '"' | '\'' | '`'));
+        let Some(target) = tok.strip_prefix('@') else {
+            continue;
+        };
+        if target.is_empty() {
+            continue;
+        }
+        if target.eq_ignore_ascii_case("diff") && !included_diff {
+            included_diff = true;
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(workspace_root).args(["diff", "--stat"]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let stat = cmd
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+
+            let mut diff_cmd = std::process::Command::new("git");
+            diff_cmd.arg("-C").arg(workspace_root).args(["diff"]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                diff_cmd.creation_flags(0x0800_0000);
+            }
+            let diff_body: String = diff_cmd
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).chars().take(6_000).collect())
+                .unwrap_or_default();
+            if !stat.is_empty() || !diff_body.is_empty() {
+                blocks.push(format!(
+                    "[自动展开 @diff]\n```diff\n{stat}\n\n{diff_body}\n```"
+                ));
+            }
+            continue;
+        }
+
+        if paths.len() >= 3 || target.contains("..") {
+            continue;
+        }
+        let rel = target.replace('\\', "/");
+        let candidate = workspace_root.join(&rel);
+        if candidate.is_file()
+            && !paths.iter().any(|p| p == &rel)
+            && let Ok(content) = std::fs::read_to_string(&candidate)
+        {
+            let truncated: String = content.chars().take(6_000).collect();
+            let anchored = format_with_hashlines(&truncated, 1);
+            blocks.push(format!("[自动展开 @{rel}（带 Hashline 锚点）]\n{anchored}"));
+            paths.push(rel);
+        }
+    }
+
+    (blocks, paths)
 }
 
 /// 运行 `config.toml` 配置的完成前自动验证门禁命令：

@@ -1,6 +1,7 @@
 pub mod fs;
 pub mod hashline;
 pub mod registry;
+pub mod session_search;
 pub mod shell;
 pub mod skills;
 pub mod todo;
@@ -15,12 +16,16 @@ pub use fs::search::{GlobTool, GrepTool};
 pub use fs::write::WriteFileTool;
 pub use hashline::{HashlineAnchor, HashlineError, apply_hashline_replace, format_with_hashlines};
 pub use registry::{Tool, ToolContext, ToolOutput, ToolRegistry};
+pub use session_search::SessionSearchTool;
 pub use shell::{BgTaskTool, ShellTool};
-pub use skills::{SkillMeta, discover_skills, format_skills_prompt};
+pub use skills::{
+    SkillMeta, discover_skills, format_skills_prompt, match_skills_for_turn,
+    upsert_skill_with_audit,
+};
 pub use todo::{TodoItem, TodoTool};
 pub use web::{WebFetchTool, WebSearchTool};
 
-/// 构建包含核心编码工具的默认确定性注册表（11 个常驻核心工具）。
+/// 构建包含核心编码工具的默认确定性注册表（12 个常驻核心工具）。
 pub fn default_core_registry() -> ToolRegistry {
     let mut reg = ToolRegistry::default();
     reg.register(Arc::new(ReadFileTool));
@@ -29,6 +34,7 @@ pub fn default_core_registry() -> ToolRegistry {
     reg.register(Arc::new(ListDirTool));
     reg.register(Arc::new(GrepTool));
     reg.register(Arc::new(GlobTool));
+    reg.register(Arc::new(SessionSearchTool));
     reg.register(Arc::new(ShellTool));
     reg.register(Arc::new(BgTaskTool));
     reg.register(Arc::new(TodoTool));
