@@ -91,6 +91,17 @@ export interface RecentThreadDto {
 export interface ToolItemDto {
   name: string;
   description: string;
+  is_builtin?: boolean;
+  enabled?: boolean;
+}
+
+export interface SkillItemDto {
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+  triggers: string[];
+  enabled: boolean;
 }
 
 export interface PendingApprovalDto {
@@ -136,6 +147,7 @@ export interface AppStateSnapshot {
   projects?: ProjectThreadsDto[];
   recent_threads?: RecentThreadDto[];
   tools: ToolItemDto[];
+  skills?: SkillItemDto[];
   mcp_status: string;
   pending_approval: PendingApprovalDto | null;
   pending_question: PendingQuestionDto | null;

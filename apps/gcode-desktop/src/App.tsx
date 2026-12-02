@@ -28,6 +28,7 @@ import {
   switchReasoningEffort,
   switchToNoProject,
   switchWorkspace,
+  toggleExtension,
   undoLastTurn,
 } from "./api";
 import { TitleMenuBar } from "./components/TitleMenuBar";
@@ -680,6 +681,13 @@ export default function App() {
           await deleteModelProfile(name);
           await refreshState();
           showToast(`已删除模型配置：${name}`);
+        }}
+        onToggleExtension={async (kind, name, enabled) => {
+          await toggleExtension(kind, name, enabled);
+          await refreshState();
+          showToast(
+            `${enabled ? "已启用" : "已禁用"}${kind === "skill" ? "技能" : "扩展工具"}：${name}`
+          );
         }}
       />
     </div>

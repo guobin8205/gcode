@@ -44,6 +44,11 @@ interface SettingsModalProps {
   onSwitchMode: (mode: string) => void;
   onSaveProfile: (payload: SaveProfilePayload) => Promise<void>;
   onDeleteProfile: (name: string) => Promise<void>;
+  onToggleExtension: (
+    kind: "skill" | "tool",
+    name: string,
+    enabled: boolean
+  ) => Promise<void>;
 }
 
 const PERMISSION_OPTIONS = [
@@ -80,6 +85,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSwitchMode,
   onSaveProfile,
   onDeleteProfile,
+  onToggleExtension,
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [toolQuery, setToolQuery] = useState("");
@@ -237,17 +243,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
-  const filteredTools = state.tools.filter(
+  const q = toolQuery.trim().toLowerCase();
+  const externalTools = state.tools.filter((t) => !t.is_builtin);
+  const allSkills = state.skills || [];
+
+  const filteredTools = externalTools.filter(
     (t) =>
-      t.name.toLowerCase().includes(toolQuery.toLowerCase()) ||
-      t.description.toLowerCase().includes(toolQuery.toLowerCase())
+      !q ||
+      t.name.toLowerCase().includes(q) ||
+      t.description.toLowerCase().includes(q)
+  );
+  const filteredSkills = allSkills.filter(
+    (s) =>
+      !q ||
+      s.name.toLowerCase().includes(q) ||
+      s.description.toLowerCase().includes(q) ||
+      s.triggers.some((tr) => tr.toLowerCase().includes(q))
   );
 
   const tabs: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
     { id: "general", label: "通用与外观", icon: <Sliders className="h-4 w-4" /> },
     { id: "models", label: "模型配置", icon: <Cpu className="h-4 w-4" /> },
     { id: "permissions", label: "权限与安全", icon: <Shield className="h-4 w-4" /> },
-    { id: "tools", label: `工具与 MCP (${state.tools.length})`, icon: <Wrench className="h-4 w-4" /> },
+    {
+      id: "tools",
+      label: `技能与扩展 (${allSkills.length + externalTools.length})`,
+      icon: <Wrench className="h-4 w-4" />,
+    },
   ];
 
   return (
@@ -751,42 +773,165 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <input
                     value={toolQuery}
                     onChange={(e) => setToolQuery(e.target.value)}
-                    placeholder="搜索已加载工具名称或说明..."
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] py-2 pl-9 pr-3 text-xs text-[var(--text-primary)] outline-none focus:border-blue-500"
+                    placeholder="搜索已集成的技能、触发词或外部扩展工具..."
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] py-2 pl-9 pr-3 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
                   />
                 </div>
 
-                <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] overflow-hidden">
-                  {filteredTools.map((t) => {
-                    const isOpen = expandedTool === t.name;
-                    return (
-                      <div key={t.name}>
-                        <button
-                          onClick={() => setExpandedTool(isOpen ? null : t.name)}
-                          className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)]/50"
-                        >
-                          <span className="flex items-center gap-2 min-w-0">
-                            {isOpen ? (
-                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                {/* 区块 1：已集成/自沉淀的技能 (Skills) */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      技能 (Skills · {filteredSkills.length})
+                    </span>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      来源：.gcode/skills 与 .claude/skills · 支持 /learn 沉淀
+                    </span>
+                  </div>
+
+                  {filteredSkills.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-4 text-center text-xs text-[var(--text-muted)]">
+                      暂无已集成的技能。完成复杂任务后可输入 <code className="font-mono">/learn &lt;技能名&gt;</code> 自动沉淀，或将 <code className="font-mono">SKILL.md</code> 放入 <code className="font-mono">.gcode/skills/</code>。
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] overflow-hidden">
+                      {filteredSkills.map((s) => {
+                        const key = `skill:${s.name}`;
+                        const isOpen = expandedTool === key;
+                        return (
+                          <div key={key} className={s.enabled ? "" : "opacity-60"}>
+                            <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-[var(--bg-hover)]/50">
+                              <button
+                                onClick={() => setExpandedTool(isOpen ? null : key)}
+                                className="flex flex-1 items-center gap-2 min-w-0 text-left"
+                              >
+                                {isOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                )}
+                                <span className="font-mono font-semibold text-[var(--text-primary)] shrink-0">
+                                  {s.name}
+                                </span>
+                                <span className="rounded bg-[var(--bg-primary)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] shrink-0">
+                                  {s.source}
+                                </span>
+                                <span className="truncate text-[var(--text-secondary)]">
+                                  {s.description}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={s.enabled}
+                                title={s.enabled ? "点击禁用此技能" : "点击启用此技能"}
+                                onClick={() => void onToggleExtension("skill", s.name, !s.enabled)}
+                                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                                  s.enabled ? "bg-emerald-500/80" : "bg-[var(--bg-hover)]"
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                                    s.enabled ? "translate-x-4" : "translate-x-1"
+                                  }`}
+                                />
+                              </button>
+                            </div>
+                            {isOpen && (
+                              <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-primary)] px-4 py-2.5 space-y-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                <div>{s.description}</div>
+                                {s.triggers.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    <span className="text-[var(--text-muted)]">触发词：</span>
+                                    {s.triggers.map((tr) => (
+                                      <span
+                                        key={tr}
+                                        className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-primary)]"
+                                      >
+                                        {tr}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                <div className="font-mono text-[10.5px] text-[var(--text-muted)] break-all">
+                                  {s.path}
+                                </div>
+                              </div>
                             )}
-                            <span className="font-mono font-semibold text-[var(--text-primary)]">
-                              {t.name}
-                            </span>
-                            <span className="truncate text-[var(--text-secondary)]">
-                              {t.description.split("\n")[0]}
-                            </span>
-                          </span>
-                        </button>
-                        {isOpen && (
-                          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-primary)] px-4 py-2.5 text-[11px] leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap">
-                            {t.description}
                           </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* 区块 2：外部 / MCP / 自定义扩展工具（已自动隐藏内置基础核心工具） */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      外部与自定义工具 ({filteredTools.length})
+                    </span>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      基础内置工具已隐藏 · 仅展示 MCP 与扩展工具
+                    </span>
+                  </div>
+
+                  {filteredTools.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-4 text-center text-xs text-[var(--text-muted)]">
+                      当前未接入外部 MCP 或自定义工具。可在 <code className="font-mono">.gcode/mcp.json</code> 中配置 MCP Server。
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] overflow-hidden">
+                      {filteredTools.map((t) => {
+                        const key = `tool:${t.name}`;
+                        const isOpen = expandedTool === key;
+                        const enabled = t.enabled !== false;
+                        return (
+                          <div key={key} className={enabled ? "" : "opacity-60"}>
+                            <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-[var(--bg-hover)]/50">
+                              <button
+                                onClick={() => setExpandedTool(isOpen ? null : key)}
+                                className="flex flex-1 items-center gap-2 min-w-0 text-left"
+                              >
+                                {isOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                )}
+                                <span className="font-mono font-semibold text-[var(--text-primary)] shrink-0">
+                                  {t.name}
+                                </span>
+                                <span className="truncate text-[var(--text-secondary)]">
+                                  {t.description.split("\n")[0]}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={enabled}
+                                title={enabled ? "点击禁用此工具" : "点击启用此工具"}
+                                onClick={() => void onToggleExtension("tool", t.name, !enabled)}
+                                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                                  enabled ? "bg-emerald-500/80" : "bg-[var(--bg-hover)]"
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                                    enabled ? "translate-x-4" : "translate-x-1"
+                                  }`}
+                                />
+                              </button>
+                            </div>
+                            {isOpen && (
+                              <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-primary)] px-4 py-2.5 text-[11px] leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap">
+                                {t.description}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

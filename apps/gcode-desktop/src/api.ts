@@ -202,6 +202,12 @@ export const forkTurn = (target_turn_id: number) =>
 
 export const compactContext = () => postJson("/api/compact");
 
+export const toggleExtension = (
+  kind: "skill" | "tool",
+  name: string,
+  enabled: boolean
+) => postJson("/api/extensions/toggle", { kind, name, enabled });
+
 export function connectEventSocket(
   onNotification: (notif: ServerNotification) => void,
   onStatusChange: (connected: boolean) => void

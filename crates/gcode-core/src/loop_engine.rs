@@ -352,10 +352,14 @@ impl AgentRuntime {
             let _ = tx.send(ServerNotification::EventAppended { event: fb });
         }
 
-        // 确定性上下文装填：`@file` / `@diff` 展开 + Skill triggers/paths/斜杠命中尾部注入（不改动系统前缀，保 KV Cache）
+        // 确定性上下文装填：`@file` / `@diff` 展开 + Skill triggers/paths/斜杠命中尾部注入（自动跳过已禁用技能）
+        let cfg_now = gcode_models::load_gcode_config(&self.workspace_root);
         let (at_context_blocks, referenced_paths) =
             expand_at_mentions(&self.workspace_root, &raw_user_input);
-        let skills = discover_skills(&self.workspace_root);
+        let skills: Vec<_> = discover_skills(&self.workspace_root)
+            .into_iter()
+            .filter(|s| !cfg_now.disabled_skills.iter().any(|d| d == &s.name))
+            .collect();
         let matched_skills = match_skills_for_turn(&skills, &raw_user_input, &referenced_paths);
         if !at_context_blocks.is_empty() || !matched_skills.is_empty() {
             let mut tail_parts = Vec::new();
@@ -382,7 +386,12 @@ impl AgentRuntime {
             let _ = tx.send(ServerNotification::EventAppended { event: nudge });
         }
 
-        let tool_defs = self.tools.definitions();
+        let tool_defs: Vec<_> = self
+            .tools
+            .definitions()
+            .into_iter()
+            .filter(|d| !cfg_now.disabled_tools.iter().any(|dis| dis == &d.name))
+            .collect();
         let has_tools = !tool_defs.is_empty();
         let mut step_id: u64 = 1;
         let mut last_auto_compact_tokens: usize = 0;
@@ -2023,7 +2032,11 @@ pub fn build_default_system_prompt(workspace_root: &Path) -> String {
         prompt.push_str(&format!("\n\n## 项目长期记忆 (.gcode/MEMORY.md)\n{mem}"));
     }
 
-    let skills = discover_skills(workspace_root);
+    let cfg = gcode_models::load_gcode_config(workspace_root);
+    let skills: Vec<_> = discover_skills(workspace_root)
+        .into_iter()
+        .filter(|s| !cfg.disabled_skills.iter().any(|d| d == &s.name))
+        .collect();
     if let Some(skills_section) = format_skills_prompt(&skills) {
         prompt.push_str("\n\n");
         prompt.push_str(&skills_section);

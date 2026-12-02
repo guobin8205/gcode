@@ -324,6 +324,12 @@ pub struct GcodeConfig {
     /// 用户主动在界面中删除/隐藏的内置或 Claude 导入提供商（不破坏外部原文件）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_profiles: Vec<String>,
+    /// 用户在界面中关闭的技能名称列表（关闭后不注入前缀、不触发自动路由）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_skills: Vec<String>,
+    /// 用户在界面中关闭的外部/扩展工具名称列表（关闭后不暴露给模型）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
 }
 
 impl GcodeConfig {
@@ -356,6 +362,16 @@ impl GcodeConfig {
         for h in other.hidden_profiles {
             if !self.hidden_profiles.contains(&h) {
                 self.hidden_profiles.push(h);
+            }
+        }
+        for s in other.disabled_skills {
+            if !self.disabled_skills.contains(&s) {
+                self.disabled_skills.push(s);
+            }
+        }
+        for t in other.disabled_tools {
+            if !self.disabled_tools.contains(&t) {
+                self.disabled_tools.push(t);
             }
         }
     }

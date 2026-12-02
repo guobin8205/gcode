@@ -70,6 +70,18 @@ struct SessionMetaEntry {
 pub struct ToolItemDto {
     pub name: String,
     pub description: String,
+    pub is_builtin: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillItemDto {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub path: String,
+    pub triggers: Vec<String>,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +132,7 @@ pub struct AppStateSnapshot {
     pub projects: Vec<ProjectThreadsDto>,
     pub recent_threads: Vec<RecentThreadDto>,
     pub tools: Vec<ToolItemDto>,
+    pub skills: Vec<SkillItemDto>,
     pub mcp_status: String,
     pub pending_approval: Option<PendingApprovalDto>,
     pub pending_question: Option<PendingQuestionDto>,
@@ -869,6 +882,7 @@ pub async fn start_server(
         .route("/api/settings/reasoning", post(post_reasoning))
         .route("/api/settings/profiles", post(post_upsert_profile))
         .route("/api/settings/profiles/delete", post(post_delete_profile))
+        .route("/api/extensions/toggle", post(post_toggle_extension))
         .route("/api/workspace", post(post_workspace))
         .route("/api/workspace/no_project", post(post_no_project))
         .route("/api/projects/create", post(post_create_project))
@@ -903,7 +917,13 @@ async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     let mut snap = state.snapshot.read().await.clone();
     snap.permission_mode = state.policy.read().unwrap().mode().label().to_string();
     snap.reasoning_effort = state.reasoning_effort.read().unwrap().label().to_string();
-    let reminder = gcode_core::compute_reflect_reminder(Path::new(&snap.workspace));
+    let ws_path = Path::new(&snap.workspace);
+    let cfg = load_gcode_config(ws_path);
+    for t in &mut snap.tools {
+        t.enabled = !cfg.disabled_tools.iter().any(|d| d == &t.name);
+    }
+    snap.skills = collect_skill_items(ws_path, &cfg.disabled_skills);
+    let reminder = gcode_core::compute_reflect_reminder(ws_path);
     snap.inbox_count = reminder.inbox_count;
     snap.reflect_due_count = if reminder.due {
         reminder.new_feedback_count
@@ -911,6 +931,68 @@ async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
         0
     };
     Json(snap)
+}
+
+#[derive(Deserialize)]
+struct ToggleExtensionReq {
+    /// `"skill"` 或 `"tool"`
+    kind: String,
+    name: String,
+    enabled: bool,
+}
+
+async fn post_toggle_extension(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ToggleExtensionReq>,
+) -> impl IntoResponse {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "empty name" })),
+        );
+    }
+    let mut cfg = load_global_gcode_config();
+    let list = match req.kind.as_str() {
+        "skill" => &mut cfg.disabled_skills,
+        "tool" => &mut cfg.disabled_tools,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid extension kind" })),
+            );
+        }
+    };
+    if req.enabled {
+        list.retain(|x| x != &name);
+    } else if !list.iter().any(|x| x == &name) {
+        list.push(name.clone());
+    }
+    if let Err(e) = gcode_models::save_global_gcode_config(&cfg) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        );
+    }
+
+    let mut snap = state.snapshot.write().await;
+    if req.kind == "skill" {
+        for s in &mut snap.skills {
+            if s.name == name {
+                s.enabled = req.enabled;
+            }
+        }
+    } else {
+        for t in &mut snap.tools {
+            if t.name == name {
+                t.enabled = req.enabled;
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "enabled": req.enabled })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1703,6 +1785,54 @@ fn default_fallback_config() -> ProviderConfig {
     }
 }
 
+fn is_builtin_core_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "edit_file"
+            | "write_file"
+            | "list_dir"
+            | "grep"
+            | "glob"
+            | "shell"
+            | "bg_task"
+            | "todo"
+            | "web_fetch"
+            | "web_search"
+            | "session_search"
+            | "spawn_agent"
+            | "ask_user"
+    )
+}
+
+fn collect_skill_items(workspace_root: &Path, disabled_skills: &[String]) -> Vec<SkillItemDto> {
+    let ws_gcode = workspace_root.join(".gcode").join("skills");
+    let ws_claude = workspace_root.join(".claude").join("skills");
+    gcode_tools::discover_skills(workspace_root)
+        .into_iter()
+        .map(|s| {
+            let source = if s.path.starts_with(&ws_gcode) {
+                "项目 .gcode"
+            } else if s.path.starts_with(&ws_claude) {
+                "项目 .claude"
+            } else if s.path.to_string_lossy().contains(".claude") {
+                "全局 .claude"
+            } else {
+                "全局 .gcode"
+            };
+            let enabled = !disabled_skills.iter().any(|d| d == &s.name);
+            SkillItemDto {
+                name: s.name,
+                description: s.description,
+                source: source.to_string(),
+                path: s.path.display().to_string(),
+                triggers: s.triggers,
+                enabled,
+            }
+        })
+        .collect()
+}
+
 fn build_snapshot(
     runtime: &AgentRuntime,
     current_session_id: String,
@@ -1712,15 +1842,23 @@ fn build_snapshot(
     let last_usage = extract_last_usage(&events);
     let sessions = collect_workspace_sessions(&runtime.workspace_root);
     let (projects, recent_threads) = collect_projects_and_recent(&runtime.workspace_root);
+    let cfg = load_gcode_config(&runtime.workspace_root);
     let tools = runtime
         .tools
         .definitions()
         .into_iter()
-        .map(|d| ToolItemDto {
-            name: d.name,
-            description: d.description,
+        .map(|d| {
+            let enabled = !cfg.disabled_tools.iter().any(|dis| dis == &d.name);
+            let is_builtin = is_builtin_core_tool(&d.name);
+            ToolItemDto {
+                name: d.name,
+                description: d.description,
+                is_builtin,
+                enabled,
+            }
         })
         .collect();
+    let skills = collect_skill_items(&runtime.workspace_root, &cfg.disabled_skills);
     let is_no_project = is_no_project_path(&runtime.workspace_root);
     let workspace_name = if is_no_project {
         "无项目".to_string()
@@ -1754,6 +1892,7 @@ fn build_snapshot(
         projects,
         recent_threads,
         tools,
+        skills,
         mcp_status: runtime.mcp_manager.format_status(),
         pending_approval: None,
         pending_question: None,
