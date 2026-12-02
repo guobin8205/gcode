@@ -32,11 +32,11 @@ use crate::hooks::{HookRunner, PreHookDecision};
 use crate::mcp::McpManager;
 use crate::memory::{
     MemoryScope, QuickMemoryAction, accept_memory_inbox, add_memory_entry,
-    collect_recent_feedback_summary, compute_workspace_model_stats, detect_user_correction,
-    drop_memory_inbox, forget_memory_entries, format_memory_inbox, format_memory_overview,
-    format_model_stats_report, load_model_memory, load_user_memory, load_workspace_memory,
-    parse_quick_memory_command, push_memory_inbox, record_reflect_rejection, reflect_rejected_path,
-    workspace_memory_path,
+    collect_recent_feedback_summary, compute_reflect_reminder, compute_workspace_model_stats,
+    detect_user_correction, drop_memory_inbox, forget_memory_entries, format_memory_inbox,
+    format_memory_overview, format_model_stats_report, load_model_memory, load_user_memory,
+    load_workspace_memory, mark_reflect_completed, parse_quick_memory_command, push_memory_inbox,
+    record_reflect_rejection, reflect_rejected_path, workspace_memory_path,
 };
 use crate::snapshot::{capture_tree_snapshot, restore_tree_snapshot};
 use crate::subagent::SpawnAgentTool;
@@ -693,6 +693,15 @@ impl AgentRuntime {
                 if step_id >= 8 && did_modify_files {
                     let _ = tx.send(ServerNotification::StatusMessage {
                         message: "本次复杂任务已顺利完成，可输入 `/learn <技能名>` 将本轮流程沉淀为可复用 Skill。".to_string(),
+                    });
+                }
+                let reminder = compute_reflect_reminder(&self.workspace_root);
+                if reminder.due {
+                    let _ = tx.send(ServerNotification::StatusMessage {
+                        message: format!(
+                            "近期已累计 {} 条新反馈信号，建议输入 `/reflect` 进行一次离线复盘。",
+                            reminder.new_feedback_count
+                        ),
                     });
                 }
                 break;
@@ -1453,6 +1462,7 @@ impl AgentRuntime {
             .await
         {
             Ok(Some(report)) => {
+                let _ = mark_reflect_completed(&self.workspace_root);
                 // 尝试从末尾 JSON 块提取候选记忆写入 memory_inbox.md
                 let mut inbox_added = 0usize;
                 if let Some(json_start) = report.rfind("```json") {

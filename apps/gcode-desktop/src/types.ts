@@ -139,6 +139,8 @@ export interface AppStateSnapshot {
   mcp_status: string;
   pending_approval: PendingApprovalDto | null;
   pending_question: PendingQuestionDto | null;
+  inbox_count?: number;
+  reflect_due_count?: number;
 }
 
 export type ServerNotification =

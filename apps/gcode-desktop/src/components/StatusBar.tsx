@@ -1,5 +1,5 @@
 import React from "react";
-import { GitBranch } from "lucide-react";
+import { GitBranch, Inbox, Sparkles } from "lucide-react";
 import type { TokenUsage } from "../types";
 
 interface StatusBarProps {
@@ -11,8 +11,12 @@ interface StatusBarProps {
   lastUsage: TokenUsage;
   uiScale: number;
   isRunning: boolean;
+  inboxCount: number;
+  reflectDueCount: number;
   onToggleChanges: () => void;
   onCompact: () => void;
+  onReviewInbox: () => void;
+  onRunReflect: () => void;
   onOpenAppearance: () => void;
 }
 
@@ -31,8 +35,12 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   lastUsage,
   uiScale,
   isRunning,
+  inboxCount,
+  reflectDueCount,
   onToggleChanges,
   onCompact,
+  onReviewInbox,
+  onRunReflect,
   onOpenAppearance,
 }) => {
   const ctxPct = Math.min(
@@ -76,8 +84,32 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         </span>
       </div>
 
-      {/* 右侧：上下文 200k 用量条 + 缩放比例 */}
+      {/* 右侧：待审记忆/复盘提醒徽标 + 上下文 200k 用量条 + 缩放比例 */}
       <div className="flex shrink-0 items-center gap-3 tabular-nums">
+        {inboxCount > 0 && (
+          <button
+            onClick={onReviewInbox}
+            disabled={isRunning}
+            title={`有 ${inboxCount} 条后台提炼的候选记忆等待确认（点击执行 /memory review）`}
+            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-amber-300 transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
+            <Inbox className="h-3.5 w-3.5" />
+            <span>待审记忆 · {inboxCount}</span>
+          </button>
+        )}
+
+        {reflectDueCount > 0 && (
+          <button
+            onClick={onRunReflect}
+            disabled={isRunning}
+            title={`近期已累计 ${reflectDueCount} 条新反馈信号，点击运行 /reflect 离线复盘`}
+            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-sky-300 transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>建议复盘 · {reflectDueCount}</span>
+          </button>
+        )}
+
         <button
           onClick={onCompact}
           disabled={isRunning}

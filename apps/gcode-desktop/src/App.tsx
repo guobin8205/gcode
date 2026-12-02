@@ -624,6 +624,8 @@ export default function App() {
         lastUsage={state.last_usage}
         uiScale={prefs.uiScale}
         isRunning={state.is_running}
+        inboxCount={state.inbox_count || 0}
+        reflectDueCount={state.reflect_due_count || 0}
         onToggleChanges={() => {
           setChangesOpen((v) => {
             const next = !v;
@@ -633,6 +635,12 @@ export default function App() {
         }}
         onCompact={() => {
           void compactContext();
+        }}
+        onReviewInbox={() => {
+          void sendPrompt("/memory review");
+        }}
+        onRunReflect={() => {
+          void sendPrompt("/reflect");
         }}
         onOpenAppearance={() => {
           setSettingsTab("general");

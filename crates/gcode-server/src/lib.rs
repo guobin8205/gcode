@@ -123,6 +123,8 @@ pub struct AppStateSnapshot {
     pub mcp_status: String,
     pub pending_approval: Option<PendingApprovalDto>,
     pub pending_question: Option<PendingQuestionDto>,
+    pub inbox_count: usize,
+    pub reflect_due_count: usize,
 }
 
 enum ServerTask {
@@ -272,9 +274,7 @@ pub async fn start_server(
                         snap.last_usage = extract_last_usage(events);
                     }
                     ServerNotification::EventAppended { event } => {
-                        if !event.ignorable {
-                            snap.events.push(event.clone());
-                        }
+                        snap.events.push(event.clone());
                         match &event.kind {
                             EventKind::AssistantMessage { usage, .. } => {
                                 if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
@@ -872,6 +872,13 @@ async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     let mut snap = state.snapshot.read().await.clone();
     snap.permission_mode = state.policy.mode().label().to_string();
     snap.reasoning_effort = state.reasoning_effort.read().unwrap().label().to_string();
+    let reminder = gcode_core::compute_reflect_reminder(Path::new(&snap.workspace));
+    snap.inbox_count = reminder.inbox_count;
+    snap.reflect_due_count = if reminder.due {
+        reminder.new_feedback_count
+    } else {
+        0
+    };
     Json(snap)
 }
 
@@ -1703,6 +1710,11 @@ fn build_snapshot(
         mcp_status: runtime.mcp_manager.format_status(),
         pending_approval: None,
         pending_question: None,
+        inbox_count: gcode_core::compute_reflect_reminder(&runtime.workspace_root).inbox_count,
+        reflect_due_count: {
+            let r = gcode_core::compute_reflect_reminder(&runtime.workspace_root);
+            if r.due { r.new_feedback_count } else { 0 }
+        },
     }
 }
 
@@ -1713,9 +1725,16 @@ async fn refresh_sessions_in_snapshot(
 ) {
     let sessions = collect_workspace_sessions(&runtime.workspace_root);
     let (projects, recent_threads) = collect_projects_and_recent(&runtime.workspace_root);
+    let reminder = gcode_core::compute_reflect_reminder(&runtime.workspace_root);
     let mut snap = snapshot.write().await;
     snap.current_session_id = current_session_id.to_string();
     snap.sessions = sessions;
+    snap.inbox_count = reminder.inbox_count;
+    snap.reflect_due_count = if reminder.due {
+        reminder.new_feedback_count
+    } else {
+        0
+    };
     snap.projects = projects;
     snap.recent_threads = recent_threads;
 }

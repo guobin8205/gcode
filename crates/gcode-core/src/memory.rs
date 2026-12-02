@@ -507,6 +507,87 @@ pub fn record_reflect_rejection(workspace_root: &Path, reason: &str) -> Result<P
     Ok(path)
 }
 
+/// `/reflect` 跨会话自动提醒与候选收件箱状态（供状态栏展示与 Turn 结束提醒）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReflectReminderStatus {
+    pub due: bool,
+    pub new_feedback_count: usize,
+    pub days_since_last: Option<i64>,
+    pub inbox_count: usize,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ReflectStateFile {
+    last_reflect_at: Option<chrono::DateTime<Utc>>,
+}
+
+fn reflect_state_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".gcode").join("reflect_state.json")
+}
+
+/// 记录一次 `/reflect` 复盘完成时间戳，重置新增反馈计数基准。
+pub fn mark_reflect_completed(workspace_root: &Path) -> Result<()> {
+    let path = reflect_state_path(workspace_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let state = ReflectStateFile {
+        last_reflect_at: Some(Utc::now()),
+    };
+    fs::write(path, serde_json::to_string_pretty(&state)?)?;
+    Ok(())
+}
+
+/// 计算当前工作区是否达到 `/reflect` 提醒条件（新增 ≥ 10 条 Feedback，或距上次复盘 ≥ 7 天且有新反馈），
+/// 同时返回当前待确认候选记忆条数 `inbox_count`。
+pub fn compute_reflect_reminder(workspace_root: &Path) -> ReflectReminderStatus {
+    let inbox_count = load_memory_inbox(workspace_root).len();
+    let last_reflect_at = fs::read_to_string(reflect_state_path(workspace_root))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ReflectStateFile>(&raw).ok())
+        .and_then(|s| s.last_reflect_at);
+
+    let days_since_last = last_reflect_at.map(|ts| (Utc::now() - ts).num_days());
+    let dir = workspace_root.join(".gcode").join("sessions");
+    let mut new_feedback_count = 0usize;
+
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .collect();
+        files.sort();
+        files.reverse();
+
+        for path in files.into_iter().take(20) {
+            let Ok(file) = fs::File::open(&path) else {
+                continue;
+            };
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                let Ok(ev) = serde_json::from_str::<SessionEvent>(&line) else {
+                    continue;
+                };
+                if matches!(ev.kind, EventKind::Feedback { .. })
+                    && last_reflect_at.is_none_or(|since| ev.timestamp > since)
+                {
+                    new_feedback_count += 1;
+                }
+            }
+        }
+    }
+
+    let due = new_feedback_count >= 10
+        || (new_feedback_count > 0 && days_since_last.is_some_and(|d| d >= 7));
+
+    ReflectReminderStatus {
+        due,
+        new_feedback_count,
+        days_since_last,
+        inbox_count,
+    }
+}
+
 /// 收集当前工作区最近 N 个会话中的 `Feedback` 隐式信号摘要（供 `/reflect` 离线复盘使用）。
 pub fn collect_recent_feedback_summary(workspace_root: &Path, max_sessions: usize) -> String {
     let dir = workspace_root.join(".gcode").join("sessions");
