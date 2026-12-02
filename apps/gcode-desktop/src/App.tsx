@@ -282,6 +282,12 @@ export default function App() {
             break;
           case "status_message":
             showToast(notif.message);
+            if (
+              notif.message.includes("/memory review") ||
+              notif.message.includes("/reflect")
+            ) {
+              void refreshState();
+            }
             break;
           case "model_switched":
             setState((prev) => (prev ? { ...prev, model_id: notif.model_id } : prev));
@@ -307,22 +313,20 @@ export default function App() {
               setActiveTool(null);
               void refreshState();
             }
-            if (!ev.ignorable) {
-              setState((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      events: [...prev.events, ev],
-                      last_usage:
-                        ev.kind.type === "assistant_message" &&
-                        (ev.kind.usage.prompt_tokens > 0 ||
-                          ev.kind.usage.completion_tokens > 0)
-                          ? ev.kind.usage
-                          : prev.last_usage,
-                    }
-                  : prev
-              );
-            }
+            setState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    events: [...prev.events, ev],
+                    last_usage:
+                      ev.kind.type === "assistant_message" &&
+                      (ev.kind.usage.prompt_tokens > 0 ||
+                        ev.kind.usage.completion_tokens > 0)
+                        ? ev.kind.usage
+                        : prev.last_usage,
+                  }
+                : prev
+            );
             break;
           }
         }

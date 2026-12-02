@@ -385,6 +385,7 @@ impl AgentRuntime {
         let mut truncation_continues: usize = 0;
         let mut did_modify_files = false;
         let mut verify_retries: usize = 0;
+        let mut consecutive_tool_errors: usize = 0;
 
         loop {
             if cancel.is_cancelled() {
@@ -766,6 +767,37 @@ impl AgentRuntime {
                     },
                 )?;
                 let _ = tx.send(ServerNotification::EventAppended { event: fb });
+            }
+
+            // 统计工具连续失败突发（ToolErrorBurst），用于识别隐式失败信号（即使模型微调参数未触发死循环熔断）
+            if !cancel.is_cancelled() && !executed.is_empty() {
+                let all_failed = executed.iter().all(|(_, _, is_err)| *is_err);
+                if all_failed {
+                    consecutive_tool_errors += 1;
+                    if consecutive_tool_errors >= 3 {
+                        had_feedback_in_turn = true;
+                        let summary = executed
+                            .first()
+                            .map(|(c, out, _)| {
+                                let short: String = out.chars().take(120).collect();
+                                format!("{}: {short}", c.name)
+                            })
+                            .unwrap_or_default();
+                        let fb = self.store.append(
+                            turn_id,
+                            Some(step_id),
+                            EventKind::Feedback {
+                                signal: FeedbackSignal::ToolErrorBurst,
+                                model_id: self.profile.model_id.clone(),
+                                detail: summary,
+                            },
+                        )?;
+                        let _ = tx.send(ServerNotification::EventAppended { event: fb });
+                        consecutive_tool_errors = 0;
+                    }
+                } else {
+                    consecutive_tool_errors = 0;
+                }
             }
 
             let doom_state = if cancel.is_cancelled() {
@@ -1285,11 +1317,15 @@ impl AgentRuntime {
         };
 
         let parsed_val = gcode_models::json_repair::parse_tool_arguments(&raw);
-        let Some(arr) = parsed_val.as_array() else {
+        let items: Vec<&serde_json::Value> = if let Some(arr) = parsed_val.as_array() {
+            arr.iter().collect()
+        } else if parsed_val.is_object() {
+            vec![&parsed_val]
+        } else {
             return;
         };
         let mut added = 0usize;
-        for item in arr.iter().take(2) {
+        for item in items.into_iter().take(2) {
             let scope = item
                 .get("scope")
                 .and_then(|v| v.as_str())

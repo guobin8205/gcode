@@ -16,29 +16,42 @@ pub fn parse_tool_arguments(raw: &str) -> Value {
 }
 
 fn repair_json_str(input: &str) -> String {
-    // 1. 剥离可能包裹在外的 ```json ... ``` 代码块
+    // 1. 剥离可能包裹在外的 ```json ... ``` 代码块（兼容围栏前后还有说明文字）
     let mut s = input.trim();
-    if let Some(rest) = s.strip_prefix("```") {
-        let after_lang = rest
+    if let Some(fence_pos) = s.find("```") {
+        let after_fence = &s[fence_pos + 3..];
+        let after_lang = after_fence
             .find('\n')
-            .map(|i| &rest[i + 1..])
-            .unwrap_or(rest);
-        s = after_lang.trim_end().strip_suffix("```").unwrap_or(after_lang).trim();
+            .map(|i| &after_fence[i + 1..])
+            .unwrap_or(after_fence);
+        s = after_lang
+            .find("```")
+            .map(|end| &after_lang[..end])
+            .unwrap_or(after_lang)
+            .trim();
     }
 
-    // 2. 若前面有杂散非 JSON 文本，定位到第一个 '{'
-    if !s.starts_with('{')
-        && !s.starts_with('[')
-        && let Some(pos) = s.find('{')
-    {
-        s = &s[pos..];
+    // 2. 若前面有杂散非 JSON 文本，定位到第一个 '{' 或 '['（取更靠前者，兼容 JSON 数组）
+    if !s.starts_with('{') && !s.starts_with('[') {
+        let first_brace = s.find('{');
+        let first_bracket = s.find('[');
+        let start = match (first_brace, first_bracket) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(pos) = start {
+            s = &s[pos..];
+        }
     }
 
-    // 3. 字符串内裸换行转义 + 记录未闭合的引号与括号栈
+    // 3. 字符串内裸换行转义 + 记录未闭合的引号与括号栈（顶层结构闭合后自动截断尾随废话）
     let mut normalized = String::with_capacity(s.len() + 16);
     let mut in_string = false;
     let mut escaped = false;
     let mut stack: Vec<char> = Vec::new();
+    let mut entered_root = false;
 
     for ch in s.chars() {
         if in_string {
@@ -68,10 +81,12 @@ fn repair_json_str(input: &str) -> String {
                     in_string = true;
                 }
                 '{' => {
+                    entered_root = true;
                     normalized.push(ch);
                     stack.push('}');
                 }
                 '[' => {
+                    entered_root = true;
                     normalized.push(ch);
                     stack.push(']');
                 }
@@ -80,6 +95,9 @@ fn repair_json_str(input: &str) -> String {
                         stack.pop();
                     }
                     normalized.push(ch);
+                    if entered_root && stack.is_empty() {
+                        break;
+                    }
                 }
                 _ => normalized.push(ch),
             }
@@ -166,5 +184,11 @@ mod tests {
         let v2 = parse_tool_arguments(truncated);
         assert_eq!(v2["path"], "b.rs");
         assert_eq!(v2["start_anchor"], "1:abcd");
+
+        let wrapped_array = "好的，以下是提炼的经验：\n[{\"scope\":\"project\",\"text\":\"用 cargo test\"},]\n希望对你有帮助！";
+        let v3 = parse_tool_arguments(wrapped_array);
+        assert!(v3.is_array());
+        assert_eq!(v3.as_array().unwrap().len(), 1);
+        assert_eq!(v3[0]["text"], "用 cargo test");
     }
 }
