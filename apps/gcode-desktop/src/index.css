@@ -140,11 +140,19 @@ body,
   font-size: var(--chat-font-size, 15px);
   line-height: 1.72;
   color: var(--text-primary);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .chat-user-text {
   font-size: var(--chat-font-size, 15px);
   line-height: 1.65;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .code-text {

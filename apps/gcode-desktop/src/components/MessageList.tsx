@@ -191,7 +191,7 @@ const ThinkingRow: React.FC<{ text: string; defaultOpen: boolean }> = ({
         <span>已思考 · {text.length} 字</span>
       </button>
       {open && (
-        <div className="mt-1 ml-2 border-l border-[var(--border-strong)] pl-3.5 py-1 text-sm leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap max-h-80 overflow-auto">
+        <div className="mt-1 ml-2 border-l border-[var(--border-strong)] pl-3.5 py-1 text-sm leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap break-words [overflow-wrap:anywhere] max-h-80 overflow-auto">
           {text}
         </div>
       )}
@@ -572,18 +572,18 @@ export const MessageList: React.FC<MessageListProps> = ({
         : "max-w-3xl";
 
   return (
-    <div className="flex-1 overflow-y-auto px-6 py-5 select-text">
-      <div className={`mx-auto ${containerWidthClass} space-y-4`}>
+    <div className="flex-1 overflow-y-auto overflow-x-hidden px-6 py-5 select-text">
+      <div className={`mx-auto ${containerWidthClass} min-w-0 space-y-4`}>
         {blocks.map((block) => {
           // Codex 风格：用户消息统一左对齐中性暗块，不再使用蓝色右对齐聊天气泡
           if (block.kind === "user") {
             return (
               <div
                 key={block.key}
-                className="group rounded-lg border border-[var(--border-subtle)] bg-[var(--user-bubble)] px-3.5 py-2.5"
+                className="group min-w-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--user-bubble)] px-3.5 py-2.5"
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="chat-user-text whitespace-pre-wrap text-[var(--text-primary)]">
+                <div className="flex min-w-0 items-start justify-between gap-3">
+                  <div className="chat-user-text flex-1 min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[var(--text-primary)]">
                     {block.text}
                   </div>
                   <div className="flex shrink-0 items-center gap-1 opacity-0 transition group-hover:opacity-100 select-none">
@@ -628,7 +628,7 @@ export const MessageList: React.FC<MessageListProps> = ({
             return (
               <div
                 key={block.key}
-                className={`rounded-md border px-3 py-1.5 text-xs ${
+                className={`rounded-md border px-3 py-1.5 text-xs break-words [overflow-wrap:anywhere] ${
                   block.isError
                     ? "border-red-500/25 bg-red-500/8 text-red-300"
                     : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 text-[var(--text-muted)]"
@@ -650,7 +650,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                     if (!isBlock) {
                       return (
                         <code
-                          className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--text-primary)]"
+                          className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--text-primary)] break-all"
                           {...props}
                         >
                           {children}
