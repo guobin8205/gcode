@@ -23,11 +23,56 @@ async fn pick_workspace_folder(app: tauri::AppHandle) -> Option<String> {
     rx.await.ok().flatten()
 }
 
-fn main() {
-    let workspace = std::env::args()
-        .nth(1)
+fn resolve_startup_workspace() -> PathBuf {
+    if let Some(arg) = std::env::args().nth(1) {
+        let p = PathBuf::from(arg);
+        if p.is_dir() {
+            return p;
+        }
+    }
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let is_exe_build_dir = |p: &PathBuf| -> bool {
+        if let Some(ed) = &exe_dir
+            && p == ed
+        {
+            return true;
+        }
+        let s = p.to_string_lossy().to_lowercase();
+        s.ends_with("\\target\\release")
+            || s.ends_with("/target/release")
+            || s.ends_with("\\target\\debug")
+            || s.ends_with("/target/debug")
+    };
+
+    // 优先恢复上次使用的真实项目（过滤掉 exe 所在的 target/release 目录）
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    {
+        let reg = home.join(".gcode").join("workspaces.json");
+        if let Ok(raw) = std::fs::read_to_string(&reg)
+            && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            for item in list {
+                let p = PathBuf::from(item);
+                if p.is_dir() && !is_exe_build_dir(&p) {
+                    return p;
+                }
+            }
+        }
+        let scratch = home.join(".gcode").join("scratch");
+        let _ = std::fs::create_dir_all(&scratch);
+        return scratch;
+    }
+
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn main() {
+    let workspace = resolve_startup_workspace();
 
     let bind: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
 
