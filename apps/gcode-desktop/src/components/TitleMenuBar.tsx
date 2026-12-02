@@ -133,14 +133,12 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
       <div className="flex items-center gap-1">
         <div
           data-tauri-drag-region
-          className="mr-1.5 flex items-center gap-1.5"
+          title="gcode"
+          className="mr-1 flex items-center"
         >
           <div className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--text-primary)] text-[11px] font-bold text-[var(--bg-primary)]">
             G
           </div>
-          <span className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-            gcode
-          </span>
         </div>
 
         {menus.map((menu) => {
