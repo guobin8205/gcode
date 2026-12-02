@@ -565,6 +565,10 @@ pub fn compute_reflect_reminder(workspace_root: &Path) -> ReflectReminderStatus 
                 continue;
             };
             for line in BufReader::new(file).lines().map_while(Result::ok) {
+                // 快速字符串预过滤：跳过 99% 不含 feedback 的巨型工具/正文行，避免启动卡顿
+                if !line.contains("\"feedback\"") {
+                    continue;
+                }
                 let Ok(ev) = serde_json::from_str::<SessionEvent>(&line) else {
                     continue;
                 };

@@ -226,17 +226,7 @@ impl EventStore {
 
         let mut out = Vec::with_capacity(candidates.len());
         for (session_id, path) in candidates {
-            let (turns, preview) = match EventStore::open_or_create(&path) {
-                Ok(store) => {
-                    let active = store.active_turns();
-                    let first = active
-                        .first()
-                        .map(|(_, s, _)| s.lines().next().unwrap_or(s).chars().take(48).collect())
-                        .unwrap_or_else(|| "(空会话)".to_string());
-                    (active.len(), first)
-                }
-                Err(_) => (0, "(读取失败)".to_string()),
-            };
+            let (turns, preview) = scan_session_summary_fast(&path);
             out.push(SessionSummary {
                 session_id,
                 path,
@@ -334,6 +324,47 @@ impl EventStore {
         }
         messages
     }
+}
+
+/// 轻量流式扫描单个会话 JSONL 摘要：通过字符串预过滤跳过 99% 的超大工具/正文行，
+/// 仅反序列化 `turn_started` 与 `turn_forked` 事件以计算活跃轮次数与首条预览。
+fn scan_session_summary_fast(path: &Path) -> (usize, String) {
+    let Ok(file) = fs::File::open(path) else {
+        return (0, "(读取失败)".to_string());
+    };
+    let mut active_turns: Vec<(u64, String)> = Vec::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if !line.contains("\"turn_started\"") && !line.contains("\"turn_forked\"") {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<SessionEvent>(&line) else {
+            continue;
+        };
+        if ev.ignorable {
+            continue;
+        }
+        match ev.kind {
+            EventKind::TurnStarted { user_input, .. } => {
+                let snippet: String = user_input
+                    .lines()
+                    .next()
+                    .unwrap_or(&user_input)
+                    .chars()
+                    .take(48)
+                    .collect();
+                active_turns.push((ev.turn_id, snippet));
+            }
+            EventKind::TurnForked { target_turn_id, .. } => {
+                active_turns.retain(|(tid, _)| *tid < target_turn_id);
+            }
+            _ => {}
+        }
+    }
+    let first = active_turns
+        .first()
+        .map(|(_, s)| s.clone())
+        .unwrap_or_else(|| "(空会话)".to_string());
+    (active_turns.len(), first)
 }
 
 #[cfg(test)]

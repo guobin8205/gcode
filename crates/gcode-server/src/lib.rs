@@ -188,6 +188,8 @@ enum ServerTask {
         workspace: PathBuf,
         session_id: String,
     },
+    /// 启动后在后台异步连接 MCP Server，避免阻塞桌面端首屏窗口弹出。
+    LoadMcp,
 }
 
 struct ServerState {
@@ -255,6 +257,7 @@ pub async fn start_server(
         approval_broker.clone(),
         question_broker.clone(),
         true,
+        false,
     )
     .await?;
 
@@ -272,7 +275,7 @@ pub async fn start_server(
     let (task_tx, mut task_rx) = mpsc::unbounded_channel::<ServerTask>();
 
     let state = Arc::new(ServerState {
-        task_tx,
+        task_tx: task_tx.clone(),
         approval_broker: approval_broker.clone(),
         question_broker: question_broker.clone(),
         policy: std::sync::RwLock::new(policy),
@@ -282,6 +285,8 @@ pub async fn start_server(
         cancel_queue: Mutex::new(VecDeque::new()),
         turn_counter: Mutex::new(initial_turn),
     });
+    // 窗口秒开后在后台静默连接 MCP Server 并刷新工具列表
+    let _ = task_tx.send(ServerTask::LoadMcp);
 
     // 转发器：接收 AgentRuntime 推送的 ServerNotification，实时更新快照并广播给所有 WebSocket 客户端
     let fwd_snapshot = snapshot.clone();
@@ -502,6 +507,7 @@ pub async fn start_server(
                             worker_approval.clone(),
                             worker_question.clone(),
                             true,
+                            false,
                         )
                         .await
                         {
@@ -510,6 +516,7 @@ pub async fn start_server(
                                 runtime = new_rt;
                                 cur_session_id = new_sid;
                                 cur_profile = new_prof;
+                                let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
                             }
                             Err(e) => {
                                 let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
@@ -560,12 +567,14 @@ pub async fn start_server(
                                 worker_approval.clone(),
                                 worker_question.clone(),
                                 false,
+                                false,
                             )
                             .await
                             {
                                 sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
                                 runtime = new_rt;
                                 cur_profile = new_prof;
+                                let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
                             }
                         }
                     }
@@ -608,11 +617,13 @@ pub async fn start_server(
                         worker_approval.clone(),
                         worker_question.clone(),
                         false,
+                        false,
                     )
                     .await
                     {
                         sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
                         runtime = new_rt;
+                        let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
                         cur_session_id = new_sid;
                         cur_profile = new_prof;
                         *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
@@ -648,12 +659,14 @@ pub async fn start_server(
                         worker_approval.clone(),
                         worker_question.clone(),
                         false,
+                        false,
                     )
                     .await
                     {
                         Ok((mut new_rt, new_sid, new_prof)) => {
                             sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
                             runtime = new_rt;
+                            let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
                             cur_session_id = new_sid;
                             cur_profile = new_prof;
                             *worker_state.turn_counter.lock().unwrap() = 0;
@@ -831,12 +844,14 @@ pub async fn start_server(
                         worker_approval.clone(),
                         worker_question.clone(),
                         true,
+                        false,
                     )
                     .await
                     {
                         Ok((mut new_rt, new_sid, new_prof)) => {
                             sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
                             runtime = new_rt;
+                            let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
                             cur_session_id = new_sid;
                             cur_profile = new_prof;
                             *worker_state.turn_counter.lock().unwrap() =
@@ -860,6 +875,25 @@ pub async fn start_server(
                             });
                         }
                     }
+                }
+                ServerTask::LoadMcp => {
+                    runtime.load_mcp_servers().await;
+                    let cfg = load_gcode_config(&runtime.workspace_root);
+                    let tools = runtime
+                        .tools
+                        .definitions()
+                        .into_iter()
+                        .map(|d| ToolItemDto {
+                            enabled: !cfg.disabled_tools.iter().any(|dis| dis == &d.name),
+                            is_builtin: is_builtin_core_tool(&d.name),
+                            name: d.name,
+                            description: d.description,
+                        })
+                        .collect();
+                    let mcp_status = runtime.mcp_manager.format_status();
+                    let mut snap = worker_snapshot.write().await;
+                    snap.tools = tools;
+                    snap.mcp_status = mcp_status;
                 }
             }
         }
@@ -1690,6 +1724,7 @@ async fn build_runtime_for_workspace(
     approval: Arc<ChannelApprovalHandler>,
     question: Arc<ChannelQuestionHandler>,
     continue_latest: bool,
+    load_mcp_now: bool,
 ) -> Result<(AgentRuntime, String, Option<String>)> {
     let gcode_cfg = load_gcode_config(workspace);
     let effective_profile = profile_opt.or_else(|| gcode_cfg.default_profile.clone());
@@ -1763,7 +1798,9 @@ async fn build_runtime_for_workspace(
     }
     runtime.enable_subagent_tool();
     runtime.enable_ask_user_tool(question);
-    runtime.load_mcp_servers().await;
+    if load_mcp_now {
+        runtime.load_mcp_servers().await;
+    }
 
     Ok((runtime, session_id, resolved_profile_name))
 }
@@ -1871,6 +1908,7 @@ fn build_snapshot(
     };
 
     let (available_profiles, profile_items) = collect_profile_items(&runtime.workspace_root);
+    let reminder = gcode_core::compute_reflect_reminder(&runtime.workspace_root);
 
     AppStateSnapshot {
         workspace: runtime.workspace_root.display().to_string(),
@@ -1896,10 +1934,11 @@ fn build_snapshot(
         mcp_status: runtime.mcp_manager.format_status(),
         pending_approval: None,
         pending_question: None,
-        inbox_count: gcode_core::compute_reflect_reminder(&runtime.workspace_root).inbox_count,
-        reflect_due_count: {
-            let r = gcode_core::compute_reflect_reminder(&runtime.workspace_root);
-            if r.due { r.new_feedback_count } else { 0 }
+        inbox_count: reminder.inbox_count,
+        reflect_due_count: if reminder.due {
+            reminder.new_feedback_count
+        } else {
+            0
         },
     }
 }

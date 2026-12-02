@@ -448,7 +448,10 @@ export default function App() {
             projects={state.projects || []}
             recentThreads={state.recent_threads || []}
             currentSessionId={state.current_session_id}
-            toolCount={state.tools.length}
+            toolCount={
+              (state.skills?.length || 0) +
+              state.tools.filter((t) => !t.is_builtin).length
+            }
             onNewSession={(ws) => {
               void createNewSession(ws).then(refreshState);
             }}

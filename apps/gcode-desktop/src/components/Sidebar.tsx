@@ -525,7 +525,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <span className="flex items-center gap-2">
             <Wrench className="h-4 w-4" />
-            <span>工具与 MCP</span>
+            <span>技能与扩展</span>
           </span>
           <span className="text-xs text-[var(--text-muted)] tabular-nums">
             {toolCount}
