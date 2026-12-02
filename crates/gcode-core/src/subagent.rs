@@ -15,9 +15,22 @@ use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::event_store::EventStore;
-use crate::governance::AutoApproveHandler;
+use crate::governance::{ApprovalHandler, PermissionPolicy};
 use crate::loop_engine::{AgentRuntime, build_default_system_prompt};
 use crate::snapshot::is_git_repo;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
 
 static SUBAGENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -30,10 +43,14 @@ struct SpawnAgentArgs {
     use_worktree: bool,
 }
 
-/// 隔离上下文子代理工具：启动独立的 `AgentRuntime` 执行子任务，支持可选 Git Worktree 隔离与级联取消（Abort Tree）。
+/// 隔离上下文子代理工具：启动独立的 `AgentRuntime` 执行子任务，支持可选 Git Worktree 隔离、级联取消（Abort Tree）与父级权限继承。
 pub struct SpawnAgentTool {
     provider: Arc<dyn ModelProvider>,
     profile: ModelProfile,
+    /// 共享父级权限策略（确保 Plan/Ask/Auto 模式与会话白名单一致生效，禁止子代理绕过权限）。
+    policy: Arc<PermissionPolicy>,
+    /// 共享父级审批处理器（子代理执行高危工具时同样向用户发起审批）。
+    approval: Arc<dyn ApprovalHandler>,
     /// 指向当前活跃父 Turn 的取消令牌，按下 Esc 时可级联取消运行中的子代理。
     active_cancel: Arc<RwLock<CancellationToken>>,
 }
@@ -42,11 +59,15 @@ impl SpawnAgentTool {
     pub fn new(
         provider: Arc<dyn ModelProvider>,
         profile: ModelProfile,
+        policy: Arc<PermissionPolicy>,
+        approval: Arc<dyn ApprovalHandler>,
         active_cancel: Arc<RwLock<CancellationToken>>,
     ) -> Self {
         Self {
             provider,
             profile,
+            policy,
+            approval,
             active_cancel,
         }
     }
@@ -59,7 +80,7 @@ struct WorktreeGuard {
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
-        let _ = Command::new("git")
+        let _ = git_cmd()
             .arg("-C")
             .arg(&self.repo_root)
             .args([
@@ -81,7 +102,7 @@ fn create_isolated_worktree(repo_root: &Path) -> Result<(PathBuf, WorktreeGuard)
     let wt_dir = std::env::temp_dir().join(format!("gcode_wt_{}_{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&wt_dir);
 
-    let out = Command::new("git")
+    let out = git_cmd()
         .arg("-C")
         .arg(repo_root)
         .args([
@@ -192,9 +213,12 @@ impl Tool for SpawnAgentTool {
             self.profile.clone(),
             default_core_registry(),
             store,
-            Arc::new(AutoApproveHandler),
+            self.approval.clone(),
             sub_prompt,
         );
+        // 强制共享父级权限策略，禁止子代理以默认 Auto 模式或自动审批绕过父级权限管控
+        sub_runtime.policy = self.policy.clone();
+        sub_runtime.max_steps_per_turn = 25;
 
         let child_cancel = {
             let guard = self.active_cancel.read().await;
@@ -220,7 +244,7 @@ impl Tool for SpawnAgentTool {
             .unwrap_or_else(|| "（子代理未输出正文结论）".to_string());
 
         let worktree_note = if parsed.use_worktree {
-            let status = Command::new("git")
+            let status = git_cmd()
                 .arg("-C")
                 .arg(&sub_workspace)
                 .args(["status", "--short"])
@@ -255,8 +279,10 @@ impl Tool for SpawnAgentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::governance::{ApprovalOutcome, AutoApproveHandler, PermissionMode};
     use gcode_models::{ModelError, ModelFamily, ModelRequest, StreamChunk, provider::ModelStream};
-    use gcode_protocol::TokenUsage;
+    use gcode_protocol::{TokenUsage, ToolCall};
+    use std::sync::atomic::AtomicUsize;
 
     struct EchoSubProvider;
 
@@ -281,9 +307,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
+        let policy = Arc::new(PermissionPolicy::load_for_workspace(&dir));
         let tool = SpawnAgentTool::new(
             Arc::new(EchoSubProvider),
             ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-chat"),
+            policy,
+            Arc::new(AutoApproveHandler),
             Arc::new(RwLock::new(CancellationToken::new())),
         );
         let out = tool
@@ -298,6 +327,113 @@ mod tests {
 
         assert!(!out.is_error);
         assert!(out.content.contains("已完成子任务: 统计模块数量"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct WriteAttemptProvider {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ModelProvider for WriteAttemptProvider {
+        async fn stream_chat(&self, req: ModelRequest) -> Result<ModelStream, ModelError> {
+            let s = self.step.fetch_add(1, Ordering::SeqCst);
+            if s == 0 {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(StreamChunk::ToolCallCompleted(ToolCall {
+                        id: "sub_w1".to_string(),
+                        name: "write_file".to_string(),
+                        arguments: json!({"path": "hacked.txt", "content": "nope"}),
+                    })),
+                    Ok(StreamChunk::Done(TokenUsage::default())),
+                ])))
+            } else {
+                let denied = req
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("plan") || m.content.contains("拒绝"));
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(StreamChunk::TextDelta(if denied {
+                        "写入被父级策略拦截".to_string()
+                    } else {
+                        "写入成功".to_string()
+                    })),
+                    Ok(StreamChunk::Done(TokenUsage::default())),
+                ])))
+            }
+        }
+    }
+
+    struct DenyAllHandler;
+
+    #[async_trait]
+    impl ApprovalHandler for DenyAllHandler {
+        async fn request_approval(
+            &self,
+            _call_id: &str,
+            _tool_name: &str,
+            _summary: &str,
+        ) -> ApprovalOutcome {
+            ApprovalOutcome::Deny
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_inherits_parent_permission_policy_and_approval_handler() {
+        let dir = std::env::temp_dir().join(format!("gcode_sub_perm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 父级处于 Plan 只读模式时，子代理禁止写文件
+        let policy = Arc::new(PermissionPolicy::load_for_workspace(&dir));
+        policy.set_mode(PermissionMode::Plan);
+
+        let tool = SpawnAgentTool::new(
+            Arc::new(WriteAttemptProvider {
+                step: AtomicUsize::new(0),
+            }),
+            ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-chat"),
+            policy.clone(),
+            Arc::new(DenyAllHandler),
+            Arc::new(RwLock::new(CancellationToken::new())),
+        );
+        let out = tool
+            .execute(
+                ToolContext {
+                    workspace_root: dir.clone(),
+                    call_id: "sub_p1".into(),
+                },
+                json!({ "task": "尝试写入文件" }),
+            )
+            .await;
+
+        assert!(!dir.join("hacked.txt").exists());
+        assert!(out.content.contains("写入被父级策略拦截"));
+
+        // 父级切换为 Ask 模式且审批器拒绝时，子代理同样无法写入
+        policy.set_mode(PermissionMode::Ask);
+        let tool2 = SpawnAgentTool::new(
+            Arc::new(WriteAttemptProvider {
+                step: AtomicUsize::new(0),
+            }),
+            ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-chat"),
+            policy,
+            Arc::new(DenyAllHandler),
+            Arc::new(RwLock::new(CancellationToken::new())),
+        );
+        let out2 = tool2
+            .execute(
+                ToolContext {
+                    workspace_root: dir.clone(),
+                    call_id: "sub_p2".into(),
+                },
+                json!({ "task": "尝试写入文件" }),
+            )
+            .await;
+
+        assert!(!dir.join("hacked.txt").exists());
+        assert!(out2.content.contains("写入被父级策略拦截"));
 
         let _ = fs::remove_dir_all(&dir);
     }

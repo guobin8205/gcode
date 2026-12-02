@@ -254,6 +254,10 @@ impl AnthropicStreamAccumulator {
                 if let Some(u) = val.get("usage") {
                     self.update_usage(u);
                 }
+                if val.pointer("/delta/stop_reason").and_then(Value::as_str) == Some("max_tokens") {
+                    self.active_tools.clear();
+                    out.push(StreamChunk::Truncated("max_tokens".to_string()));
+                }
             }
             "message_stop" => {
                 out.push(StreamChunk::Done(self.usage.clone()));

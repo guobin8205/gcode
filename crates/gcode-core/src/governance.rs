@@ -80,25 +80,133 @@ struct PersistedPermissions {
 #[derive(Debug, Default)]
 pub struct PermissionPolicy {
     mode: Mutex<PermissionMode>,
+    /// 仅当前会话有效的放行键（如 `shell:cargo test`、`spawn_agent` 等）。
     session_allowed: Mutex<HashSet<String>>,
+    /// 持久化到 `.gcode/permissions.json` 的安全工具白名单（永不持久化裸 `shell`）。
+    persisted_allowed: Mutex<HashSet<String>>,
     persist_path: Option<PathBuf>,
+}
+
+/// 从 `shell` 命令字符串提取会话级放行的作用域键，防止批准一条安全命令后放行所有 shell 命令。
+pub fn shell_permission_scope(command: &str) -> String {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return "shell:exact:".to_string();
+    }
+
+    // 包含管道、重定向、链式执行或子命令替换的复合命令，绝不放宽为前缀白名单，只精确匹配整条命令
+    let has_shell_meta = trimmed.contains(';')
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains('|')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains('\n');
+    if has_shell_meta {
+        return format!("shell:exact:{trimmed}");
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some(first_raw) = tokens.first() else {
+        return format!("shell:exact:{trimmed}");
+    };
+    let first = first_raw.to_ascii_lowercase();
+    let base = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&first)
+        .trim_end_matches(".exe");
+
+    // 破坏性或高风险命令：绝不按前缀放行，只允许精确匹配本条命令
+    if matches!(
+        base,
+        "rm" | "del"
+            | "erase"
+            | "rmdir"
+            | "rd"
+            | "remove-item"
+            | "ri"
+            | "format"
+            | "diskpart"
+            | "shutdown"
+            | "reboot"
+            | "kill"
+            | "taskkill"
+            | "stop-process"
+            | "chmod"
+            | "chown"
+            | "dd"
+            | "mkfs"
+            | "sudo"
+            | "su"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "sh"
+            | "bash"
+    ) {
+        return format!("shell:exact:{trimmed}");
+    }
+
+    // 多子命令 CLI 按 `<cmd> <subcmd>` 细分作用域（并对危险 git 子命令收紧为精确匹配）
+    if matches!(
+        base,
+        "cargo"
+            | "git"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "npx"
+            | "python"
+            | "python3"
+            | "pip"
+            | "pip3"
+            | "go"
+            | "docker"
+            | "kubectl"
+            | "dotnet"
+    ) {
+        if let Some(sub_raw) = tokens.get(1)
+            && !sub_raw.starts_with('-')
+        {
+            let sub = sub_raw.to_ascii_lowercase();
+            if base == "git"
+                && matches!(
+                    sub.as_str(),
+                    "push" | "reset" | "clean" | "checkout" | "rebase" | "merge" | "branch"
+                )
+            {
+                return format!("shell:exact:{trimmed}");
+            }
+            return format!("shell:{base} {sub}");
+        }
+    }
+
+    format!("shell:{base}")
 }
 
 impl PermissionPolicy {
     /// 从 `<workspace>/.gcode/permissions.json` 加载已保存的放行白名单。
     pub fn load_for_workspace(workspace_root: &Path) -> Self {
         let persist_path = workspace_root.join(".gcode").join("permissions.json");
-        let mut allowed = HashSet::new();
+        let mut persisted = HashSet::new();
         if let Ok(raw) = fs::read_to_string(&persist_path)
             && let Ok(parsed) = serde_json::from_str::<PersistedPermissions>(&raw)
         {
             for t in parsed.allowed_tools {
-                allowed.insert(t);
+                // 安全加固：忽略历史配置中可能残留的裸 "shell" / "spawn_agent" 全局放行条目
+                if t == "shell" || t == "spawn_agent" {
+                    continue;
+                }
+                persisted.insert(t);
             }
         }
         Self {
             mode: Mutex::new(PermissionMode::Auto),
-            session_allowed: Mutex::new(allowed),
+            session_allowed: Mutex::new(HashSet::new()),
+            persisted_allowed: Mutex::new(persisted),
             persist_path: Some(persist_path),
         }
     }
@@ -116,7 +224,22 @@ impl PermissionPolicy {
         }
     }
 
+    /// 评估无参工具调用（兼容旧接口；对 `shell` 请优先使用 [`Self::evaluate_call`]）。
     pub fn evaluate(&self, tool_name: &str) -> PermissionDecision {
+        self.evaluate_with_key(tool_name, tool_name)
+    }
+
+    /// 结合工具参数评估权限（对 `shell` 自动按命令前缀作用域匹配，避免一次放行导致全部命令免审）。
+    pub fn evaluate_call(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> PermissionDecision {
+        let key = permission_scope_key(tool_name, args);
+        self.evaluate_with_key(tool_name, &key)
+    }
+
+    fn evaluate_with_key(&self, tool_name: &str, scope_key: &str) -> PermissionDecision {
         let mode = self.mode();
         if mode == PermissionMode::Yolo {
             return PermissionDecision::Allow;
@@ -133,7 +256,12 @@ impl PermissionPolicy {
             };
         }
         if let Ok(allowed) = self.session_allowed.lock()
-            && allowed.contains(tool_name)
+            && allowed.contains(scope_key)
+        {
+            return PermissionDecision::Allow;
+        }
+        if let Ok(allowed) = self.persisted_allowed.lock()
+            && allowed.contains(scope_key)
         {
             return PermissionDecision::Allow;
         }
@@ -156,11 +284,24 @@ impl PermissionPolicy {
         }
     }
 
-    /// 将指定工具加入自动放行白名单，并同步持久化到 `<workspace>/.gcode/permissions.json`。
+    /// 将指定工具（或作用域键）加入本会话放行白名单。
+    /// 安全约定：`shell` 与 `spawn_agent` 仅在当前会话内存中生效，绝不持久化写入 `.gcode/permissions.json`。
     pub fn allow_for_session(&self, tool_name: &str) {
-        let snapshot = if let Ok(mut allowed) = self.session_allowed.lock() {
+        if let Ok(mut allowed) = self.session_allowed.lock() {
             allowed.insert(tool_name.to_string());
-            let mut list: Vec<String> = allowed.iter().cloned().collect();
+        }
+
+        // 仅对非 shell / 非子代理的普通工具持久化到工作区白名单
+        if tool_name == "shell"
+            || tool_name.starts_with("shell:")
+            || tool_name == "spawn_agent"
+        {
+            return;
+        }
+
+        let snapshot = if let Ok(mut persisted) = self.persisted_allowed.lock() {
+            persisted.insert(tool_name.to_string());
+            let mut list: Vec<String> = persisted.iter().cloned().collect();
             list.sort();
             Some(list)
         } else {
@@ -177,6 +318,21 @@ impl PermissionPolicy {
                 let _ = fs::write(path, json);
             }
         }
+    }
+
+    /// 按工具与参数计算作用域键并加入本会话放行白名单（`shell` 按命令前缀限定，不全局放行）。
+    pub fn allow_call_for_session(&self, tool_name: &str, args: &serde_json::Value) {
+        let key = permission_scope_key(tool_name, args);
+        self.allow_for_session(&key);
+    }
+}
+
+fn permission_scope_key(tool_name: &str, args: &serde_json::Value) -> String {
+    if tool_name == "shell" {
+        let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        shell_permission_scope(cmd)
+    } else {
+        tool_name.to_string()
     }
 }
 
@@ -329,9 +485,10 @@ impl QuestionHandler for ChannelQuestionHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn session_allowlist_promotes_ask_to_allow_and_persists() {
+    fn session_allowlist_scopes_shell_commands_and_never_persists_shell() {
         let dir = std::env::temp_dir().join(format!("gcode_perm_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -339,14 +496,37 @@ mod tests {
         let policy = PermissionPolicy::load_for_workspace(&dir);
         // 默认 Auto 模式下文件编辑自动放行，shell 需询问
         assert_eq!(policy.evaluate("edit_file"), PermissionDecision::Allow);
-        assert_eq!(policy.evaluate("shell"), PermissionDecision::Ask);
+        let cargo_test = json!({ "command": "cargo test --workspace" });
+        let cargo_test_2 = json!({ "command": "cargo test -p gcode-core" });
+        let rm_cmd = json!({ "command": "rm -rf /tmp/foo" });
+        let chained_cmd = json!({ "command": "cargo test; rm -rf ." });
 
-        policy.allow_for_session("shell");
-        assert_eq!(policy.evaluate("shell"), PermissionDecision::Allow);
+        assert_eq!(
+            policy.evaluate_call("shell", &cargo_test),
+            PermissionDecision::Ask
+        );
 
-        // 重启后自动加载持久化白名单
+        // 本会话放行 `cargo test` 后，只放行同类 `cargo test`，绝不放行其他危险或链式命令
+        policy.allow_call_for_session("shell", &cargo_test);
+        assert_eq!(
+            policy.evaluate_call("shell", &cargo_test_2),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate_call("shell", &rm_cmd),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            policy.evaluate_call("shell", &chained_cmd),
+            PermissionDecision::Ask
+        );
+
+        // 重启后不应持久化 shell 放行记录
         let reloaded = PermissionPolicy::load_for_workspace(&dir);
-        assert_eq!(reloaded.evaluate("shell"), PermissionDecision::Allow);
+        assert_eq!(
+            reloaded.evaluate_call("shell", &cargo_test),
+            PermissionDecision::Ask
+        );
 
         // 切换到 Yolo 模式放行一切；切换到 Ask 模式恢复严格询问
         reloaded.set_mode(PermissionMode::Yolo);
@@ -355,5 +535,23 @@ mod tests {
         assert_eq!(reloaded.evaluate("edit_file"), PermissionDecision::Ask);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_permission_scope_restricts_dangerous_and_compound_commands() {
+        assert_eq!(shell_permission_scope("cargo test --all"), "shell:cargo test");
+        assert_eq!(shell_permission_scope("git status -s"), "shell:git status");
+        assert_eq!(
+            shell_permission_scope("git push --force"),
+            "shell:exact:git push --force"
+        );
+        assert_eq!(
+            shell_permission_scope("rm foo.txt"),
+            "shell:exact:rm foo.txt"
+        );
+        assert_eq!(
+            shell_permission_scope("cargo test; echo hi"),
+            "shell:exact:cargo test; echo hi"
+        );
     }
 }

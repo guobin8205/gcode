@@ -305,7 +305,7 @@ impl ResponsesSseStream {
                     }
                 }
             }
-            "response.completed" => {
+            "response.completed" | "response.incomplete" => {
                 if let Some(usage) = v.pointer("/response/usage") {
                     self.usage.prompt_tokens = usage
                         .get("input_tokens")
@@ -319,6 +319,17 @@ impl ResponsesSseStream {
                         .pointer("/input_tokens_details/cached_tokens")
                         .and_then(|n| n.as_u64())
                         .unwrap_or(0);
+                }
+                let is_incomplete = event_type == "response.incomplete"
+                    || v.pointer("/response/status").and_then(|s| s.as_str()) == Some("incomplete");
+                if is_incomplete {
+                    self.pending_calls.clear();
+                    let reason = v
+                        .pointer("/response/incomplete_details/reason")
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("max_output_tokens")
+                        .to_string();
+                    self.pending.push(Ok(StreamChunk::Truncated(reason)));
                 }
                 if !self.finished {
                     self.finished = true;

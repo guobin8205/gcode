@@ -112,6 +112,8 @@ pub enum StreamChunk {
     TextDelta(String),
     ReasoningDelta(String),
     ToolCallCompleted(ToolCall),
+    /// 模型输出因触及长度/Token 上限被截断（如 OpenAI `length`、Anthropic `max_tokens`）。
+    Truncated(String),
     Done(TokenUsage),
 }
 

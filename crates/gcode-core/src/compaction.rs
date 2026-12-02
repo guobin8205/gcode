@@ -14,6 +14,9 @@ pub const DEFAULT_MICRO_COMPACT_THRESHOLD: usize = 64_000;
 pub const DEFAULT_AUTO_COMPACT_THRESHOLD: usize = 160_000;
 /// Micro-Compaction 保留完整的最近工具输出条数。
 pub const DEFAULT_KEEP_RECENT_TOOLS: usize = 4;
+/// Micro-Compaction 折叠边界分块步长：每累计满该数量的新工具结果才推进一次折叠边界，
+/// 使同一批次内的历史前缀字节级完全不变，最大化 KV Cache（Prefix Cache）命中率。
+pub const DEFAULT_MICRO_COMPACT_CHUNK: usize = 8;
 /// 早期工具输出折叠阈值（字符数）。
 pub const DEFAULT_MAX_OLD_TOOL_CHARS: usize = 600;
 
@@ -59,13 +62,29 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
         .sum()
 }
 
-/// 第一阶段：Micro-Compaction（无损优先）。
-/// 保留最近 `keep_recent_tool_results` 条 `Role::Tool` 的完整内容；
-/// 对更早且超长的工具输出做首尾摘要折叠，显著降低上下文体积且不改动 JSONL 日志。
+/// 第一阶段：Micro-Compaction（无损优先 + KV Cache 友好）。
+/// 按 `DEFAULT_MICRO_COMPACT_CHUNK` 对齐折叠边界，避免每一步滑动窗口导致历史前缀反复变更、击穿 Prefix Cache。
 pub fn micro_compact_messages(
+    messages: Vec<Message>,
+    keep_recent_tool_results: usize,
+    max_old_tool_chars: usize,
+) -> Vec<Message> {
+    micro_compact_messages_chunked(
+        messages,
+        keep_recent_tool_results,
+        max_old_tool_chars,
+        DEFAULT_MICRO_COMPACT_CHUNK,
+    )
+}
+
+/// 分块对齐的 Micro-Compaction：
+/// 至少保留最近 `keep_recent_tool_results` 条 `Role::Tool` 的完整内容，
+/// 并将折叠边界向下对齐到 `chunk_size` 的整数倍（`chunk_size <= 1` 时退化为逐条滑动）。
+pub fn micro_compact_messages_chunked(
     mut messages: Vec<Message>,
     keep_recent_tool_results: usize,
     max_old_tool_chars: usize,
+    chunk_size: usize,
 ) -> Vec<Message> {
     let tool_indices: Vec<usize> = messages
         .iter()
@@ -77,7 +96,16 @@ pub fn micro_compact_messages(
         return messages;
     }
 
-    let cutoff = tool_indices.len() - keep_recent_tool_results;
+    let raw_cutoff = tool_indices.len() - keep_recent_tool_results;
+    let cutoff = if chunk_size > 1 {
+        (raw_cutoff / chunk_size) * chunk_size
+    } else {
+        raw_cutoff
+    };
+    if cutoff == 0 {
+        return messages;
+    }
+
     for &idx in &tool_indices[..cutoff] {
         let content = &messages[idx].content;
         let char_len = content.chars().count();
@@ -269,25 +297,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn micro_compaction_folds_old_large_tool_outputs_only() {
+    fn micro_compaction_aligns_boundary_to_chunks_for_kv_cache_stability() {
         let big = "A".repeat(1000);
-        let mut msgs = Vec::new();
-        for i in 0..6 {
-            msgs.push(Message {
-                role: Role::Tool,
-                content: format!("tool-{i}-{big}"),
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                tool_call_id: Some(format!("c{i}")),
-            });
-        }
+        let make_msgs = |n: usize| -> Vec<Message> {
+            (0..n)
+                .map(|i| Message {
+                    role: Role::Tool,
+                    content: format!("tool-{i}-{big}"),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(format!("c{i}")),
+                })
+                .collect()
+        };
 
-        let compacted = micro_compact_messages(msgs, 2, 500);
-        assert!(compacted[0].content.contains("早期工具输出已折叠"));
-        assert!(compacted[3].content.contains("早期工具输出已折叠"));
-        // 最近 2 条保持原样
-        assert!(!compacted[4].content.contains("早期工具输出已折叠"));
-        assert!(!compacted[5].content.contains("早期工具输出已折叠"));
+        // keep_recent = 4, chunk = 8:
+        // n = 12 => raw_cutoff = 8 => aligned_cutoff = 8（折叠 0..8，保留 8..12）
+        let c12 = micro_compact_messages(make_msgs(12), 4, 500);
+        assert!(c12[0].content.contains("早期工具输出已折叠"));
+        assert!(c12[7].content.contains("早期工具输出已折叠"));
+        assert!(!c12[8].content.contains("早期工具输出已折叠"));
+
+        // n = 13..=19 => aligned_cutoff 仍固定为 8，前 12 条消息内容必须与 n=12 时逐字节一致！
+        let c15 = micro_compact_messages(make_msgs(15), 4, 500);
+        for i in 0..12 {
+            assert_eq!(c12[i].content, c15[i].content, "第 {i} 条前缀不应漂移");
+        }
+        assert!(!c15[8].content.contains("早期工具输出已折叠"));
+
+        // n = 20 => raw_cutoff = 16 => aligned_cutoff 推进到 16
+        let c20 = micro_compact_messages(make_msgs(20), 4, 500);
+        assert!(c20[15].content.contains("早期工具输出已折叠"));
+        assert!(!c20[16].content.contains("早期工具输出已折叠"));
     }
 
     #[test]

@@ -219,8 +219,16 @@ impl OpenAiStreamAccumulator {
                 }
             }
 
-            if choice.finish_reason.as_deref() == Some("tool_calls") {
-                out.extend(self.drain_tools());
+            match choice.finish_reason.as_deref() {
+                Some("tool_calls") => {
+                    out.extend(self.drain_tools());
+                }
+                Some("length") => {
+                    // 输出被截断时，未闭合的工具参数 JSON 可能残缺，直接丢弃并显式上报截断事件
+                    self.pending_tools.clear();
+                    out.push(StreamChunk::Truncated("length".to_string()));
+                }
+                _ => {}
             }
         }
 

@@ -62,13 +62,24 @@ pub fn format_with_hashlines(content: &str, start_line: usize) -> String {
         .join("\n")
 }
 
-/// 校验起止行锚点与磁盘内容哈希一致后，替换 `[start..=end]`（从 1 开始计行）范围内的代码。
+/// 检测文本主导换行符（保留 Windows 文件的 `\r\n`，避免编辑一行把整个文件改成 LF）。
+pub fn detect_line_ending(content: &str) -> &'static str {
+    if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// 校验起止行锚点与磁盘内容哈希一致后，替换 `[start..=end]`（从 1 开始计行）范围内的代码，
+/// 完整保留原文件的换行符风格（CRLF / LF）与末尾换行状态。
 pub fn apply_hashline_replace(
     content: &str,
     start: &HashlineAnchor,
     end: Option<&HashlineAnchor>,
     replacement: &str,
 ) -> Result<String, HashlineError> {
+    let eol = detect_line_ending(content);
     let mut lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
     let end_anchor = end.unwrap_or(start);
@@ -103,9 +114,9 @@ pub fn apply_hashline_replace(
         replacement.lines().collect()
     };
     lines.splice((start.line - 1)..end_anchor.line, replacement_lines);
-    let mut out = lines.join("\n");
+    let mut out = lines.join(eol);
     if content.ends_with('\n') {
-        out.push('\n');
+        out.push_str(eol);
     }
     Ok(out)
 }
@@ -126,5 +137,16 @@ mod tests {
 
         let err = apply_hashline_replace(&updated, &anchor, None, "x").unwrap_err();
         assert!(matches!(err, HashlineError::StaleHash { line: 2, .. }));
+    }
+
+    #[test]
+    fn hashline_replace_preserves_crlf_line_endings() {
+        let src = "line1\r\nline2\r\nline3\r\n";
+        let anchor = HashlineAnchor {
+            line: 2,
+            hash: line_hash("line2"),
+        };
+        let updated = apply_hashline_replace(src, &anchor, None, "line2_a\nline2_b").unwrap();
+        assert_eq!(updated, "line1\r\nline2_a\r\nline2_b\r\nline3\r\n");
     }
 }
