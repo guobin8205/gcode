@@ -372,19 +372,19 @@ export const Composer: React.FC<ComposerProps> = ({
                   onClick={() =>
                     setOpenMenu((v) => (v === "model" ? null : "model"))
                   }
-                  className="flex h-8 items-center gap-1.5 rounded-md px-2 text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="flex h-9 items-center gap-1.5 rounded-md px-2.5 text-base text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   title={`当前模型: ${currentProfile ? `${currentProfile} / ` : ""}${modelId}`}
                 >
-                  <Cpu className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <Cpu className="h-4 w-4 text-[var(--text-muted)]" />
                   {currentProfile && (
-                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs font-mono text-[var(--text-muted)]">
+                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-sm font-mono text-[var(--text-muted)]">
                       {currentProfile}
                     </span>
                   )}
-                  <span className="max-w-[180px] truncate font-medium text-[var(--text-primary)]">
+                  <span className="max-w-[220px] truncate font-medium text-[var(--text-primary)]">
                     {modelId}
                   </span>
-                  <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
                 </button>
 
                 {openMenu === "model" && (
@@ -399,11 +399,11 @@ export const Composer: React.FC<ComposerProps> = ({
                           key={provider.name}
                           className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)]/40 p-1"
                         >
-                          <div className="flex items-center justify-between px-2 py-1 text-xs text-[var(--text-muted)]">
+                          <div className="flex items-center justify-between px-2 py-1 text-sm text-[var(--text-muted)]">
                             <span className="font-mono font-semibold text-[var(--text-secondary)]">
                               {provider.name}
                             </span>
-                            <span className="text-[11px]">
+                            <span className="text-xs">
                               {provider.protocol === "anthropic"
                                 ? "Anthropic"
                                 : provider.protocol === "responses"
@@ -422,7 +422,7 @@ export const Composer: React.FC<ComposerProps> = ({
                                     onSwitchModel(provider.name, m);
                                     setOpenMenu(null);
                                   }}
-                                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-sm transition ${
+                                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-base transition ${
                                     active
                                       ? "bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]"
                                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
@@ -449,17 +449,17 @@ export const Composer: React.FC<ComposerProps> = ({
                   onClick={() =>
                     setOpenMenu((v) => (v === "reasoning" ? null : "reasoning"))
                   }
-                  className="flex h-8 items-center gap-1.5 rounded-md px-2 text-sm text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="flex h-9 items-center gap-1.5 rounded-md px-2.5 text-base text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   title={`思考深度: ${curReasoning.label} — ${curReasoning.desc}`}
                 >
-                  <Brain className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <Brain className="h-4 w-4 text-[var(--text-muted)]" />
                   <span>思考: {curReasoning.short}</span>
-                  <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
                 </button>
 
                 {openMenu === "reasoning" && (
-                  <div className="absolute left-0 bottom-full z-50 mb-1.5 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
-                    <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">
+                  <div className="absolute left-0 bottom-full z-50 mb-1.5 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
+                    <div className="px-2.5 py-1 text-sm font-medium text-[var(--text-muted)]">
                       思考深度 (Reasoning)
                     </div>
                     {REASONING_OPTIONS.map((opt) => {
@@ -478,10 +478,10 @@ export const Composer: React.FC<ComposerProps> = ({
                           }`}
                         >
                           <div className="min-w-0">
-                            <div className="text-sm font-medium text-[var(--text-primary)]">
+                            <div className="text-base font-medium text-[var(--text-primary)]">
                               {opt.label}
                             </div>
-                            <div className="text-xs text-[var(--text-muted)]">
+                            <div className="text-sm text-[var(--text-muted)]">
                               {opt.desc}
                             </div>
                           </div>
@@ -501,21 +501,21 @@ export const Composer: React.FC<ComposerProps> = ({
                   onClick={() =>
                     setOpenMenu((v) => (v === "mode" ? null : "mode"))
                   }
-                  className={`flex h-8 items-center gap-1.5 rounded-md px-2 text-sm transition hover:bg-[var(--bg-hover)] ${
+                  className={`flex h-9 items-center gap-1.5 rounded-md px-2.5 text-base transition hover:bg-[var(--bg-hover)] ${
                     curMode.id === "yolo"
                       ? "text-amber-300"
                       : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   }`}
                   title={`权限模式: ${curMode.label} — ${curMode.desc}`}
                 >
-                  <Shield className="h-3.5 w-3.5" />
+                  <Shield className="h-4 w-4" />
                   <span>{curMode.label}</span>
-                  <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
                 </button>
 
                 {openMenu === "mode" && (
-                  <div className="absolute left-0 bottom-full z-50 mb-1.5 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
-                    <div className="px-2.5 py-1 text-xs font-medium text-[var(--text-muted)]">
+                  <div className="absolute left-0 bottom-full z-50 mb-1.5 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
+                    <div className="px-2.5 py-1 text-sm font-medium text-[var(--text-muted)]">
                       权限模式
                     </div>
                     {PERMISSION_OPTIONS.map((opt) => {
@@ -534,10 +534,10 @@ export const Composer: React.FC<ComposerProps> = ({
                           }`}
                         >
                           <div className="min-w-0">
-                            <div className="text-sm font-medium text-[var(--text-primary)]">
+                            <div className="text-base font-medium text-[var(--text-primary)]">
                               {opt.label}
                             </div>
-                            <div className="text-xs text-[var(--text-muted)]">
+                            <div className="text-sm text-[var(--text-muted)]">
                               {opt.desc}
                             </div>
                           </div>
@@ -552,7 +552,7 @@ export const Composer: React.FC<ComposerProps> = ({
               </div>
 
               {isRunning && queuedCount > 0 && (
-                <span className="ml-1 text-xs text-[var(--text-muted)]">
+                <span className="ml-1 text-sm text-[var(--text-muted)]">
                   · 队列 {queuedCount}
                 </span>
               )}
@@ -565,7 +565,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 onClick={() => fileInputRef.current?.click()}
                 disabled={uploadingImage}
                 title="附带图片（也支持 Ctrl+V 粘贴截图或拖拽）"
-                className="flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                className="flex h-9 w-9 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
               >
                 <ImagePlus className="h-4 w-4" />
               </button>
@@ -576,18 +576,18 @@ export const Composer: React.FC<ComposerProps> = ({
                     <button
                       onClick={() => handleSubmit(true)}
                       title="打断当前任务并立即执行"
-                      className="flex h-8 items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 text-xs font-medium text-amber-300 transition hover:bg-amber-500/20"
+                      className="flex h-9 items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 text-sm font-medium text-amber-300 transition hover:bg-amber-500/20"
                     >
-                      <Zap className="h-3.5 w-3.5" />
+                      <Zap className="h-4 w-4" />
                       打断
                     </button>
                   )}
                   <button
                     onClick={onAbort}
                     title="停止当前执行"
-                    className="flex h-8 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+                    className="flex h-9 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
                   >
-                    <Square className="h-3 w-3 fill-current" />
+                    <Square className="h-3.5 w-3.5 fill-current" />
                     停止
                   </button>
                 </>
@@ -596,7 +596,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 onClick={() => handleSubmit(false)}
                 disabled={!text.trim() && attachedImages.length === 0}
-                className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] transition hover:opacity-90 disabled:bg-[var(--bg-hover)] disabled:text-[var(--text-muted)]"
+                className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] transition hover:opacity-90 disabled:bg-[var(--bg-hover)] disabled:text-[var(--text-muted)]"
                 title="发送"
               >
                 <ArrowUp className="h-4 w-4" />

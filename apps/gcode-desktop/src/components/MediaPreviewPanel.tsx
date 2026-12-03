@@ -1,4 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   X,
   Copy,
@@ -6,15 +8,25 @@ import {
   FolderOpen,
   Film,
   Image as ImageIcon,
+  FileText,
+  FileCode2,
   ZoomIn,
   ZoomOut,
   Maximize2,
+  Loader2,
+  Code,
+  Eye,
 } from "lucide-react";
+import { fetchFilePreview, type FilePreviewDto } from "../api";
 
 export interface MediaPreviewItem {
-  kind: "image" | "video";
+  kind: "image" | "video" | "markdown" | "code";
+  /** image/video 时为 `/api/media` URL；markdown/code 时为原始文件路径 */
   src: string;
   label: string;
+  workspace?: string;
+  startLine?: number;
+  endLine?: number;
 }
 
 interface MediaPreviewPanelProps {
@@ -36,10 +48,54 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
   const [zoom, setZoom] = useState<number>(1);
   const [dragging, setDragging] = useState(false);
 
-  // 切换不同图片/视频时重置缩放比例
+  const [fileData, setFileData] = useState<FilePreviewDto | null>(null);
+  const [fileLoading, setFileLoading] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [mdRawMode, setMdRawMode] = useState(false);
+  const targetLineRef = useRef<HTMLDivElement | null>(null);
+
+  const isTextKind = item.kind === "markdown" || item.kind === "code";
+
+  // 切换不同媒体或文件时重置状态并加载文本内容
   useEffect(() => {
     setZoom(1);
-  }, [item.src]);
+    setMdRawMode(Boolean(item.startLine));
+    if (!isTextKind) {
+      setFileData(null);
+      setFileError(null);
+      setFileLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setFileLoading(true);
+    setFileError(null);
+    void fetchFilePreview(item.src, item.workspace)
+      .then((res) => {
+        if (!cancelled) {
+          setFileData(res);
+          setFileLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setFileData(null);
+          setFileError(err instanceof Error ? err.message : String(err));
+          setFileLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [item.kind, item.src, item.workspace, item.startLine, isTextKind]);
+
+  // 定位并滚动到指定起始行（如 #L120-L145）
+  useEffect(() => {
+    if (!fileData || !item.startLine) return;
+    const id = window.setTimeout(() => {
+      targetLineRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+    }, 30);
+    return () => window.clearTimeout(id);
+  }, [fileData, item.startLine, mdRawMode]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -52,7 +108,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
   useEffect(() => {
     if (!dragging) return;
     const onMove = (e: MouseEvent) => {
-      const next = Math.max(320, Math.min(820, window.innerWidth - e.clientX));
+      const next = Math.max(320, Math.min(860, window.innerWidth - e.clientX));
       onResizeWidth(next);
     };
     const onUp = () => setDragging(false);
@@ -64,8 +120,51 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
     };
   }, [dragging, onResizeWidth]);
 
-  const fileName = item.label.split(/[\\/]/).pop() || item.label;
-  const isLocalPath = !/^(https?:|data:|blob:)/i.test(item.label.trim());
+  const resolvedPath = fileData?.path || item.label;
+  const fileName =
+    fileData?.name || resolvedPath.split("#")[0].split(/[\\/]/).pop() || item.label;
+  const isLocalPath = !/^(https?:|data:|blob:)/i.test(resolvedPath.trim());
+
+  const headerIcon =
+    item.kind === "video" ? (
+      <Film className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+    ) : item.kind === "image" ? (
+      <ImageIcon className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+    ) : item.kind === "markdown" ? (
+      <FileText className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+    ) : (
+      <FileCode2 className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+    );
+
+  const renderLines = (content: string) => {
+    const lines = content.split(/\r?\n/);
+    const hlStart = item.startLine ?? -1;
+    const hlEnd = item.endLine ?? hlStart;
+    return (
+      <div className="w-full font-mono text-[12.5px] leading-5 select-text">
+        {lines.map((line, idx) => {
+          const lineNo = idx + 1;
+          const highlighted = hlStart > 0 && lineNo >= hlStart && lineNo <= hlEnd;
+          return (
+            <div
+              key={lineNo}
+              ref={lineNo === hlStart ? targetLineRef : undefined}
+              className={`flex px-3 py-0.5 ${
+                highlighted ? "bg-sky-500/18 border-l-2 border-sky-400" : ""
+              }`}
+            >
+              <span className="mr-3 w-10 shrink-0 text-right text-[11px] text-[var(--text-muted)] select-none">
+                {lineNo}
+              </span>
+              <span className="min-w-0 flex-1 whitespace-pre-wrap break-all text-[var(--text-primary)]">
+                {line || " "}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
 
   return (
     <aside
@@ -84,20 +183,34 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
         }`}
       />
 
-      {/* 顶部栏：文件名 + 缩放/定位/复制/关闭 */}
+      {/* 顶部栏：文件名 + 模式切换/缩放/定位/复制/关闭 */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3">
-        <div className="flex min-w-0 items-center gap-2" title={item.label}>
-          {item.kind === "video" ? (
-            <Film className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-          ) : (
-            <ImageIcon className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-          )}
+        <div className="flex min-w-0 items-center gap-2" title={resolvedPath}>
+          {headerIcon}
           <span className="truncate font-mono text-xs font-medium text-[var(--text-primary)]">
             {fileName}
           </span>
+          {item.startLine && (
+            <span className="shrink-0 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+              L{item.startLine}
+              {item.endLine && item.endLine !== item.startLine ? `-L${item.endLine}` : ""}
+            </span>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {item.kind === "markdown" && (
+            <button
+              type="button"
+              onClick={() => setMdRawMode((v) => !v)}
+              title={mdRawMode ? "切换为 Markdown 渲染视图" : "切换为源码行号视图"}
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              {mdRawMode ? <Eye className="h-3.5 w-3.5" /> : <Code className="h-3.5 w-3.5" />}
+              <span>{mdRawMode ? "预览" : "源码"}</span>
+            </button>
+          )}
+
           {item.kind === "image" && (
             <>
               <button
@@ -138,7 +251,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
           {isLocalPath && onRevealPath && (
             <button
               type="button"
-              onClick={() => onRevealPath(item.label)}
+              onClick={() => onRevealPath(resolvedPath.split("#")[0])}
               title="在资源管理器中定位"
               className="rounded p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -149,7 +262,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
           <button
             type="button"
             onClick={() => {
-              navigator.clipboard.writeText(item.label).then(() => {
+              navigator.clipboard.writeText(resolvedPath).then(() => {
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1500);
               });
@@ -176,7 +289,11 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
       </div>
 
       {/* 主预览区 */}
-      <div className="flex flex-1 min-h-0 items-center justify-center overflow-auto bg-[var(--code-bg)] p-4">
+      <div
+        className={`flex flex-1 min-h-0 overflow-auto bg-[var(--code-bg)] ${
+          isTextKind ? "flex-col" : "items-center justify-center p-4"
+        }`}
+      >
         {item.kind === "video" ? (
           <video
             key={item.src}
@@ -185,7 +302,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
             autoPlay
             className="max-h-full max-w-full rounded-lg border border-[var(--border-subtle)] bg-black shadow-lg"
           />
-        ) : (
+        ) : item.kind === "image" ? (
           <div className="flex min-h-full min-w-full items-center justify-center">
             <img
               src={item.src}
@@ -201,12 +318,37 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
               className="max-h-full max-w-full rounded-md object-contain transition-transform duration-150"
             />
           </div>
-        )}
+        ) : fileLoading ? (
+          <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>正在加载文件…</span>
+          </div>
+        ) : fileError ? (
+          <div className="p-4 text-xs text-red-400 select-text">{fileError}</div>
+        ) : fileData ? (
+          <>
+            {fileData.truncated && (
+              <div className="border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-300">
+                文件超过 512 KB，当前仅预览前 512 KB 内容。
+              </div>
+            )}
+            {item.kind === "markdown" && !mdRawMode ? (
+              <div className="markdown-body p-4 select-text">
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{fileData.content}</ReactMarkdown>
+              </div>
+            ) : (
+              <div className="py-2">{renderLines(fileData.content)}</div>
+            )}
+          </>
+        ) : null}
       </div>
 
-      {/* 底部路径条 */}
-      <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 font-mono text-[11px] text-[var(--text-muted)] truncate select-text">
-        {item.label}
+      {/* 底部路径与行数信息 */}
+      <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 font-mono text-[11px] text-[var(--text-muted)]">
+        <span className="truncate select-text">{resolvedPath}</span>
+        {fileData && (
+          <span className="shrink-0">{fileData.line_count} 行</span>
+        )}
       </div>
     </aside>
   );

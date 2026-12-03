@@ -29,6 +29,7 @@ import type {
 
 const VIDEO_EXT_RE = /\.(mp4|webm|mov)(\?.*)?$/i;
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg)(\?.*)?$/i;
+const MARKDOWN_EXT_RE = /\.(md|markdown|mdx)$/i;
 
 function isVideoSrc(src?: string): boolean {
   return Boolean(src && VIDEO_EXT_RE.test(src.trim()));
@@ -36,6 +37,35 @@ function isVideoSrc(src?: string): boolean {
 
 function isImageSrc(src?: string): boolean {
   return Boolean(src && IMAGE_EXT_RE.test(src.trim()));
+}
+
+function parseFileLink(rawHref: string): {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+} {
+  let clean = rawHref.trim();
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  const hashIdx = clean.indexOf("#");
+  if (hashIdx >= 0) {
+    const frag = clean.slice(hashIdx + 1);
+    clean = clean.slice(0, hashIdx);
+    const m = /^L?(\d+)(?:-L?(\d+))?$/i.exec(frag);
+    if (m) {
+      startLine = Number(m[1]);
+      endLine = m[2] ? Number(m[2]) : startLine;
+    }
+  } else {
+    // 兼容 path/to/file.rs:42 或 :42-50（避开 Windows 盘符 C:\）
+    const m = /^(.+?):(\d+)(?:-(\d+))?$/.exec(clean);
+    if (m && m[1].length > 1) {
+      clean = m[1];
+      startLine = Number(m[2]);
+      endLine = m[3] ? Number(m[3]) : startLine;
+    }
+  }
+  return { path: clean, startLine, endLine };
 }
 
 function resolveMediaSrc(raw: string, workspace: string): string {
@@ -969,6 +999,30 @@ export const MessageList: React.FC<MessageListProps> = ({
                           }
                           className="inline text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
                           title={`在右侧预览图片：${href}`}
+                        >
+                          {children}
+                        </button>
+                      );
+                    }
+                    // 其他本地/相对文件与文档链接（含 file:/// 与 #L10-L25）：在右侧预览页打开
+                    if (href && !/^(https?:|mailto:|tel:|#)/i.test(href)) {
+                      const parsed = parseFileLink(href);
+                      const kind = MARKDOWN_EXT_RE.test(parsed.path) ? "markdown" : "code";
+                      return (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenMediaPreview({
+                              kind,
+                              src: parsed.path,
+                              label: href,
+                              workspace,
+                              startLine: parsed.startLine,
+                              endLine: parsed.endLine,
+                            })
+                          }
+                          className="inline text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
+                          title={`在右侧预览文件：${href}`}
                         >
                           {children}
                         </button>

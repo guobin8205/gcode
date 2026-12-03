@@ -53,12 +53,12 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       : 0;
 
   return (
-    <footer className="flex h-7 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 text-[13px] text-[var(--text-muted)] select-none">
+    <footer className="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 text-base text-[var(--text-muted)] select-none">
       {/* 左侧：连接状态 + Git 分支与变更数 + 路径 */}
       <div className="flex items-center gap-3 min-w-0">
         <span className="flex items-center gap-1.5 shrink-0">
           <span
-            className={`h-1.5 w-1.5 rounded-full ${
+            className={`h-2 w-2 rounded-full ${
               connected ? "bg-emerald-400" : "bg-amber-400"
             }`}
           />
@@ -69,9 +69,9 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           <button
             onClick={onToggleChanges}
             title="点击打开/收起右侧变更面板 (Ctrl+\)"
-            className="flex shrink-0 items-center gap-1 rounded px-1 py-0.5 transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <GitBranch className="h-3 w-3" />
+            <GitBranch className="h-3.5 w-3.5" />
             <span className="font-mono">{branch}</span>
             {changedCount > 0 && (
               <span className="text-amber-300 tabular-nums">({changedCount})</span>
@@ -89,11 +89,10 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         {inboxCount > 0 && (
           <button
             onClick={onReviewInbox}
-            disabled={isRunning}
-            title={`有 ${inboxCount} 条后台提炼的候选记忆等待确认（点击执行 /memory review）`}
-            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-amber-300 transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            title={`有 ${inboxCount} 条后台提炼的候选记忆等待确认（点击在右侧打开审批面板）`}
+            className="flex items-center gap-1.5 rounded px-2 py-0.5 text-amber-300 transition hover:bg-[var(--bg-hover)]"
           >
-            <Inbox className="h-3.5 w-3.5" />
+            <Inbox className="h-4 w-4" />
             <span>待审记忆 · {inboxCount}</span>
           </button>
         )}
@@ -103,9 +102,9 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             onClick={onRunReflect}
             disabled={isRunning}
             title={`近期已累计 ${reflectDueCount} 条新反馈信号，点击运行 /reflect 离线复盘`}
-            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-sky-300 transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            className="flex items-center gap-1.5 rounded px-2 py-0.5 text-sky-300 transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
           >
-            <Sparkles className="h-3.5 w-3.5" />
+            <Sparkles className="h-4 w-4" />
             <span>建议复盘 · {reflectDueCount}</span>
           </button>
         )}

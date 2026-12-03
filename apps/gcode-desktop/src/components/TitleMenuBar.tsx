@@ -127,7 +127,7 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
         if ((e.target as HTMLElement).closest("button")) return;
         void windowToggleMaximize();
       }}
-      className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] pl-2.5 pr-0 select-none"
+      className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] pl-2.5 pr-0 text-base select-none"
     >
       {/* 左侧：自适应主题 Logo + 全局菜单项 */}
       <div className="flex items-center gap-1">
@@ -136,7 +136,7 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
           title="gcode"
           className="mr-1 flex items-center"
         >
-          <div className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--text-primary)] text-[11px] font-bold text-[var(--bg-primary)]">
+          <div className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--text-primary)] text-xs font-bold text-[var(--bg-primary)]">
             G
           </div>
         </div>
@@ -150,7 +150,7 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
                 onMouseEnter={() => {
                   if (openMenu) setOpenMenu(menu.key);
                 }}
-                className={`rounded px-2.5 py-1 text-sm transition ${
+                className={`rounded px-2.5 py-1 text-base transition ${
                   isOpen
                     ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -197,7 +197,7 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
 
       {/* 右侧：Windows 原生风格最小化 / 最大化 / 关闭 */}
       {inTauri && (
-        <div className="flex h-9 items-center">
+        <div className="flex h-10 items-center">
           <button
             onClick={() => void windowMinimize()}
             title="最小化"

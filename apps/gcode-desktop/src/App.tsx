@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   abortTurn,
+  actOnMemoryInbox,
   compactContext,
   connectEventSocket,
   createNewSession,
@@ -11,8 +12,10 @@ import {
   exportSessionMarkdown,
   fetchAppState,
   fetchGitChanges,
+  fetchMemoryInbox,
   forkTurn,
   type GitChangesResp,
+  type MemoryInboxItemDto,
   openSession,
   pickWorkspaceFolder,
   pinSession,
@@ -41,6 +44,7 @@ import {
   MediaPreviewPanel,
   type MediaPreviewItem,
 } from "./components/MediaPreviewPanel";
+import { MemoryInboxPanel } from "./components/MemoryInboxPanel";
 import { StatusBar } from "./components/StatusBar";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import type { AppStateSnapshot, ServerNotification, UiPreferences } from "./types";
@@ -98,6 +102,10 @@ export default function App() {
   const [changesOpen, setChangesOpen] = useState(false);
   const [mediaPreview, setMediaPreview] = useState<MediaPreviewItem | null>(null);
   const [mediaPreviewWidth, setMediaPreviewWidth] = useState(460);
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxItems, setInboxItems] = useState<MemoryInboxItemDto[]>([]);
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const [inboxBusyId, setInboxBusyId] = useState<string | null>(null);
   const [gitChanges, setGitChanges] = useState<GitChangesResp | null>(null);
   const [changesLoading, setChangesLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -353,6 +361,42 @@ export default function App() {
     return disconnect;
   }, [refreshState, showToast]);
 
+  const openMemoryInboxPanel = useCallback(async () => {
+    setChangesOpen(false);
+    setMediaPreview(null);
+    setInboxOpen(true);
+    setInboxLoading(true);
+    try {
+      const items = await fetchMemoryInbox();
+      setInboxItems(items);
+    } catch (e) {
+      showToast(`加载待审记忆失败: ${String(e)}`);
+    } finally {
+      setInboxLoading(false);
+    }
+  }, [showToast]);
+
+  const handleInboxAction = useCallback(
+    async (action: "accept" | "drop", target: string) => {
+      setInboxBusyId(target);
+      try {
+        const res = await actOnMemoryInbox(action, target);
+        setInboxItems(res.items);
+        setState((prev) => (prev ? { ...prev, inbox_count: res.items.length } : prev));
+        showToast(
+          action === "accept"
+            ? `已采纳 ${res.affected} 条记忆`
+            : `已丢弃 ${res.affected} 条待审记忆`
+        );
+      } catch (e) {
+        showToast(`处理待审记忆失败: ${String(e)}`);
+      } finally {
+        setInboxBusyId(null);
+      }
+    },
+    [showToast]
+  );
+
   const handleSend = async (
     prompt: string,
     interrupt = false,
@@ -556,6 +600,7 @@ export default function App() {
               const next = !v;
               if (next) {
                 setMediaPreview(null);
+                setInboxOpen(false);
                 void refreshGitChanges();
               }
               return next;
@@ -599,6 +644,7 @@ export default function App() {
           }}
           onOpenMediaPreview={(item) => {
             setChangesOpen(false);
+            setInboxOpen(false);
             setMediaPreview(item);
           }}
         />
@@ -645,7 +691,18 @@ export default function App() {
         />
       </div>
 
-      {mediaPreview && (
+      {inboxOpen && (
+        <MemoryInboxPanel
+          items={inboxItems}
+          loading={inboxLoading}
+          busyId={inboxBusyId}
+          onAccept={(target) => void handleInboxAction("accept", target)}
+          onDrop={(target) => void handleInboxAction("drop", target)}
+          onClose={() => setInboxOpen(false)}
+        />
+      )}
+
+      {mediaPreview && !inboxOpen && (
         <MediaPreviewPanel
           item={mediaPreview}
           width={mediaPreviewWidth}
@@ -657,7 +714,7 @@ export default function App() {
         />
       )}
 
-      {changesOpen && !mediaPreview && (
+      {changesOpen && !mediaPreview && !inboxOpen && (
         <ChangesPanel
           changes={gitChanges}
           loading={changesLoading}
@@ -690,7 +747,7 @@ export default function App() {
           void compactContext();
         }}
         onReviewInbox={() => {
-          void sendPrompt("/memory review");
+          void openMemoryInboxPanel();
         }}
         onRunReflect={() => {
           void sendPrompt("/reflect");

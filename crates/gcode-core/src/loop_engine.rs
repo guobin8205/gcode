@@ -36,8 +36,8 @@ use crate::memory::{
     detect_user_correction, drop_memory_inbox, forget_memory_entries, format_memory_inbox,
     format_memory_overview, format_model_stats_report, load_base_workspace_memory,
     load_model_memory, load_user_memory, load_workspace_memory, mark_reflect_completed,
-    match_situational_memories, parse_quick_memory_command, push_memory_inbox,
-    record_reflect_rejection, reflect_rejected_path, workspace_memory_path,
+    match_situational_memories, parse_quick_memory_command, record_reflect_rejection,
+    reflect_rejected_path, workspace_memory_path,
 };
 use crate::snapshot::{capture_tree_snapshot, restore_tree_snapshot};
 use crate::subagent::SpawnAgentTool;
@@ -1528,7 +1528,30 @@ impl AgentRuntime {
         Ok(Some(out))
     }
 
-    /// Turn 结束轻反思：用 `cheap` 角色模型从本 Turn 轨迹提炼 0~2 条经验进入 `.gcode/memory_inbox.md`。
+    /// 自动去重写入记忆文件（默认自动沉淀、事后可 `/forget` 撤销，避免反复弹窗打扰用户手动审批）。
+    fn auto_save_memory_item(&self, scope: &str, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let (mem_scope, existing) = match scope {
+            "user" => (MemoryScope::User, load_user_memory().unwrap_or_default()),
+            "model" => (
+                MemoryScope::Model(self.profile.family),
+                load_model_memory(self.profile.family).unwrap_or_default(),
+            ),
+            _ => (
+                MemoryScope::Project,
+                load_workspace_memory(&self.workspace_root).unwrap_or_default(),
+            ),
+        };
+        if existing.contains(trimmed) {
+            return false;
+        }
+        add_memory_entry(mem_scope, &self.workspace_root, trimmed).is_ok()
+    }
+
+    /// Turn 结束轻反思：用 `cheap` 角色模型从本 Turn 轨迹提炼 0~2 条经验并自动沉淀到对应记忆文件。
     async fn maybe_light_reflect(
         &self,
         turn_id: u64,
@@ -1579,16 +1602,14 @@ impl AgentRuntime {
                 .and_then(|v| v.as_str())
                 .unwrap_or("project");
             let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if !text.is_empty()
-                && push_memory_inbox(&self.workspace_root, scope, text).is_ok()
-            {
+            if self.auto_save_memory_item(scope, text) {
                 added += 1;
             }
         }
         if added > 0 {
             let _ = tx.send(ServerNotification::StatusMessage {
                 message: format!(
-                    "后台轻反思提炼出 {added} 条候选经验，输入 `/memory review` 查看并一键采纳。"
+                    "已自动沉淀 {added} 条经验记忆（输入 `/memory` 查看，或 `/forget` 撤销）。"
                 ),
             });
         }
@@ -1749,8 +1770,8 @@ impl AgentRuntime {
         {
             Ok(Some(report)) => {
                 let _ = mark_reflect_completed(&self.workspace_root);
-                // 尝试从末尾 JSON 块提取候选记忆写入 memory_inbox.md
-                let mut inbox_added = 0usize;
+                // 从末尾 JSON 块提取经验并直接自动沉淀（免手动审批，可随时 /forget 撤销）
+                let mut saved_count = 0usize;
                 if let Some(json_start) = report.rfind("```json") {
                     let snippet = &report[json_start..];
                     let val = gcode_models::json_repair::parse_tool_arguments(snippet);
@@ -1761,17 +1782,15 @@ impl AgentRuntime {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("project");
                             let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
-                            if !text.is_empty()
-                                && push_memory_inbox(&self.workspace_root, scope, text).is_ok()
-                            {
-                                inbox_added += 1;
+                            if self.auto_save_memory_item(scope, text) {
+                                saved_count += 1;
                             }
                         }
                     }
                 }
-                let footer = if inbox_added > 0 {
+                let footer = if saved_count > 0 {
                     format!(
-                        "\n\n---\n已自动将 {inbox_added} 条建议写入候选收件箱：输入 `/memory review` 查看并采纳，或 `/reflect reject <原因>` 屏蔽不需要的方向。"
+                        "\n\n---\n已自动将 {saved_count} 条经验写入记忆文件（输入 `/memory` 查看、`/forget <关键词>` 撤销，或 `/reflect reject <原因>` 屏蔽方向）。"
                     )
                 } else {
                     "\n\n---\n如对某条提案不满意，可输入 `/reflect reject <原因>` 避免下次重复提议。".to_string()

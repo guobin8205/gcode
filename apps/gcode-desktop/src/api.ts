@@ -114,6 +114,54 @@ export function buildMediaUrl(path: string, workspace?: string): string {
   return `${base}/api/media?${params.toString()}`;
 }
 
+export interface FilePreviewDto {
+  path: string;
+  name: string;
+  ext: string;
+  content: string;
+  truncated: boolean;
+  line_count: number;
+}
+
+export async function fetchFilePreview(
+  path: string,
+  workspace?: string
+): Promise<FilePreviewDto> {
+  const base = await getApiBaseUrl();
+  const params = new URLSearchParams({ path });
+  if (workspace) params.set("workspace", workspace);
+  const res = await fetch(`${base}/api/file?${params.toString()}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data as FilePreviewDto;
+}
+
+export interface MemoryInboxItemDto {
+  id: string;
+  scope: string;
+  text: string;
+  hits: number;
+}
+
+export async function fetchMemoryInbox(): Promise<MemoryInboxItemDto[]> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/api/memory/inbox`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as { items?: MemoryInboxItemDto[] };
+  return data.items || [];
+}
+
+export const actOnMemoryInbox = (
+  action: "accept" | "drop",
+  target: string
+) =>
+  postJson<{ ok: boolean; affected: number; items: MemoryInboxItemDto[] }>(
+    "/api/memory/inbox/action",
+    { action, target }
+  );
+
 export const uploadImageAttachment = (
   data_base64: string,
   mime_type: string

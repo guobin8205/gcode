@@ -72,7 +72,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           onClick={onToggleChanges}
           title={changesOpen ? "收起拆分变更面板 (Ctrl+\\)" : "拆分显示右侧变更面板 (Ctrl+\\)"}
-          className={`flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition ${
+          className={`flex h-8 items-center gap-1.5 rounded-md px-2 text-base font-medium transition ${
             changesOpen
               ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
               : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -80,7 +80,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <PanelRight className="h-4 w-4" />
           {changedCount > 0 && (
-            <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-amber-300 tabular-nums">
+            <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-xs text-amber-300 tabular-nums">
               {changedCount}
             </span>
           )}

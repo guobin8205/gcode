@@ -975,6 +975,7 @@ pub async fn start_server(
         .route("/api/sessions/export", post(post_export_session))
         .route("/api/reveal", post(post_reveal_path))
         .route("/api/media", get(get_media))
+        .route("/api/file", get(get_file_preview))
         .route(
             "/api/attachments",
             post(post_attachment).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
@@ -983,6 +984,8 @@ pub async fn start_server(
         .route("/api/turns/fork", post(post_fork))
         .route("/api/compact", post(post_compact))
         .route("/api/handoff", post(post_handoff))
+        .route("/api/memory/inbox", get(get_memory_inbox))
+        .route("/api/memory/inbox/action", post(post_memory_inbox_action))
         .route("/api/git/changes", get(get_git_changes))
         .route("/ws", get(ws_handler))
         .layer(cors)
@@ -1162,6 +1165,110 @@ struct MediaQuery {
     path: String,
     #[serde(default)]
     workspace: Option<String>,
+}
+
+/// 只读文本/文档文件预览接口（供桌面端右侧预览栏查看代码与 Markdown，单次上限 512 KB）。
+async fn get_file_preview(
+    State(state): State<Arc<ServerState>>,
+    Query(q): Query<MediaQuery>,
+) -> impl IntoResponse {
+    let raw = q.path.trim();
+    if raw.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "empty file path" })),
+        );
+    }
+    // 去掉 #L10-L20 等行号锚点与 file:/// 前缀
+    let no_hash = raw.split('#').next().unwrap_or(raw).trim();
+    let cleaned = if let Some(rest) = no_hash.strip_prefix("file:///") {
+        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        }
+    } else if let Some(rest) = no_hash.strip_prefix("file://") {
+        rest.to_string()
+    } else {
+        no_hash.to_string()
+    };
+
+    let candidate = PathBuf::from(&cleaned);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        let ws = match q.workspace.filter(|s| !s.trim().is_empty()) {
+            Some(w) => PathBuf::from(w),
+            None => PathBuf::from(state.snapshot.read().await.workspace.clone()),
+        };
+        ws.join(candidate)
+    };
+
+    let meta = match tokio::fs::metadata(&resolved).await {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "路径不是普通文件" })),
+            );
+        }
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("文件不存在: {}", resolved.display()) })),
+            );
+        }
+    };
+
+    const MAX_PREVIEW_BYTES: usize = 512 * 1024;
+    let total_bytes = meta.len() as usize;
+    let bytes = match tokio::fs::read(&resolved).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("读取文件失败: {e}") })),
+            );
+        }
+    };
+    let slice = if bytes.len() > MAX_PREVIEW_BYTES {
+        &bytes[..MAX_PREVIEW_BYTES]
+    } else {
+        &bytes[..]
+    };
+    // 简单检测二进制文件（前 8KB 内含 NUL 字节）
+    let probe_len = slice.len().min(8192);
+    if slice[..probe_len].contains(&0) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({ "error": "该文件为二进制文件，无法以文本预览" })),
+        );
+    }
+
+    let content = String::from_utf8_lossy(slice).to_string();
+    let line_count = content.lines().count();
+    let name = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let ext = resolved
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "path": resolved.to_string_lossy().to_string(),
+            "name": name,
+            "ext": ext,
+            "content": content,
+            "truncated": total_bytes > MAX_PREVIEW_BYTES,
+            "line_count": line_count,
+        })),
+    )
 }
 
 /// 只读本地媒体文件服务（图片 + 视频），支持 HTTP `Range`（206）以供 `<video>` 自由拖动进度条。
@@ -1895,6 +2002,84 @@ async fn post_handoff(
         .task_tx
         .send(ServerTask::Handoff { goal_hint, cancel });
     Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Serialize)]
+struct MemoryInboxItemDto {
+    id: String,
+    scope: String,
+    text: String,
+    hits: usize,
+}
+
+async fn get_memory_inbox(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let ws = PathBuf::from(state.snapshot.read().await.workspace.clone());
+    let items: Vec<MemoryInboxItemDto> = gcode_core::load_memory_inbox(&ws)
+        .into_iter()
+        .map(|it| MemoryInboxItemDto {
+            id: it.id,
+            scope: it.scope,
+            text: it.text,
+            hits: it.hits,
+        })
+        .collect();
+    Json(serde_json::json!({ "items": items }))
+}
+
+#[derive(Deserialize)]
+struct MemoryInboxActionReq {
+    /// `"accept"` 或 `"drop"`
+    action: String,
+    /// 条目 ID（如 `"in-1a2b"`）或 `"all"`
+    target: String,
+}
+
+async fn post_memory_inbox_action(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<MemoryInboxActionReq>,
+) -> impl IntoResponse {
+    let (ws, model_id) = {
+        let snap = state.snapshot.read().await;
+        (PathBuf::from(snap.workspace.clone()), snap.model_id.clone())
+    };
+    let family = infer_model_family(&model_id, "");
+    let res = match req.action.as_str() {
+        "accept" => gcode_core::accept_memory_inbox(&ws, &req.target, family),
+        "drop" => gcode_core::drop_memory_inbox(&ws, &req.target),
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("未知操作: {other}") })),
+            );
+        }
+    };
+    match res {
+        Ok(affected) => {
+            let remaining: Vec<MemoryInboxItemDto> = gcode_core::load_memory_inbox(&ws)
+                .into_iter()
+                .map(|it| MemoryInboxItemDto {
+                    id: it.id,
+                    scope: it.scope,
+                    text: it.text,
+                    hits: it.hits,
+                })
+                .collect();
+            let mut snap = state.snapshot.write().await;
+            snap.inbox_count = remaining.len();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "affected": affected,
+                    "items": remaining,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
 }
 
 #[derive(Serialize)]
