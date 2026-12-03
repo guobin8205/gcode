@@ -14,6 +14,7 @@ pub use fs::list::ListDirTool;
 pub use fs::read::ReadFileTool;
 pub use fs::search::{GlobTool, GrepTool};
 pub use fs::view_image::ViewImageTool;
+pub use fs::view_video::ViewVideoTool;
 pub use fs::write::WriteFileTool;
 pub use hashline::{HashlineAnchor, HashlineError, apply_hashline_replace, format_with_hashlines};
 pub use registry::{Tool, ToolContext, ToolOutput, ToolRegistry};
@@ -31,6 +32,7 @@ pub fn default_core_registry() -> ToolRegistry {
     let mut reg = ToolRegistry::default();
     reg.register(Arc::new(ReadFileTool));
     reg.register(Arc::new(ViewImageTool));
+    reg.register(Arc::new(ViewVideoTool));
     reg.register(Arc::new(EditFileTool));
     reg.register(Arc::new(WriteFileTool));
     reg.register(Arc::new(ListDirTool));

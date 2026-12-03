@@ -37,6 +37,10 @@ import { TopBar } from "./components/TopBar";
 import { MessageList } from "./components/MessageList";
 import { Composer } from "./components/Composer";
 import { ChangesPanel } from "./components/ChangesPanel";
+import {
+  MediaPreviewPanel,
+  type MediaPreviewItem,
+} from "./components/MediaPreviewPanel";
 import { StatusBar } from "./components/StatusBar";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import type { AppStateSnapshot, ServerNotification, UiPreferences } from "./types";
@@ -92,6 +96,8 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(248);
   const [changesOpen, setChangesOpen] = useState(false);
+  const [mediaPreview, setMediaPreview] = useState<MediaPreviewItem | null>(null);
+  const [mediaPreviewWidth, setMediaPreviewWidth] = useState(460);
   const [gitChanges, setGitChanges] = useState<GitChangesResp | null>(null);
   const [changesLoading, setChangesLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -548,7 +554,10 @@ export default function App() {
           onToggleChanges={() => {
             setChangesOpen((v) => {
               const next = !v;
-              if (next) void refreshGitChanges();
+              if (next) {
+                setMediaPreview(null);
+                void refreshGitChanges();
+              }
               return next;
             });
           }}
@@ -587,6 +596,10 @@ export default function App() {
           }}
           onForkTurn={(turnId) => {
             void forkTurn(turnId);
+          }}
+          onOpenMediaPreview={(item) => {
+            setChangesOpen(false);
+            setMediaPreview(item);
           }}
         />
 
@@ -632,7 +645,19 @@ export default function App() {
         />
       </div>
 
-      {changesOpen && (
+      {mediaPreview && (
+        <MediaPreviewPanel
+          item={mediaPreview}
+          width={mediaPreviewWidth}
+          onResizeWidth={setMediaPreviewWidth}
+          onRevealPath={(p) => {
+            void revealInExplorer(p, true);
+          }}
+          onClose={() => setMediaPreview(null)}
+        />
+      )}
+
+      {changesOpen && !mediaPreview && (
         <ChangesPanel
           changes={gitChanges}
           loading={changesLoading}

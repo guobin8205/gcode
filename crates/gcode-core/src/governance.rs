@@ -263,6 +263,7 @@ impl PermissionPolicy {
             tool_name,
             "read_file"
                 | "view_image"
+                | "view_video"
                 | "grep"
                 | "glob"
                 | "list_dir"

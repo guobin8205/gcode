@@ -15,6 +15,8 @@ import {
   MessageSquare,
   Plus,
   ArrowDown,
+  Play,
+  Film,
 } from "lucide-react";
 import { buildMediaUrl, pickWorkspaceFolder } from "../api";
 import type {
@@ -42,6 +44,8 @@ function resolveMediaSrc(raw: string, workspace: string): string {
   return buildMediaUrl(s, workspace);
 }
 
+import type { MediaPreviewItem } from "./MediaPreviewPanel";
+
 interface PendingUserMessage {
   id: number;
   text: string;
@@ -65,6 +69,7 @@ interface MessageListProps {
   onCreateProject: (parentDir: string, name: string) => void;
   onPickWorkspaceFolder: () => void;
   onForkTurn: (turnId: number) => void;
+  onOpenMediaPreview: (item: MediaPreviewItem) => void;
 }
 
 interface ToolRunItem {
@@ -240,8 +245,8 @@ const ToolGroupRow: React.FC<{
   items: ToolRunItem[];
   defaultOpen: boolean;
   workspace: string;
-  onPreviewImage: (src: string, label: string) => void;
-}> = ({ items, defaultOpen, workspace, onPreviewImage }) => {
+  onPreviewMedia: (kind: "image" | "video", src: string, label: string) => void;
+}> = ({ items, defaultOpen, workspace, onPreviewMedia }) => {
   const [expandedAll, setExpandedAll] = useState(defaultOpen);
   const [openItems, setOpenItems] = useState<Record<number, boolean>>({});
 
@@ -313,11 +318,45 @@ const ToolGroupRow: React.FC<{
                 <div className="flex flex-wrap gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 px-3.5 py-2.5">
                   {item.images.map((img, imgIdx) => {
                     const src = resolveMediaSrc(img.path, workspace);
+                    const isVid =
+                      img.mime_type.startsWith("video/") || isVideoSrc(img.path);
+                    const fileName =
+                      img.path.split(/[\\/]/).pop() || img.path;
+                    if (isVid) {
+                      return (
+                        <button
+                          key={`${img.path}-${imgIdx}`}
+                          type="button"
+                          onClick={() => onPreviewMedia("video", src, img.path)}
+                          title={`点击预览播放视频：${img.path}`}
+                          className="group relative flex flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-black text-left transition hover:border-[var(--text-muted)]"
+                        >
+                          <div className="relative h-40 w-64 bg-black">
+                            <video
+                              src={src}
+                              preload="metadata"
+                              muted
+                              playsInline
+                              className="h-full w-full object-cover opacity-85 transition group-hover:opacity-100"
+                            />
+                            <div className="absolute inset-0 flex items-center justify-center bg-black/25 transition group-hover:bg-black/15">
+                              <span className="flex h-11 w-11 items-center justify-center rounded-full bg-black/70 text-white shadow-lg ring-1 ring-white/25 transition group-hover:scale-105">
+                                <Play className="ml-0.5 h-5 w-5 fill-current" />
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex w-64 items-center gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">
+                            <Film className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            <span className="truncate font-mono">{fileName}</span>
+                          </div>
+                        </button>
+                      );
+                    }
                     return (
                       <button
                         key={`${img.path}-${imgIdx}`}
                         type="button"
-                        onClick={() => onPreviewImage(src, img.path)}
+                        onClick={() => onPreviewMedia("image", src, img.path)}
                         title={`点击放大预览：${img.path}`}
                         className="group relative overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--code-bg)] transition hover:border-[var(--text-muted)]"
                       >
@@ -371,22 +410,13 @@ export const MessageList: React.FC<MessageListProps> = ({
   onCreateProject,
   onPickWorkspaceFolder,
   onForkTurn,
+  onOpenMediaPreview,
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const autoFollowRef = useRef(true);
   const prevUserBlockCountRef = useRef(0);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
-  const [lightbox, setLightbox] = useState<{ src: string; label: string } | null>(null);
-
-  useEffect(() => {
-    if (!lightbox) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLightbox(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [lightbox]);
   const [projPickerOpen, setProjPickerOpen] = useState(false);
   const [projQuery, setProjQuery] = useState("");
   const [creatingNew, setCreatingNew] = useState(false);
@@ -751,7 +781,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                           <button
                             key={`${img.path}-${idx}`}
                             type="button"
-                            onClick={() => setLightbox({ src, label: img.path })}
+                            onClick={() => onOpenMediaPreview({ kind: "image", src, label: img.path })}
                             title={`点击放大预览：${img.path}`}
                             className="overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] transition hover:border-[var(--text-muted)]"
                           >
@@ -794,7 +824,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                 items={block.items}
                 defaultOpen={prefs.defaultExpandTools}
                 workspace={workspace}
-                onPreviewImage={(src, label) => setLightbox({ src, label })}
+                onPreviewMedia={(kind, src, label) => onOpenMediaPreview({ kind, src, label })}
               />
             );
           }
@@ -849,20 +879,35 @@ export const MessageList: React.FC<MessageListProps> = ({
                     if (!src) return null;
                     const resolved = resolveMediaSrc(src, workspace);
                     if (isVideoSrc(src)) {
+                      const fileName = (alt || src).split(/[\\/]/).pop() || src;
                       return (
-                        <div className="my-2.5 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-black">
-                          <video
-                            src={resolved}
-                            controls
-                            preload="metadata"
-                            className="max-h-96 w-full max-w-2xl"
-                          />
-                          {alt && (
-                            <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-muted)]">
-                              {alt}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenMediaPreview({ kind: "video", src: resolved, label: alt || src })
+                          }
+                          title={`在右侧预览播放：${src}`}
+                          className="group my-2.5 flex flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-black text-left transition hover:border-[var(--text-muted)]"
+                        >
+                          <div className="relative h-44 w-72 bg-black">
+                            <video
+                              src={resolved}
+                              preload="metadata"
+                              muted
+                              playsInline
+                              className="h-full w-full object-cover opacity-85 transition group-hover:opacity-100"
+                            />
+                            <div className="absolute inset-0 flex items-center justify-center bg-black/25 transition group-hover:bg-black/15">
+                              <span className="flex h-11 w-11 items-center justify-center rounded-full bg-black/70 text-white shadow-lg ring-1 ring-white/25 transition group-hover:scale-105">
+                                <Play className="ml-0.5 h-5 w-5 fill-current" />
+                              </span>
                             </div>
-                          )}
-                        </div>
+                          </div>
+                          <div className="flex w-72 items-center gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">
+                            <Film className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            <span className="truncate font-mono">{fileName}</span>
+                          </div>
+                        </button>
                       );
                     }
                     return (
@@ -871,8 +916,10 @@ export const MessageList: React.FC<MessageListProps> = ({
                           src={resolved}
                           alt={alt || src}
                           loading="lazy"
-                          onClick={() => setLightbox({ src: resolved, label: alt || src })}
-                          title="点击放大预览"
+                          onClick={() =>
+                            onOpenMediaPreview({ kind: "image", src: resolved, label: alt || src })
+                          }
+                          title="点击在右侧预览"
                           className="max-h-80 max-w-full cursor-zoom-in rounded-lg border border-[var(--border-strong)] bg-[var(--code-bg)] object-contain transition hover:opacity-95"
                         />
                       </span>
@@ -881,18 +928,35 @@ export const MessageList: React.FC<MessageListProps> = ({
                   a({ href, children, ...props }) {
                     if (href && isVideoSrc(href)) {
                       const resolved = resolveMediaSrc(href, workspace);
+                      const fileName = href.split(/[\\/]/).pop() || href;
                       return (
-                        <span className="my-2.5 block overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-black">
-                          <video
-                            src={resolved}
-                            controls
-                            preload="metadata"
-                            className="max-h-96 w-full max-w-2xl"
-                          />
-                          <span className="block border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-xs text-[var(--text-muted)]">
-                            {children}
-                          </span>
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenMediaPreview({ kind: "video", src: resolved, label: href })
+                          }
+                          title={`在右侧预览播放：${href}`}
+                          className="group my-2.5 flex flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-black text-left transition hover:border-[var(--text-muted)]"
+                        >
+                          <div className="relative h-44 w-72 bg-black">
+                            <video
+                              src={resolved}
+                              preload="metadata"
+                              muted
+                              playsInline
+                              className="h-full w-full object-cover opacity-85 transition group-hover:opacity-100"
+                            />
+                            <div className="absolute inset-0 flex items-center justify-center bg-black/25 transition group-hover:bg-black/15">
+                              <span className="flex h-11 w-11 items-center justify-center rounded-full bg-black/70 text-white shadow-lg ring-1 ring-white/25 transition group-hover:scale-105">
+                                <Play className="ml-0.5 h-5 w-5 fill-current" />
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex w-72 items-center gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">
+                            <Film className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            <span className="truncate font-mono">{fileName}</span>
+                          </div>
+                        </button>
                       );
                     }
                     if (href && isImageSrc(href) && !/^https?:/i.test(href)) {
@@ -900,9 +964,11 @@ export const MessageList: React.FC<MessageListProps> = ({
                       return (
                         <button
                           type="button"
-                          onClick={() => setLightbox({ src: resolved, label: href })}
+                          onClick={() =>
+                            onOpenMediaPreview({ kind: "image", src: resolved, label: href })
+                          }
                           className="inline text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
-                          title={`预览图片：${href}`}
+                          title={`在右侧预览图片：${href}`}
                         >
                           {children}
                         </button>
@@ -961,43 +1027,6 @@ export const MessageList: React.FC<MessageListProps> = ({
           <ArrowDown className="h-3.5 w-3.5" />
           <span>回到底部</span>
         </button>
-      )}
-
-      {/* 图片点击灯箱放大预览（Esc 或点击背景关闭） */}
-      {lightbox && (
-        <div
-          onClick={() => setLightbox(null)}
-          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-6 backdrop-blur-xs select-none"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[90vh] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] shadow-2xl"
-          >
-            <div className="flex items-center justify-between gap-4 border-b border-[var(--border-subtle)] px-3.5 py-2">
-              <span className="truncate font-mono text-xs text-[var(--text-secondary)]">
-                {lightbox.label}
-              </span>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <CopyButton text={lightbox.label} />
-                <button
-                  type="button"
-                  onClick={() => setLightbox(null)}
-                  className="rounded p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  title="关闭 (Esc)"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-            <div className="flex items-center justify-center overflow-auto bg-black/40 p-3">
-              <img
-                src={lightbox.src}
-                alt={lightbox.label}
-                className="max-h-[80vh] max-w-[88vw] object-contain"
-              />
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

@@ -61,7 +61,12 @@ impl OpenAiCompatibleProvider {
             }
             messages.push(serialize_openai_message(msg));
             if msg.role == Role::Tool && !msg.images.is_empty() {
-                pending_tool_images.extend(msg.images.iter().cloned());
+                pending_tool_images.extend(
+                    msg.images
+                        .iter()
+                        .filter(|img| img.mime_type.starts_with("image/"))
+                        .cloned(),
+                );
             }
         }
         flush_tool_images(&mut pending_tool_images, &mut messages);
@@ -142,6 +147,9 @@ fn build_openai_multimodal_content(text: &str, images: &[ImageAttachment]) -> Va
     let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
     let mut notes = String::new();
     for img in images {
+        if !img.mime_type.starts_with("image/") {
+            continue;
+        }
         match read_image_base64(&img.path, &img.mime_type) {
             Ok((_b64, data_url)) => {
                 parts.push(json!({

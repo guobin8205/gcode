@@ -2131,6 +2131,7 @@ fn is_builtin_core_tool(name: &str) -> bool {
         name,
         "read_file"
             | "view_image"
+            | "view_video"
             | "edit_file"
             | "write_file"
             | "list_dir"

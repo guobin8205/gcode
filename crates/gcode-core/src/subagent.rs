@@ -10,7 +10,8 @@ use gcode_protocol::{EventKind, ToolDefinition};
 use gcode_tools::fs::build_object_schema;
 use gcode_tools::{
     GlobTool, GrepTool, ListDirTool, ReadFileTool, SessionSearchTool, Tool, ToolContext,
-    ToolOutput, ToolRegistry, ViewImageTool, WebFetchTool, WebSearchTool, default_core_registry,
+    ToolOutput, ToolRegistry, ViewImageTool, ViewVideoTool, WebFetchTool, WebSearchTool,
+    default_core_registry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -108,6 +109,7 @@ fn readonly_core_registry() -> ToolRegistry {
     let mut reg = ToolRegistry::default();
     reg.register(Arc::new(ReadFileTool));
     reg.register(Arc::new(ViewImageTool));
+    reg.register(Arc::new(ViewVideoTool));
     reg.register(Arc::new(ListDirTool));
     reg.register(Arc::new(GrepTool));
     reg.register(Arc::new(GlobTool));

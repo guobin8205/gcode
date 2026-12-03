@@ -1802,6 +1802,7 @@ fn is_parallel_readonly_tool(name: &str) -> bool {
         name,
         "read_file"
             | "view_image"
+            | "view_video"
             | "grep"
             | "glob"
             | "list_dir"

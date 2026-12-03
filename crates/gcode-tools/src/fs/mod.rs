@@ -3,6 +3,7 @@ pub mod list;
 pub mod read;
 pub mod search;
 pub mod view_image;
+pub mod view_video;
 pub mod write;
 
 use std::collections::BTreeMap;

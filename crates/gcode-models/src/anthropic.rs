@@ -178,6 +178,9 @@ fn build_anthropic_multimodal_content(text: &str, images: &[ImageAttachment]) ->
     let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
     let mut notes = String::new();
     for img in images {
+        if !img.mime_type.starts_with("image/") {
+            continue;
+        }
         match read_image_base64(&img.path, &img.mime_type) {
             Ok((b64, _data_url)) => {
                 parts.push(json!({
