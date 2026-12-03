@@ -34,8 +34,9 @@ use crate::memory::{
     MemoryScope, QuickMemoryAction, accept_memory_inbox, add_memory_entry,
     collect_recent_feedback_summary, compute_reflect_reminder, compute_workspace_model_stats,
     detect_user_correction, drop_memory_inbox, forget_memory_entries, format_memory_inbox,
-    format_memory_overview, format_model_stats_report, load_model_memory, load_user_memory,
-    load_workspace_memory, mark_reflect_completed, parse_quick_memory_command, push_memory_inbox,
+    format_memory_overview, format_model_stats_report, load_base_workspace_memory,
+    load_model_memory, load_user_memory, load_workspace_memory, mark_reflect_completed,
+    match_situational_memories, parse_quick_memory_command, push_memory_inbox,
     record_reflect_rejection, reflect_rejected_path, workspace_memory_path,
 };
 use crate::snapshot::{capture_tree_snapshot, restore_tree_snapshot};
@@ -47,6 +48,13 @@ pub struct RollbackReport {
     pub target_turn_id: u64,
     pub restored_git_tree: Option<String>,
     pub message: String,
+}
+
+/// `/handoff` 结构化交接结果。
+#[derive(Debug, Clone)]
+pub struct HandoffReport {
+    pub new_session_id: String,
+    pub summary: String,
 }
 
 /// 默认最大自动重试次数（针对 429 限流、5xx 过载、网络抖动）。
@@ -367,7 +375,7 @@ impl AgentRuntime {
             let _ = tx.send(ServerNotification::EventAppended { event: fb });
         }
 
-        // 确定性上下文装填：`@file` / `@diff` 展开 + Skill triggers/paths/斜杠命中尾部注入（自动跳过已禁用技能）
+        // 确定性上下文装填：`@file` / `@diff` 展开 + Skill triggers/paths/斜杠命中 + SMR `[when:...]` 情境记忆尾部注入
         let cfg_now = gcode_models::load_gcode_config(&self.workspace_root);
         let (at_context_blocks, referenced_paths) =
             expand_at_mentions(&self.workspace_root, &raw_user_input);
@@ -376,10 +384,24 @@ impl AgentRuntime {
             .filter(|s| !cfg_now.disabled_skills.iter().any(|d| d == &s.name))
             .collect();
         let matched_skills = match_skills_for_turn(&skills, &raw_user_input, &referenced_paths);
-        if !at_context_blocks.is_empty() || !matched_skills.is_empty() {
+        let matched_memories =
+            match_situational_memories(&self.workspace_root, &raw_user_input, &referenced_paths);
+        if !at_context_blocks.is_empty()
+            || !matched_skills.is_empty()
+            || !matched_memories.is_empty()
+        {
             let mut tail_parts = Vec::new();
             if !at_context_blocks.is_empty() {
                 tail_parts.push(at_context_blocks.join("\n\n"));
+            }
+            if !matched_memories.is_empty() {
+                let _ = tx.send(ServerNotification::StatusMessage {
+                    message: format!("已按当前情境激活 {} 条项目记忆", matched_memories.len()),
+                });
+                tail_parts.push(format!(
+                    "[当前情境激活的项目记忆 (SMR)]\n{}",
+                    matched_memories.join("\n")
+                ));
             }
             for (skill, body) in &matched_skills {
                 let _ = tx.send(ServerNotification::StatusMessage {
@@ -1253,6 +1275,132 @@ impl AgentRuntime {
         })
     }
 
+    /// 显式跨会话/跨模型结构化交接（`/handoff [下一步目标]`）：
+    /// 提炼当前会话的目标、已改文件、验证状态、约束与下一步，创建全新干净会话并切换过去。
+    pub async fn handoff_to_new_session(
+        &mut self,
+        goal_hint: Option<&str>,
+        cancel: CancellationToken,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) -> Result<HandoffReport> {
+        let active_events = self.store.active_events();
+        let has_turns = active_events
+            .iter()
+            .any(|e| !e.ignorable && matches!(e.kind, EventKind::TurnStarted { .. }));
+        if !has_turns {
+            anyhow::bail!("当前会话尚无对话记录，无需交接");
+        }
+
+        let previous_summary = active_events.iter().rev().find_map(|ev| match &ev.kind {
+            EventKind::CompactionPerformed { summary, .. } => Some(summary.as_str()),
+            _ => None,
+        });
+        let transcript = render_events_for_compaction(previous_summary, &active_events);
+
+        let git_status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.workspace_root)
+            .args(["status", "--short"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "（无未提交变更或非 Git 仓库）".to_string());
+
+        let hint_block = goal_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|h| format!("\n\n### 用户指定的交接关注点 / 下一步目标\n{h}"))
+            .unwrap_or_default();
+
+        let _ = tx.send(ServerNotification::StatusMessage {
+            message: "正在提炼结构化交接单 (/handoff)…".to_string(),
+        });
+
+        let prompt = format!(
+            "请把以下正在进行的编程会话提炼为一份精炼、高信息密度的**结构化交接单（Handoff Card）**，以便下一个干净会话或新模型无需阅读历史即可无缝接手。\n\
+             严格使用以下五个二级标题（每节 2~5 条要点，写清精确文件路径与命令）：\n\
+             `## 目标与当前进度`\n\
+             `## 已修改文件`\n\
+             `## 已验证结果`\n\
+             `## 约束与注意事项`\n\
+             `## 下一步行动`\n\
+             只输出交接单 Markdown 正文，不调用任何工具。{hint_block}\n\n\
+             ### 当前工作区 Git 状态\n{git_status}\n\n\
+             ### 会话记录\n{transcript}"
+        );
+
+        let summary = match self
+            .run_single_prompt_with_role(
+                "planner",
+                "你是严谨的软件工程交接专家，只输出准确、可执行的交接单 Markdown。",
+                &prompt,
+                ReasoningEffort::Low,
+                &cancel,
+                tx,
+            )
+            .await?
+        {
+            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => anyhow::bail!("交接已取消或模型未返回有效交接单"),
+        };
+
+        let sessions_dir = self.workspace_root.join(".gcode").join("sessions");
+        std::fs::create_dir_all(&sessions_dir)?;
+        let base_id = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
+        let mut new_session_id = base_id.clone();
+        let mut new_path = sessions_dir.join(format!("{new_session_id}.jsonl"));
+        let mut suffix = 1u32;
+        while new_path.exists() {
+            new_session_id = format!("{base_id}_h{suffix}");
+            new_path = sessions_dir.join(format!("{new_session_id}.jsonl"));
+            suffix += 1;
+        }
+
+        let mut new_store = EventStore::open_or_create(&new_path)?;
+        new_store.append(
+            0,
+            None,
+            EventKind::SessionStarted {
+                session_id: new_session_id.clone(),
+                workspace: self.workspace_root.display().to_string(),
+                model_id: self.profile.model_id.clone(),
+            },
+        )?;
+        // 模型可见的结构化交接上下文（作为干净新会话的唯一起始背景）
+        new_store.append(
+            0,
+            None,
+            EventKind::SystemNudge {
+                content: format!("[上一会话结构化交接单 (Handoff)]\n{summary}"),
+            },
+        )?;
+        // UI 可见的交接单卡片（标记 ignorable=true，避免重复投影进模型上下文）
+        new_store.append_ignorable(
+            0,
+            None,
+            EventKind::AssistantMessage {
+                content: format!(
+                    "### 已完成结构化交接（新会话 `{new_session_id}`）\n\n{summary}\n\n---\n当前为全新干净上下文，可直接输入下一步指令或切换模型后继续执行。"
+                ),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                model_id: None,
+            },
+        )?;
+
+        self.store = new_store;
+        let rebuilt = self.store.active_events();
+        let _ = tx.send(ServerNotification::SessionRebuilt { events: rebuilt });
+
+        Ok(HandoffReport {
+            new_session_id,
+            summary,
+        })
+    }
+
     /// 带指数退避的模型请求重试；遇到 429 限流、5xx 过载或瞬时网络故障时自动等待并重试。
     /// 若等待期间用户取消（Esc / Ctrl+C），返回 `Ok(None)` 以便优雅结束当前轮次。
     async fn stream_chat_with_retry(
@@ -1462,6 +1610,7 @@ impl AgentRuntime {
             "请整理以下项目记忆 Markdown：合并重复条目、解决冲突（以较新的为准）、精简措辞，并严格按四个二级标题输出：\n\
              `# gcode 项目长期记忆 (MEMORY.md)`\n\
              `## 命令`\n`## 约定`\n`## 踩坑`\n`## 决策`\n\
+             SMR 情境分层规则：仅对特定目录/模块/工具链生效的经验，请在条目前加上 `[when: 关键词1, 关键词2]` 标签（例如 `- [m-xxxx] [when: cocos_engine, cli] ...`），以便仅在命中情境时按需激活、不污染常规对话前缀；全局通用规则不加 `[when:]`。\n\
              保留原有 `[m-xxxx]` 短 ID，无 ID 的新条目无需编造。只输出整理后的完整 Markdown。\n\n---\n{current}"
         );
         match self
@@ -1580,7 +1729,8 @@ impl AgentRuntime {
             "请基于以下近 15 个会话的隐式失败反馈与分模型表现数据，输出简洁的改进提案：\n\
              1. 总结主要瓶颈（按模型/工具归类）；\n\
              2. 给出最多 3 条可落地的改进建议（记住：严禁重复以下“历史已拒绝提案”中的建议）；\n\
-             3. 在回复最末尾附一个 ```json ... ``` 数组，列出值得写入候选记忆的条目，格式：`[{{\"scope\":\"user\"|\"project\"|\"model\",\"text\":\"具体规则\"}}]`。\n\n\
+             3. 按 SMR 情境分层原则区分记忆：全局常驻偏好直接写规则；仅针对特定模块/工具链/目录的经验请在 `text` 开头加上 `[when: 关键词1, 关键词2]`（或建议用户通过 `/learn` 沉淀为带 `paths/triggers` 的 Skill）；\n\
+             4. 在回复最末尾附一个 ```json ... ``` 数组，列出值得写入候选记忆的条目，格式：`[{{\"scope\":\"user\"|\"project\"|\"model\",\"text\":\"具体规则\"}}]`。\n\n\
              ### 分模型统计\n{stats_text}\n\n\
              ### 近期隐式反馈信号\n{feedback}\n\n\
              ### 历史已拒绝提案（请避开）\n{rejected}"
@@ -2083,7 +2233,7 @@ pub fn build_default_system_prompt(workspace_root: &Path) -> String {
         }
     }
 
-    if let Some(mem) = load_workspace_memory(workspace_root) {
+    if let Some(mem) = load_base_workspace_memory(workspace_root) {
         prompt.push_str(&format!("\n\n## 项目长期记忆 (.gcode/MEMORY.md)\n{mem}"));
     }
 

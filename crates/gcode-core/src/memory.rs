@@ -103,10 +103,107 @@ pub fn load_model_memory(family: ModelFamily) -> Option<String> {
     read_capped_markdown(&path, 1_500)
 }
 
-/// 读取当前项目长期记忆（上限 ~8000 字符）。
+/// 情境触发型项目记忆条目（SMR 原则：不进入常驻系统提示词，仅在当前轮次命中触发词/路径时尾部注入）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SituationalMemory {
+    pub triggers: Vec<String>,
+    pub entry: String,
+}
+
+/// 读取当前项目长期记忆（上限 ~8000 字符，完整原文，供 `/memory` 与 `/memory tidy` 使用）。
 pub fn load_workspace_memory(workspace_root: &Path) -> Option<String> {
     let path = workspace_memory_path(workspace_root);
     read_capped_markdown(&path, 8_000)
+}
+
+/// 将 `MEMORY.md` 拆分为「常驻基础记忆」与「情境触发记忆（含 `[when: ...]` 标签）」。
+pub fn split_workspace_memory(raw: &str) -> (String, Vec<SituationalMemory>) {
+    let mut base_lines = Vec::new();
+    let mut situational = Vec::new();
+    for line in raw.lines() {
+        if let Some(triggers) = extract_when_triggers(line) {
+            situational.push(SituationalMemory {
+                triggers,
+                entry: line.trim().to_string(),
+            });
+        } else {
+            base_lines.push(line);
+        }
+    }
+    (base_lines.join("\n").trim().to_string(), situational)
+}
+
+/// 提取行内 `[when: kw1, kw2]`（大小写不敏感）中的触发词列表；无有效触发词时返回 `None`。
+fn extract_when_triggers(line: &str) -> Option<Vec<String>> {
+    let lower = line.to_ascii_lowercase();
+    let start = lower.find("[when:")?;
+    let rest = &line[start + 6..];
+    let end = rest.find(']')?;
+    let inside = &rest[..end];
+    let triggers: Vec<String> = inside
+        .split([',', '，', '|', ';', '；'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if triggers.is_empty() {
+        None
+    } else {
+        Some(triggers)
+    }
+}
+
+/// 仅读取常驻基础记忆（排除 `[when: ...]` 情境条目，保持系统提示词前缀干净稳定、高缓存命中）。
+pub fn load_base_workspace_memory(workspace_root: &Path) -> Option<String> {
+    let path = workspace_memory_path(workspace_root);
+    let raw = fs::read_to_string(&path).ok()?;
+    let (base, _) = split_workspace_memory(&raw);
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= 8_000 {
+        Some(trimmed.to_string())
+    } else {
+        let mut s: String = trimmed.chars().take(8_000).collect();
+        s.push_str("\n…（已按前缀预算截断）");
+        Some(s)
+    }
+}
+
+/// SMR 情境记忆按需匹配：仅返回命中当前用户输入或 `@file` 引用路径的 `[when: ...]` 条目（最多 8 条）。
+pub fn match_situational_memories(
+    workspace_root: &Path,
+    user_input: &str,
+    referenced_paths: &[String],
+) -> Vec<String> {
+    let path = workspace_memory_path(workspace_root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let (_, situational) = split_workspace_memory(&raw);
+    if situational.is_empty() {
+        return Vec::new();
+    }
+    let input_lower = user_input.to_ascii_lowercase();
+    let paths_lower: Vec<String> = referenced_paths
+        .iter()
+        .map(|p| p.replace('\\', "/").to_ascii_lowercase())
+        .collect();
+
+    let mut matched = Vec::new();
+    for item in situational {
+        let hit = item.triggers.iter().any(|t| {
+            input_lower.contains(t.as_str())
+                || paths_lower.iter().any(|p| p.contains(t.as_str()))
+        });
+        if hit {
+            matched.push(item.entry);
+            if matched.len() >= 8 {
+                break;
+            }
+        }
+    }
+    matched
 }
 
 fn read_capped_markdown(path: &Path, max_chars: usize) -> Option<String> {
@@ -907,6 +1004,46 @@ mod tests {
         assert!(load_memory_inbox(&dir).is_empty());
         let mem = load_workspace_memory(&dir).unwrap();
         assert!(mem.contains("桌面端需单独编译"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn situational_memory_splits_base_and_matches_by_trigger() {
+        let dir = std::env::temp_dir().join(format!("gcode_smr_mem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".gcode")).unwrap();
+
+        let md = "# gcode 项目长期记忆 (MEMORY.md)\n\
+                  ## 约定\n\
+                  - [m-0001] 始终用中文回复\n\
+                  ## 踩坑\n\
+                  - [m-0002] [when: cocos_engine, sanguosha_cli] 编译 CLI 必须使用 v141\n\
+                  - [m-0003] [when: vulkan] 修改着色器需校验 SPIR-V\n";
+        fs::write(workspace_memory_path(&dir), md).unwrap();
+
+        let base = load_base_workspace_memory(&dir).unwrap();
+        assert!(base.contains("始终用中文回复"));
+        assert!(!base.contains("v141"));
+        assert!(!base.contains("SPIR-V"));
+
+        // 无关输入不触发
+        let none = match_situational_memories(&dir, "帮我写个单元测试", &[]);
+        assert!(none.is_empty());
+
+        // 关键词命中触发
+        let hit1 = match_situational_memories(&dir, "排查 sanguosha_cli 编译报错", &[]);
+        assert_eq!(hit1.len(), 1);
+        assert!(hit1[0].contains("v141"));
+
+        // @file 路径命中触发
+        let hit2 = match_situational_memories(
+            &dir,
+            "帮我看下这个文件",
+            &["cocos2d-x/renderer/backend/vulkan/ContextVk.cpp".to_string()],
+        );
+        assert_eq!(hit2.len(), 1);
+        assert!(hit2[0].contains("SPIR-V"));
 
         let _ = fs::remove_dir_all(&dir);
     }

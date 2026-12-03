@@ -155,6 +155,10 @@ enum ServerTask {
         turn_id: u64,
         cancel: CancellationToken,
     },
+    Handoff {
+        goal_hint: Option<String>,
+        cancel: CancellationToken,
+    },
     Undo,
     Fork {
         target_turn_id: u64,
@@ -406,6 +410,40 @@ pub async fn start_server(
                         Err(e) => {
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
                                 message: format!("压缩失败: {e}"),
+                            });
+                        }
+                    }
+                    emit_turn_finished(&worker_notif_tx);
+                }
+                ServerTask::Handoff { goal_hint, cancel } => {
+                    match runtime
+                        .handoff_to_new_session(goal_hint.as_deref(), cancel, &worker_notif_tx)
+                        .await
+                    {
+                        Ok(report) => {
+                            cur_session_id = report.new_session_id.clone();
+                            *worker_state.turn_counter.lock().unwrap() = 0;
+                            {
+                                let mut snap = worker_snapshot.write().await;
+                                snap.current_session_id = cur_session_id.clone();
+                                snap.events = runtime.store.active_events();
+                            }
+                            refresh_sessions_in_snapshot(
+                                &runtime,
+                                &worker_snapshot,
+                                &cur_session_id,
+                            )
+                            .await;
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!(
+                                    "已完成交接并切换至干净新会话 `{}`",
+                                    report.new_session_id
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                                message: format!("交接失败: {e}"),
                             });
                         }
                     }
@@ -944,6 +982,7 @@ pub async fn start_server(
         .route("/api/turns/undo", post(post_undo))
         .route("/api/turns/fork", post(post_fork))
         .route("/api/compact", post(post_compact))
+        .route("/api/handoff", post(post_handoff))
         .route("/api/git/changes", get(get_git_changes))
         .route("/ws", get(ws_handler))
         .layer(cors)
@@ -1066,6 +1105,30 @@ async fn post_prompt(
         if let Some(c) = q.front() {
             c.cancel();
         }
+    }
+
+    if trimmed == "/handoff" || trimmed.starts_with("/handoff ") {
+        let hint = trimmed
+            .strip_prefix("/handoff")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let cancel = CancellationToken::new();
+        let (is_running, queued_count) = {
+            let mut q = state.cancel_queue.lock().unwrap();
+            q.push_back(cancel.clone());
+            (true, q.len().saturating_sub(1))
+        };
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.is_running = is_running;
+            snap.queued_count = queued_count;
+        }
+        let _ = state.task_tx.send(ServerTask::Handoff {
+            goal_hint: hint,
+            cancel,
+        });
+        return (StatusCode::OK, Json(serde_json::json!({ "handoff": true })));
     }
 
     let turn_id = {
@@ -1808,6 +1871,29 @@ async fn post_compact(State(state): State<Arc<ServerState>>) -> impl IntoRespons
     state.cancel_queue.lock().unwrap().push_back(cancel.clone());
     state.snapshot.write().await.is_running = true;
     let _ = state.task_tx.send(ServerTask::Compact { turn_id, cancel });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize, Default)]
+struct HandoffReq {
+    #[serde(default)]
+    goal: Option<String>,
+}
+
+async fn post_handoff(
+    State(state): State<Arc<ServerState>>,
+    body: Option<Json<HandoffReq>>,
+) -> impl IntoResponse {
+    let goal_hint = body
+        .and_then(|Json(r)| r.goal)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cancel = CancellationToken::new();
+    state.cancel_queue.lock().unwrap().push_back(cancel.clone());
+    state.snapshot.write().await.is_running = true;
+    let _ = state
+        .task_tx
+        .send(ServerTask::Handoff { goal_hint, cancel });
     Json(serde_json::json!({ "ok": true }))
 }
 

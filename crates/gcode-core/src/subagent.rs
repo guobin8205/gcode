@@ -5,10 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use gcode_models::{ModelProfile, ModelProvider};
+use gcode_models::{ModelProfile, ModelProvider, build_provider, resolve_role_profile};
 use gcode_protocol::{EventKind, ToolDefinition};
 use gcode_tools::fs::build_object_schema;
-use gcode_tools::{Tool, ToolContext, ToolOutput, default_core_registry};
+use gcode_tools::{
+    GlobTool, GrepTool, ListDirTool, ReadFileTool, SessionSearchTool, Tool, ToolContext,
+    ToolOutput, ToolRegistry, ViewImageTool, WebFetchTool, WebSearchTool, default_core_registry,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, mpsc};
@@ -38,9 +41,80 @@ static SUBAGENT_SEQ: AtomicU64 = AtomicU64::new(1);
 struct SpawnAgentArgs {
     /// 分配给子代理的独立任务描述（子代理看不到父对话历史，需提供完整背景）。
     task: String,
+    /// 可选：子代理专职角色（`explorer` 只读调研 / `reviewer` 只读审查 / `coder` 专项编码，默认 `coder`）。
+    #[serde(default)]
+    role: Option<String>,
     /// 可选：是否在独立的 Git Worktree 隔离目录中执行（默认 false）。
     #[serde(default)]
     use_worktree: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubagentRole {
+    Explorer,
+    Reviewer,
+    Coder,
+}
+
+impl SubagentRole {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("explorer" | "research" | "reader") => Self::Explorer,
+            Some("reviewer" | "review" | "auditor") => Self::Reviewer,
+            _ => Self::Coder,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Explorer => "explorer",
+            Self::Reviewer => "reviewer",
+            Self::Coder => "coder",
+        }
+    }
+
+    fn config_role_key(self) -> &'static str {
+        match self {
+            Self::Explorer => "reader",
+            Self::Reviewer => "planner",
+            Self::Coder => "main",
+        }
+    }
+
+    fn is_readonly(self) -> bool {
+        matches!(self, Self::Explorer | Self::Reviewer)
+    }
+
+    fn guidance(self) -> &'static str {
+        match self {
+            Self::Explorer => {
+                "你当前的角色是 **只读代码调研员 (explorer)**（仅挂载只读工具，严禁修改文件）。\n\
+                 请以结构化交接简报输出：1) 核心结论；2) 关键文件路径与行号；3) 关键约束或边界条件。"
+            }
+            Self::Reviewer => {
+                "你当前的角色是 **只读代码审查员 (reviewer)**（仅挂载只读工具，严禁修改文件）。\n\
+                 请按严重度（HIGH / MEDIUM / LOW）列出真实缺陷与边界风险，每项写明文件路径、行号、原因与最小修复建议；若无问题请直接说明。"
+            }
+            Self::Coder => {
+                "你当前的角色是 **专项编码子代理 (coder)**。\n\
+                 请高效完成指定任务，并在末尾给出简洁的结构化交接摘要：已改文件、验证结果、遗留注意事项。"
+            }
+        }
+    }
+}
+
+/// 专供 `explorer` / `reviewer` 使用的严格只读核心工具注册表（不含写文件与 shell）。
+fn readonly_core_registry() -> ToolRegistry {
+    let mut reg = ToolRegistry::default();
+    reg.register(Arc::new(ReadFileTool));
+    reg.register(Arc::new(ViewImageTool));
+    reg.register(Arc::new(ListDirTool));
+    reg.register(Arc::new(GrepTool));
+    reg.register(Arc::new(GlobTool));
+    reg.register(Arc::new(SessionSearchTool));
+    reg.register(Arc::new(WebFetchTool::default()));
+    reg.register(Arc::new(WebSearchTool::default()));
+    reg
 }
 
 /// 隔离上下文子代理工具：启动独立的 `AgentRuntime` 执行子任务，支持可选 Git Worktree 隔离、级联取消（Abort Tree）与父级权限继承。
@@ -134,7 +208,7 @@ impl Tool for SpawnAgentTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "spawn_agent".to_string(),
-            description: "派生一个拥有独立上下文的子代理执行专项调研、测试或代码分析任务，避免污染主上下文。可选启用 Git Worktree 目录隔离。".to_string(),
+            description: "派生一个拥有独立上下文的专职子代理执行调研(explorer)、代码审查(reviewer)或专项编码(coder)任务，避免污染主上下文。explorer/reviewer 强制只读工具集并按 [roles] 自动路由模型。".to_string(),
             parameters: build_object_schema(
                 vec![
                     (
@@ -142,6 +216,14 @@ impl Tool for SpawnAgentTool {
                         json!({
                             "type": "string",
                             "description": "清晰、自包含的子任务说明（子代理无法看到父级对话历史）"
+                        }),
+                    ),
+                    (
+                        "role",
+                        json!({
+                            "type": "string",
+                            "enum": ["explorer", "reviewer", "coder"],
+                            "description": "子代理角色：explorer（只读调研）/ reviewer（只读审查）/ coder（专项编码，默认）"
                         }),
                     ),
                     (
@@ -207,16 +289,32 @@ impl Tool for SpawnAgentTool {
             }
         };
 
-        // 子代理使用基础核心工具集（不递归注册 spawn_agent，防止无限嵌套）
+        let role = SubagentRole::parse(parsed.role.as_deref());
+        // 按角色从 `[roles]` 路由最合适的模型（未配置则平滑回退到父级模型）
+        let (sub_provider, sub_profile) =
+            if let Some(cfg) = resolve_role_profile(&sub_workspace, role.config_role_key()) {
+                let prof = ModelProfile::for_model(cfg.family, cfg.model_id.clone());
+                (build_provider(&cfg), prof)
+            } else {
+                (self.provider.clone(), self.profile.clone())
+            };
+
+        // explorer / reviewer 强制挂载严格只读工具集；coder 挂载全量核心工具集（均不递归注册 spawn_agent）
+        let registry = if role.is_readonly() {
+            readonly_core_registry()
+        } else {
+            default_core_registry()
+        };
         let sub_prompt = format!(
-            "{}\n\n你正在作为子代理运行，请高效完成分配的专项任务，并直接给出简洁、结构化的最终结论。",
-            build_default_system_prompt(&sub_workspace)
+            "{}\n\n{}",
+            build_default_system_prompt(&sub_workspace),
+            role.guidance()
         );
         let mut sub_runtime = AgentRuntime::new(
             &sub_workspace,
-            self.provider.clone(),
-            self.profile.clone(),
-            default_core_registry(),
+            sub_provider,
+            sub_profile.clone(),
+            registry,
             store,
             self.approval.clone(),
             sub_prompt,
@@ -271,7 +369,11 @@ impl Tool for SpawnAgentTool {
 
         match run_res {
             Ok(()) => ToolOutput {
-                content: format!("[子代理汇报]\n{final_reply}{worktree_note}{log_note}"),
+                content: format!(
+                    "[子代理交接汇报 | role={} | model={}]\n{final_reply}{worktree_note}{log_note}",
+                    role.label(),
+                    sub_profile.model_id
+                ),
                 is_error: false,
                 images: Vec::new(),
             },
@@ -444,5 +546,19 @@ mod tests {
         assert!(out2.content.contains("写入被父级策略拦截"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_and_reviewer_readonly_registry_excludes_write_and_shell() {
+        let reg = readonly_core_registry();
+        assert!(reg.get("read_file").is_some());
+        assert!(reg.get("view_image").is_some());
+        assert!(reg.get("grep").is_some());
+        assert!(reg.get("write_file").is_none());
+        assert!(reg.get("edit_file").is_none());
+        assert!(reg.get("shell").is_none());
+        assert_eq!(SubagentRole::parse(Some("explorer")), SubagentRole::Explorer);
+        assert_eq!(SubagentRole::parse(Some("reviewer")), SubagentRole::Reviewer);
+        assert_eq!(SubagentRole::parse(None), SubagentRole::Coder);
     }
 }
