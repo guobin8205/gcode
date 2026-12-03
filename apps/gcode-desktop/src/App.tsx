@@ -104,6 +104,9 @@ export default function App() {
   const [activeTool, setActiveTool] = useState<{ toolName: string; action: string } | null>(
     null
   );
+  const [pendingMessages, setPendingMessages] = useState<
+    Array<{ id: number; text: string; images?: import("./types").ImageAttachment[] }>
+  >([]);
   const draggingRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
@@ -298,12 +301,15 @@ export default function App() {
             setStreamingText("");
             setStreamingReasoning("");
             setActiveTool(null);
+            setPendingMessages([]);
             setState((prev) => (prev ? { ...prev, events: notif.events } : prev));
             void refreshState();
             break;
           case "event_appended": {
             const ev = notif.event;
-            if (ev.kind.type === "assistant_message") {
+            if (ev.kind.type === "turn_started") {
+              setPendingMessages((prev) => (prev.length > 0 ? prev.slice(1) : prev));
+            } else if (ev.kind.type === "assistant_message") {
               setStreamingText("");
               setStreamingReasoning("");
             } else if (ev.kind.type === "tool_result") {
@@ -312,6 +318,7 @@ export default function App() {
               setStreamingText("");
               setStreamingReasoning("");
               setActiveTool(null);
+              setPendingMessages([]);
               void refreshState();
             }
             setState((prev) =>
@@ -345,10 +352,18 @@ export default function App() {
     interrupt = false,
     images?: import("./types").ImageAttachment[]
   ) => {
+    const trimmed = prompt.trim();
+    const display = trimmed || (images && images.length > 0 ? "请查看附带的图片。" : "");
+    const optimisticId = Date.now() + Math.random();
+    if (display && !trimmed.startsWith("/handoff")) {
+      setPendingMessages((prev) => [...prev, { id: optimisticId, text: display, images }]);
+    }
     try {
       setState((prev) => (prev ? { ...prev, is_running: true } : prev));
       await sendPrompt(prompt, interrupt, images);
     } catch (e) {
+      setPendingMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+      setState((prev) => (prev ? { ...prev, is_running: false } : prev));
       showToast(`发送失败: ${String(e)}`);
     }
   };
@@ -553,6 +568,7 @@ export default function App() {
           prefs={prefs}
           workspace={state.workspace}
           workspaceName={state.workspace_name}
+          pendingMessages={pendingMessages}
           isNoProject={Boolean(state.is_no_project)}
           projects={state.projects || []}
           onSwitchWorkspace={(path) => {

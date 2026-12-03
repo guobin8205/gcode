@@ -42,8 +42,15 @@ function resolveMediaSrc(raw: string, workspace: string): string {
   return buildMediaUrl(s, workspace);
 }
 
+interface PendingUserMessage {
+  id: number;
+  text: string;
+  images?: ImageAttachment[];
+}
+
 interface MessageListProps {
   events: SessionEvent[];
+  pendingMessages?: PendingUserMessage[];
   streamingText: string;
   streamingReasoning: string;
   activeTool: { toolName: string; action: string } | null;
@@ -77,6 +84,7 @@ type TimelineBlock =
       text: string;
       hasSnapshot: boolean;
       images?: ImageAttachment[];
+      isPending?: boolean;
     }
   | { kind: "thinking"; key: string; text: string }
   | { kind: "tools"; key: string; items: ToolRunItem[] }
@@ -348,6 +356,7 @@ const ToolGroupRow: React.FC<{
 
 export const MessageList: React.FC<MessageListProps> = ({
   events,
+  pendingMessages = [],
   streamingText,
   streamingReasoning,
   activeTool,
@@ -384,7 +393,22 @@ export const MessageList: React.FC<MessageListProps> = ({
   const [newProjName, setNewProjName] = useState("");
   const [newProjParent, setNewProjParent] = useState("");
   const pickerRef = useRef<HTMLDivElement | null>(null);
-  const blocks = useMemo(() => buildTimeline(events), [events]);
+  const blocks = useMemo(() => {
+    const base = buildTimeline(events);
+    if (pendingMessages.length === 0) return base;
+    return [
+      ...base,
+      ...pendingMessages.map((pm) => ({
+        kind: "user" as const,
+        key: `pending-${pm.id}`,
+        turnId: -1,
+        text: pm.text,
+        hasSnapshot: false,
+        images: pm.images,
+        isPending: true,
+      })),
+    ];
+  }, [events, pendingMessages]);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -417,6 +441,16 @@ export const MessageList: React.FC<MessageListProps> = ({
     prevUserBlockCountRef.current = userCount;
   }, [blocks]);
 
+  // 用户主动发出新消息时，强制恢复底部跟随并立刻滚动到底部
+  useEffect(() => {
+    if (pendingMessages.length > 0) {
+      autoFollowRef.current = true;
+      setShowScrollBottom(false);
+      const el = scrollContainerRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+  }, [pendingMessages.length]);
+
   // 仅当用户本来就处于底部附近时才跟随流式输出滚动，绝不打断用户上翻查看历史消息
   useEffect(() => {
     if (!autoFollowRef.current) return;
@@ -424,7 +458,7 @@ export const MessageList: React.FC<MessageListProps> = ({
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [blocks.length, streamingText, streamingReasoning, activeTool?.toolName]);
+  }, [blocks.length, streamingText, streamingReasoning, activeTool?.toolName, isRunning]);
 
   useEffect(() => {
     if (!projPickerOpen) return;
@@ -448,7 +482,7 @@ export const MessageList: React.FC<MessageListProps> = ({
     };
   }, [projPickerOpen]);
 
-  const isEmpty = blocks.length === 0 && !streamingText && !streamingReasoning;
+  const isEmpty = blocks.length === 0 && !streamingText && !streamingReasoning && !isRunning;
 
   if (isEmpty) {
     const realProjects = projects.filter((p) => p.name !== "无项目");
@@ -684,54 +718,61 @@ export const MessageList: React.FC<MessageListProps> = ({
       >
         <div className={`mx-auto ${containerWidthClass} min-w-0 space-y-4`}>
         {blocks.map((block) => {
-          // Codex 风格：用户消息统一左对齐中性暗块，不再使用蓝色右对齐聊天气泡
+          // 用户消息靠右气泡显示，AI 回复靠左显示
           if (block.kind === "user") {
             return (
-              <div
-                key={block.key}
-                className="group min-w-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--user-bubble)] px-3.5 py-2.5"
-              >
-                <div className="flex min-w-0 items-start justify-between gap-3">
-                  <div className="chat-user-text flex-1 min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[var(--text-primary)]">
-                    {block.text}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1 opacity-0 transition group-hover:opacity-100 select-none">
-                    {block.hasSnapshot && (
-                      <button
-                        onClick={() => onForkTurn(block.turnId)}
-                        className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        title={`回滚对话与工作区文件至 Turn #${block.turnId} 执行前`}
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        回滚
-                      </button>
+              <div key={block.key} className="flex justify-end">
+                <div className="group max-w-[82%] min-w-0 rounded-2xl rounded-br-sm border border-[var(--border-subtle)] bg-[var(--user-bubble)] px-4 py-2.5 shadow-xs">
+                  <div className="flex min-w-0 items-start justify-between gap-3">
+                    <div className="chat-user-text flex-1 min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[var(--text-primary)]">
+                      {block.text}
+                    </div>
+                    {!block.isPending && (
+                      <div className="flex shrink-0 items-center gap-1 opacity-0 transition group-hover:opacity-100 select-none">
+                        {block.hasSnapshot && (
+                          <button
+                            onClick={() => onForkTurn(block.turnId)}
+                            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            title={`回滚对话与工作区文件至 Turn #${block.turnId} 执行前`}
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            回滚
+                          </button>
+                        )}
+                        <CopyButton text={block.text} />
+                      </div>
                     )}
-                    <CopyButton text={block.text} />
                   </div>
+                  {block.images && block.images.length > 0 && (
+                    <div className="mt-2 flex flex-wrap justify-end gap-2">
+                      {block.images.map((img, idx) => {
+                        const src = resolveMediaSrc(img.path, workspace);
+                        return (
+                          <button
+                            key={`${img.path}-${idx}`}
+                            type="button"
+                            onClick={() => setLightbox({ src, label: img.path })}
+                            title={`点击放大预览：${img.path}`}
+                            className="overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] transition hover:border-[var(--text-muted)]"
+                          >
+                            <img
+                              src={src}
+                              alt={img.path}
+                              loading="lazy"
+                              className="max-h-36 max-w-[220px] object-contain"
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {block.isPending && (
+                    <div className="mt-1 flex items-center justify-end gap-1 text-[10.5px] text-[var(--text-muted)] select-none">
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      <span>已发送，正在准备上下文…</span>
+                    </div>
+                  )}
                 </div>
-                {block.images && block.images.length > 0 && (
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    {block.images.map((img, idx) => {
-                      const src = resolveMediaSrc(img.path, workspace);
-                      return (
-                        <button
-                          key={`${img.path}-${idx}`}
-                          type="button"
-                          onClick={() => setLightbox({ src, label: img.path })}
-                          title={`点击放大预览：${img.path}`}
-                          className="overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] transition hover:border-[var(--text-muted)]"
-                        >
-                          <img
-                            src={src}
-                            alt={img.path}
-                            loading="lazy"
-                            className="max-h-36 max-w-[220px] object-contain"
-                          />
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
               </div>
             );
           }
