@@ -1,3 +1,4 @@
+pub mod automation;
 pub mod fs;
 pub mod hashline;
 pub mod registry;
@@ -9,6 +10,10 @@ pub mod web;
 
 use std::sync::Arc;
 
+pub use automation::{
+    AutomationRunRecord, AutomationStore, AutomationTask, AutomationTool, UpsertAutomationReq,
+    compute_next_run_ms,
+};
 pub use fs::edit::EditFileTool;
 pub use fs::list::ListDirTool;
 pub use fs::read::ReadFileTool;
@@ -42,6 +47,7 @@ pub fn default_core_registry() -> ToolRegistry {
     reg.register(Arc::new(ShellTool));
     reg.register(Arc::new(BgTaskTool));
     reg.register(Arc::new(TodoTool));
+    reg.register(Arc::new(AutomationTool));
     reg.register(Arc::new(WebFetchTool::default()));
     reg.register(Arc::new(WebSearchTool::default()));
     reg

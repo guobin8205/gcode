@@ -123,6 +123,48 @@ export interface PendingQuestionDto {
   options: string[];
 }
 
+export interface ActiveToolDto {
+  tool_name: string;
+  action: string;
+}
+
+export interface RunningSessionDto {
+  workspace: string;
+  session_id: string;
+  has_pending_input: boolean;
+}
+
+export interface AutomationRunRecord {
+  run_id: string;
+  started_at_ms: number;
+  finished_at_ms?: number | null;
+  status: "running" | "success" | "failed" | string;
+  session_id: string;
+  workspace: string;
+  summary?: string | null;
+  error?: string | null;
+}
+
+export interface AutomationTaskDto {
+  id: string;
+  name: string;
+  workspace: string;
+  prompt: string;
+  schedule_kind: "daily" | "weekly" | "interval" | "manual";
+  time_of_day?: string | null;
+  weekdays: number[];
+  interval_minutes?: number | null;
+  enabled: boolean;
+  profile?: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+  last_run_at_ms?: number | null;
+  last_status?: "running" | "success" | "failed" | string | null;
+  last_session_id?: string | null;
+  next_run_at_ms?: number | null;
+  recent_runs: AutomationRunRecord[];
+}
+
 export interface ProfileItemDto {
   name: string;
   model_id: string;
@@ -148,6 +190,10 @@ export interface AppStateSnapshot {
   context_window: number;
   is_running: boolean;
   queued_count: number;
+  streaming_text?: string;
+  streaming_reasoning?: string;
+  active_tool?: ActiveToolDto | null;
+  running_sessions?: RunningSessionDto[];
   last_usage: TokenUsage;
   events: SessionEvent[];
   sessions: SessionItemDto[];
@@ -163,35 +209,44 @@ export interface AppStateSnapshot {
 }
 
 export type ServerNotification =
-  | { type: "event_appended"; event: SessionEvent }
+  | { type: "event_appended"; event: SessionEvent; session_id?: string; workspace?: string }
   | {
       type: "stream_delta";
       turn_id: number;
       step_id: number;
       text_delta?: string | null;
       reasoning_delta?: string | null;
+      session_id?: string;
+      workspace?: string;
     }
   | {
       type: "approval_required";
       call_id: string;
       tool_name: string;
       summary: string;
+      session_id?: string;
+      workspace?: string;
     }
   | {
       type: "question_required";
       call_id: string;
       question: string;
       options: string[];
+      session_id?: string;
+      workspace?: string;
     }
   | {
       type: "tool_started";
       call_id: string;
       tool_name: string;
       action: string;
+      session_id?: string;
+      workspace?: string;
     }
-  | { type: "status_message"; message: string }
-  | { type: "session_rebuilt"; events: SessionEvent[] }
-  | { type: "model_switched"; model_id: string };
+  | { type: "status_message"; message: string; session_id?: string; workspace?: string }
+  | { type: "session_rebuilt"; events: SessionEvent[]; session_id?: string; workspace?: string }
+  | { type: "model_switched"; model_id: string; session_id?: string; workspace?: string }
+  | { type: "automations_updated" };
 
 export type ThemeId =
   | "obsidian"

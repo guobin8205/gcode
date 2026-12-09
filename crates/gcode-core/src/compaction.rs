@@ -44,7 +44,7 @@ pub fn estimate_text_tokens(text: &str) -> usize {
     ascii_chars.div_ceil(4) + (non_ascii_chars * 2).div_ceil(3)
 }
 
-/// 估算一组对话消息的总 Token 数。
+/// 估算一组对话消息的总 Token 数（含多模态图片按 1600 tokens/张估算）。
 pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
     messages
         .iter()
@@ -57,6 +57,7 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
                 total += estimate_text_tokens(&tc.name);
                 total += estimate_text_tokens(&tc.arguments.to_string());
             }
+            total += m.images.len() * 1600;
             total
         })
         .sum()
@@ -274,7 +275,7 @@ pub fn parse_compaction_output(raw: &str) -> (Option<String>, String) {
 
 /// 将 Silent Memory Flush 提取出的长期记忆追加写入 `<workspace>/.gcode/MEMORY.md`。
 pub fn append_memory_markdown(workspace_root: &Path, memory: &str) -> Result<()> {
-    let gcode_dir = workspace_root.join(".gcode");
+    let gcode_dir = gcode_protocol::workspace_state_dir(workspace_root);
     fs::create_dir_all(&gcode_dir)?;
     let mem_path = gcode_dir.join("MEMORY.md");
     let is_new = !mem_path.exists() || fs::metadata(&mem_path).map_or(true, |m| m.len() == 0);

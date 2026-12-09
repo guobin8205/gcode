@@ -152,7 +152,7 @@ fn extract_snippet(text: &str, terms: &[String], max_chars: usize) -> String {
 
 fn search_workspace_history(workspace_root: &Path, terms: &[String], limit: usize) -> Vec<SearchHit> {
     let mut hits: Vec<SearchHit> = Vec::new();
-    let gcode_dir = workspace_root.join(".gcode");
+    let gcode_dir = gcode_protocol::workspace_state_dir(workspace_root);
 
     // 1. 检索主会话与子代理 JSONL
     for sub in ["sessions", "subagents"] {

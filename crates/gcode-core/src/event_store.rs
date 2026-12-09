@@ -189,7 +189,7 @@ impl EventStore {
 
     /// 查找工作区 `.gcode/sessions/` 下最近一次会话的 `(session_id, path)`。
     pub fn find_latest_session_path(workspace_root: &Path) -> Result<Option<(String, PathBuf)>> {
-        let dir = workspace_root.join(".gcode").join("sessions");
+        let dir = gcode_protocol::workspace_sessions_dir(workspace_root);
         if !dir.exists() {
             return Ok(None);
         }
@@ -209,7 +209,7 @@ impl EventStore {
 
     /// 列出工作区 `.gcode/sessions/` 下所有历史会话（按时间倒序，最新在前）。
     pub fn list_sessions(workspace_root: &Path) -> Result<Vec<SessionSummary>> {
-        let dir = workspace_root.join(".gcode").join("sessions");
+        let dir = gcode_protocol::workspace_sessions_dir(workspace_root);
         if !dir.exists() {
             return Ok(Vec::new());
         }

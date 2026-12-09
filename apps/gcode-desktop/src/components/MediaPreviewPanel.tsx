@@ -16,34 +16,67 @@ import {
   Loader2,
   Code,
   Eye,
+  Radio,
 } from "lucide-react";
 import { fetchFilePreview, type FilePreviewDto } from "../api";
+import { LivePreviewView } from "./LivePreviewView";
 
 export interface MediaPreviewItem {
-  kind: "image" | "video" | "markdown" | "code";
-  /** image/video 时为 `/api/media` URL；markdown/code 时为原始文件路径 */
+  kind: "image" | "video" | "markdown" | "code" | "live";
+  /** image/video 时为 `/api/media` URL；markdown/code 时为原始文件路径；live 时为本地 MJPEG URL */
   src: string;
   label: string;
   workspace?: string;
   startLine?: number;
   endLine?: number;
+  inputUrl?: string;
+}
+
+export interface MediaPreviewTab extends MediaPreviewItem {
+  id: string;
 }
 
 interface MediaPreviewPanelProps {
-  item: MediaPreviewItem;
+  tabs: MediaPreviewTab[];
+  activeTabId: string;
   width: number;
+  onSelectTab: (id: string) => void;
+  onCloseTab: (id: string) => void;
+  onUpdateTab?: (id: string, patch: Partial<MediaPreviewItem>) => void;
   onResizeWidth: (next: number) => void;
   onRevealPath?: (path: string) => void;
-  onClose: () => void;
+  onCloseAll: () => void;
+}
+
+function tabShortName(tab: MediaPreviewTab): string {
+  if (tab.kind === "live") {
+    const m = tab.src.match(/:(\d+)/);
+    return m ? `Live :${m[1]}` : "Live";
+  }
+  const clean = (tab.label || tab.src).split("#")[0];
+  return clean.split(/[\\/]/).pop() || clean;
+}
+
+function renderKindIcon(kind: MediaPreviewItem["kind"], sizeClass = "h-3.5 w-3.5") {
+  if (kind === "live") return <Radio className={`${sizeClass} shrink-0 text-emerald-400`} />;
+  if (kind === "video") return <Film className={`${sizeClass} shrink-0 text-[var(--text-muted)]`} />;
+  if (kind === "image") return <ImageIcon className={`${sizeClass} shrink-0 text-[var(--text-muted)]`} />;
+  if (kind === "markdown") return <FileText className={`${sizeClass} shrink-0 text-[var(--text-muted)]`} />;
+  return <FileCode2 className={`${sizeClass} shrink-0 text-[var(--text-muted)]`} />;
 }
 
 export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
-  item,
+  tabs,
+  activeTabId,
   width,
+  onSelectTab,
+  onCloseTab,
+  onUpdateTab,
   onResizeWidth,
   onRevealPath,
-  onClose,
+  onCloseAll,
 }) => {
+  const item = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
   const [copied, setCopied] = useState(false);
   const [zoom, setZoom] = useState<number>(1);
   const [dragging, setDragging] = useState(false);
@@ -99,16 +132,17 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && item) onCloseTab(item.id);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onCloseTab, item]);
 
   useEffect(() => {
     if (!dragging) return;
     const onMove = (e: MouseEvent) => {
-      const next = Math.max(320, Math.min(860, window.innerWidth - e.clientX));
+      const maxWidth = Math.max(860, Math.floor(window.innerWidth * 0.78));
+      const next = Math.max(320, Math.min(maxWidth, window.innerWidth - e.clientX));
       onResizeWidth(next);
     };
     const onUp = () => setDragging(false);
@@ -125,16 +159,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
     fileData?.name || resolvedPath.split("#")[0].split(/[\\/]/).pop() || item.label;
   const isLocalPath = !/^(https?:|data:|blob:)/i.test(resolvedPath.trim());
 
-  const headerIcon =
-    item.kind === "video" ? (
-      <Film className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-    ) : item.kind === "image" ? (
-      <ImageIcon className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-    ) : item.kind === "markdown" ? (
-      <FileText className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-    ) : (
-      <FileCode2 className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-    );
+  const headerIcon = renderKindIcon(item.kind, "h-4 w-4");
 
   const renderLines = (content: string) => {
     const lines = content.split(/\r?\n/);
@@ -182,6 +207,47 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
           dragging ? "bg-sky-400/70" : ""
         }`}
       />
+
+      {/* 多选项卡 Tab 栏 */}
+      {tabs.length > 0 && (
+        <div className="flex h-9 shrink-0 items-stretch overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60">
+          {tabs.map((tab) => {
+            const active = tab.id === item.id;
+            return (
+              <div
+                key={tab.id}
+                onClick={() => onSelectTab(tab.id)}
+                onAuxClick={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    onCloseTab(tab.id);
+                  }
+                }}
+                title={tab.label || tab.src}
+                className={`group flex max-w-[168px] shrink-0 cursor-pointer items-center gap-1.5 border-r border-[var(--border-subtle)] px-2.5 text-xs transition ${
+                  active
+                    ? "bg-[var(--bg-sidebar)] text-[var(--text-primary)] shadow-[inset_0_-2px_0_0_#38bdf8]"
+                    : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)]/70 hover:text-[var(--text-secondary)]"
+                }`}
+              >
+                {renderKindIcon(tab.kind, "h-3.5 w-3.5")}
+                <span className="truncate font-mono text-[11.5px]">{tabShortName(tab)}</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(tab.id);
+                  }}
+                  title="关闭标签页"
+                  className="ml-0.5 rounded p-0.5 text-[var(--text-muted)] opacity-60 transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] group-hover:opacity-100"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* 顶部栏：文件名 + 模式切换/缩放/定位/复制/关闭 */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3">
@@ -279,8 +345,8 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
 
           <button
             type="button"
-            onClick={onClose}
-            title="关闭预览 (Esc)"
+            onClick={onCloseAll}
+            title="关闭预览栏"
             className="rounded p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
@@ -291,16 +357,29 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
       {/* 主预览区 */}
       <div
         className={`flex flex-1 min-h-0 overflow-auto bg-[var(--code-bg)] ${
-          isTextKind ? "flex-col" : "items-center justify-center p-4"
+          item.kind === "live" || item.kind === "video"
+            ? "flex-col overflow-hidden bg-black"
+            : isTextKind
+              ? "flex-col"
+              : "items-center justify-center p-4"
         }`}
       >
-        {item.kind === "video" ? (
+        {item.kind === "live" ? (
+          <LivePreviewView
+            key={item.id}
+            initialUrl={item.src}
+            inputUrl={item.inputUrl}
+            onUrlChange={(nextUrl) =>
+              onUpdateTab?.(item.id, { src: nextUrl, label: nextUrl || "Live 实时预览" })
+            }
+          />
+        ) : item.kind === "video" ? (
           <video
             key={item.src}
             src={item.src}
             controls
             autoPlay
-            className="max-h-full max-w-full rounded-lg border border-[var(--border-subtle)] bg-black shadow-lg"
+            className="h-full w-full bg-black object-contain"
           />
         ) : item.kind === "image" ? (
           <div className="flex min-h-full min-w-full items-center justify-center">
@@ -343,13 +422,15 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
         ) : null}
       </div>
 
-      {/* 底部路径与行数信息 */}
-      <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 font-mono text-[11px] text-[var(--text-muted)]">
-        <span className="truncate select-text">{resolvedPath}</span>
-        {fileData && (
-          <span className="shrink-0">{fileData.line_count} 行</span>
-        )}
-      </div>
+      {/* 底部路径与行数信息（live 模式自带底部状态条） */}
+      {item.kind !== "live" && (
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 font-mono text-[11px] text-[var(--text-muted)]">
+          <span className="truncate select-text">{resolvedPath}</span>
+          {fileData && (
+            <span className="shrink-0">{fileData.line_count} 行</span>
+          )}
+        </div>
+      )}
     </aside>
   );
 };

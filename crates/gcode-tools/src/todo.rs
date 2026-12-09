@@ -30,7 +30,7 @@ pub struct TodoTool;
 
 impl TodoTool {
     fn storage_path(workspace_root: &std::path::Path) -> PathBuf {
-        workspace_root.join(".gcode").join("todo.json")
+        gcode_protocol::workspace_state_dir(workspace_root).join("todo.json")
     }
 
     fn format_items(items: &[TodoItem]) -> String {

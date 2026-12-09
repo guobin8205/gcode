@@ -956,6 +956,40 @@ export const MessageList: React.FC<MessageListProps> = ({
                     );
                   },
                   a({ href, children, ...props }) {
+                    const liveMatch = href
+                      ? href
+                          .trim()
+                          .match(
+                            /^(http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/(?:live\.mjpeg|stream)(?:\?[A-Za-z0-9_=&%.-]+)?)([\s\S]*)$/i
+                          )
+                      : null;
+                    if (liveMatch) {
+                      const cleanUrl = liveMatch[1];
+                      let trailing = "";
+                      if (liveMatch[2]) {
+                        try {
+                          trailing = decodeURIComponent(liveMatch[2]).replace(/^\*+/, "");
+                        } catch {
+                          trailing = liveMatch[2].replace(/^\*+/, "");
+                        }
+                      }
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenMediaPreview({ kind: "live", src: cleanUrl, label: cleanUrl })
+                            }
+                            title={`在右侧打开实时画面预览：${cleanUrl}`}
+                            className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-xs text-emerald-300 transition hover:bg-emerald-500/25"
+                          >
+                            <span>● Live</span>
+                            <span className="underline">{cleanUrl}</span>
+                          </button>
+                          {trailing}
+                        </>
+                      );
+                    }
                     if (href && isVideoSrc(href)) {
                       const resolved = resolveMediaSrc(href, workspace);
                       const fileName = href.split(/[\\/]/).pop() || href;

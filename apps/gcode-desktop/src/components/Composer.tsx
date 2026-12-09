@@ -85,9 +85,14 @@ export const Composer: React.FC<ComposerProps> = ({
   const [uploadingImage, setUploadingImage] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<OpenPopover>(null);
+  const [customAnswer, setCustomAnswer] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setCustomAnswer("");
+  }, [pendingQuestion?.call_id]);
 
   const readAndUploadImages = async (files: File[]) => {
     const imgs = files.filter((f) => f.type.startsWith("image/"));
@@ -279,6 +284,31 @@ export const Composer: React.FC<ComposerProps> = ({
                 跳过
               </button>
             </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const val = customAnswer.trim();
+                if (!val) return;
+                onAnswerQuestion(pendingQuestion.call_id, val);
+                setCustomAnswer("");
+              }}
+              className="mt-2.5 flex items-center gap-2"
+            >
+              <input
+                type="text"
+                value={customAnswer}
+                onChange={(e) => setCustomAnswer(e.target.value)}
+                placeholder="其他 / 自由输入补充说明（回车提交）…"
+                className="min-w-0 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-sky-400"
+              />
+              <button
+                type="submit"
+                disabled={!customAnswer.trim()}
+                className="shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                提交
+              </button>
+            </form>
           </div>
         )}
 

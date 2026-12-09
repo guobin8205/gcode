@@ -275,9 +275,7 @@ impl Tool for SpawnAgentTool {
 
         let seq = SUBAGENT_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
-        let log_path = ctx
-            .workspace_root
-            .join(".gcode")
+        let log_path = gcode_protocol::workspace_state_dir(&ctx.workspace_root)
             .join("subagents")
             .join(format!("sub_{ts}_{}_{seq}.jsonl", std::process::id()));
         let store = match EventStore::open_or_create(&log_path) {

@@ -210,10 +210,7 @@ impl AgentRuntime {
         session_id: &str,
         tx: &mpsc::UnboundedSender<ServerNotification>,
     ) -> Result<u64> {
-        let path = self
-            .workspace_root
-            .join(".gcode")
-            .join("sessions")
+        let path = gcode_protocol::workspace_sessions_dir(&self.workspace_root)
             .join(format!("{session_id}.jsonl"));
         if !path.exists() {
             anyhow::bail!("未找到会话 `{session_id}`，请先使用 `/sessions` 查看可用会话 ID");
@@ -503,23 +500,49 @@ impl AgentRuntime {
                 );
             }
 
-            // 第二步：仅在 Micro-Compaction 后仍超过全量压缩阈值、且存在可切分的旧 Turn、且距上次自动压缩增长 >= 20k 时才触发
-            let est_tokens = estimate_messages_tokens(&raw_history);
+            // 第二步：结合本地估算（含系统提示词）与最近一次模型 API 返回的真实 prompt_tokens（上次压缩之后），
+            // 只要真实用量或估算达到全量压缩阈值即触发自动压缩，避免估算偏低导致超过 200k 仍不压缩。
+            let system_prompt_text = self.build_system_prompt();
+            let est_tokens = estimate_messages_tokens(&raw_history)
+                + crate::compaction::estimate_text_tokens(&system_prompt_text);
             let active_events = self.store.active_events();
-            let can_split = find_compaction_split(&active_events, 2).is_some()
-                || find_compaction_split(&active_events, 1).is_some();
-            if est_tokens >= self.auto_compact_threshold
-                && can_split
-                && est_tokens >= last_auto_compact_tokens.saturating_add(20_000)
+            let active_after_compact = match active_events
+                .iter()
+                .rposition(|e| matches!(e.kind, EventKind::CompactionPerformed { .. }))
             {
-                let keep_turns = if find_compaction_split(&active_events, 2).is_some() {
-                    2
-                } else {
-                    1
-                };
+                Some(idx) => &active_events[idx + 1..],
+                None => &active_events[..],
+            };
+            let last_real_prompt_tokens: usize = active_after_compact
+                .iter()
+                .rev()
+                .find_map(|e| match &e.kind {
+                    EventKind::AssistantMessage { usage, .. } if usage.prompt_tokens > 0 => {
+                        Some(usage.prompt_tokens as usize)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let effective_tokens = est_tokens.max(last_real_prompt_tokens);
+            let keep_turns_opt = if find_compaction_split(&active_events, 2).is_some() {
+                Some(2)
+            } else if find_compaction_split(&active_events, 1).is_some() {
+                Some(1)
+            } else if effective_tokens >= self.auto_compact_threshold
+                && find_compaction_split(&active_events, 0).is_some()
+            {
+                Some(0)
+            } else {
+                None
+            };
+            if effective_tokens >= self.auto_compact_threshold
+                && let Some(keep_turns) = keep_turns_opt
+                && effective_tokens >= last_auto_compact_tokens.saturating_add(20_000)
+            {
                 let _ = tx.send(ServerNotification::StatusMessage {
                     message: format!(
-                        "上下文估算已达 ~{est_tokens} tokens，正在自动执行静默记忆落盘与上下文压缩…"
+                        "上下文已达 ~{effective_tokens} tokens（阈值 {}），正在自动执行静默记忆落盘与上下文压缩…",
+                        self.auto_compact_threshold
                     ),
                 });
                 let report = self.compact(turn_id, keep_turns, cancel.clone(), tx).await?;
@@ -554,7 +577,7 @@ impl AgentRuntime {
             // 字节级稳定的前缀缓存拼装顺序：System -> Tools (BTreeMap) -> History
             let mut messages = vec![Message {
                 role: Role::System,
-                content: self.build_system_prompt(),
+                content: system_prompt_text,
                 reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -1346,7 +1369,7 @@ impl AgentRuntime {
             _ => anyhow::bail!("交接已取消或模型未返回有效交接单"),
         };
 
-        let sessions_dir = self.workspace_root.join(".gcode").join("sessions");
+        let sessions_dir = gcode_protocol::workspace_sessions_dir(&self.workspace_root);
         std::fs::create_dir_all(&sessions_dir)?;
         let base_id = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
         let mut new_session_id = base_id.clone();
@@ -2166,8 +2189,13 @@ fn spool_large_tool_output(workspace_root: &Path, call_id: &str, content: String
     } else {
         format!("{safe_id}.log")
     };
-    let rel_path = format!(".gcode/outputs/{file_name}");
-    let abs_path = workspace_root.join(".gcode").join("outputs").join(&file_name);
+    let abs_path = gcode_protocol::workspace_state_dir(workspace_root)
+        .join("outputs")
+        .join(&file_name);
+    let display_path = abs_path
+        .strip_prefix(workspace_root)
+        .map(|p| p.display().to_string().replace('\\', "/"))
+        .unwrap_or_else(|_| abs_path.display().to_string());
 
     let saved = abs_path
         .parent()
@@ -2187,7 +2215,7 @@ fn spool_large_tool_output(workspace_root: &Path, call_id: &str, content: String
 
     if saved {
         format!(
-            "{head}\n\n... [输出过长已自动落盘：共 {char_count} 字符 / {line_count} 行，完整输出已保存至 `{rel_path}`，可用 `read_file` 或 `grep` 按需查阅] ...\n\n{tail}"
+            "{head}\n\n... [输出过长已自动落盘：共 {char_count} 字符 / {line_count} 行，完整输出已保存至 `{display_path}`，可用 `read_file` 或 `grep` 按需查阅] ...\n\n{tail}"
         )
     } else {
         format!(
@@ -2237,7 +2265,8 @@ pub fn build_default_system_prompt(workspace_root: &Path) -> String {
          2. `read_file` 会在每行前输出 `<行号>:<4位哈希>|` 锚点；调用 `edit_file` 时优先使用 `start_anchor`/`end_anchor` + `new_content` 进行精确修改，无需复述原代码。每次 `edit_file` 成功后会返回改动区域最新的 Hashline 锚点，连续编辑请直接使用返回的新锚点。\n\
          3. 修改完成后，主动用 `shell` 运行相关构建或测试验证结果；只陈述你实际观察到的文件与命令输出。\n\
          4. 思考过程只做简短规划与决策，严禁在思考中提前写出大段完整代码；确定方案后直接调用 `write_file` 或 `edit_file` 落盘。\n\
-         5. 保持回答简洁直接，默认使用中文与用户交流。"
+         5. 保持回答简洁直接，默认使用中文与用户交流。\n\
+         6. 回复中引用本地文件、报告、文档、代码或图片/视频时，优先使用可点击 Markdown 链接 `[文件名](file:///绝对路径)`（Windows 路径用正斜杠 `/`；代码可附 `#L10-L25`），桌面端点击即可在右侧预览面板直接查看，无需让用户手动执行打开命令。"
     );
 
     if let Some(user_mem) = load_user_memory() {

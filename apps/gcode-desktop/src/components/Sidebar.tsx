@@ -22,11 +22,13 @@ import {
   FolderSearch,
   Trash2,
   MessageSquare,
+  CalendarClock,
 } from "lucide-react";
 import { isTauriEnv, pickWorkspaceFolder } from "../api";
 import type {
   ProjectThreadsDto,
   RecentThreadDto,
+  RunningSessionDto,
   SessionItemDto,
 } from "../types";
 
@@ -37,8 +39,13 @@ interface SidebarProps {
   sessions: SessionItemDto[];
   projects: ProjectThreadsDto[];
   recentThreads: RecentThreadDto[];
+  runningSessions: RunningSessionDto[];
   currentSessionId: string;
   toolCount: number;
+  automationsCount: number;
+  automationsRunningCount: number;
+  automationsOpen: boolean;
+  onOpenAutomations: () => void;
   onNewSession: (workspace?: string) => void;
   onOpenSession: (workspace: string, sessionId: string) => void;
   onSwitchWorkspace: (path: string) => void;
@@ -84,8 +91,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   sessions,
   projects,
   recentThreads,
+  runningSessions,
   currentSessionId,
   toolCount,
+  automationsCount,
+  automationsRunningCount,
+  automationsOpen,
+  onOpenAutomations,
   onNewSession,
   onOpenSession,
   onSwitchWorkspace,
@@ -157,6 +169,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
           pinned: s.pinned,
           updated_at_ms: s.updated_at_ms || 0,
         }));
+
+  const runningByKey = new Map<string, RunningSessionDto>();
+  for (const r of runningSessions) {
+    runningByKey.set(`${r.workspace.toLowerCase()}::${r.session_id}`, r);
+  }
+  const getRunningInfo = (ws: string, sid: string) =>
+    runningByKey.get(`${ws.toLowerCase()}::${sid}`);
 
   const handleAddProject = async () => {
     if (isTauriEnv()) {
@@ -372,7 +391,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     ) : (
                       proj.sessions.map((s) => {
                         const active =
-                          isCurrentProj && s.session_id === currentSessionId;
+                          !automationsOpen &&
+                          isCurrentProj &&
+                          s.session_id === currentSessionId;
+                        const runInfo = getRunningInfo(proj.path, s.session_id);
                         const displayTitle = s.title || s.preview || "新对话";
                         const itemKey = `${proj.path}::${s.session_id}`;
                         const isRenaming = renamingKey === itemKey;
@@ -419,6 +441,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             }`}
                           >
                             <span className="flex items-center gap-1.5 min-w-0">
+                              {runInfo && (
+                                <span
+                                  title={
+                                    runInfo.has_pending_input
+                                      ? "等待确认或回答"
+                                      : "后台运行中"
+                                  }
+                                  className={`h-2 w-2 shrink-0 rounded-full animate-pulse ${
+                                    runInfo.has_pending_input
+                                      ? "bg-amber-400"
+                                      : "bg-emerald-400"
+                                  }`}
+                                />
+                              )}
                               {s.pinned && (
                                 <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                               )}
@@ -443,8 +479,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         ) : (
           effectiveRecent.map((item) => {
             const active =
+              !automationsOpen &&
               item.workspace === workspace &&
               item.session_id === currentSessionId;
+            const runInfo = getRunningInfo(item.workspace, item.session_id);
             const displayTitle = item.title || item.preview || "新对话";
             const itemKey = `${item.workspace}::${item.session_id}`;
             const isRenaming = renamingKey === itemKey;
@@ -492,6 +530,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 min-w-0">
+                    {runInfo && (
+                      <span
+                        title={
+                          runInfo.has_pending_input ? "等待确认或回答" : "后台运行中"
+                        }
+                        className={`h-2 w-2 shrink-0 rounded-full animate-pulse ${
+                          runInfo.has_pending_input ? "bg-amber-400" : "bg-emerald-400"
+                        }`}
+                      />
+                    )}
                     {item.pinned && (
                       <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                     )}
@@ -519,6 +567,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* 底部工具与设置入口 */}
       <div className="border-t border-[var(--border-subtle)] p-2.5 space-y-1">
+        <button
+          onClick={onOpenAutomations}
+          className={`flex w-full items-center justify-between rounded-md px-2.5 py-2 text-[15px] transition ${
+            automationsOpen
+              ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
+              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <CalendarClock className="h-4 w-4" />
+            <span>定时任务</span>
+          </span>
+          <span className="flex items-center gap-1.5 text-xs text-[var(--text-muted)] tabular-nums">
+            {automationsRunningCount > 0 && (
+              <span
+                title={`${automationsRunningCount} 个任务运行中`}
+                className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"
+              />
+            )}
+            <span>{automationsCount}</span>
+          </span>
+        </button>
         <button
           onClick={() => onOpenSettings("tools")}
           className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-[15px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"

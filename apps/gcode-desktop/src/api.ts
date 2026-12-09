@@ -1,5 +1,6 @@
 import type {
   AppStateSnapshot,
+  AutomationTaskDto,
   ImageAttachment,
   ServerNotification,
 } from "./types";
@@ -288,6 +289,42 @@ export const toggleExtension = (
   name: string,
   enabled: boolean
 ) => postJson("/api/extensions/toggle", { kind, name, enabled });
+
+export interface UpsertAutomationPayload {
+  id?: string;
+  name: string;
+  workspace: string;
+  prompt: string;
+  schedule_kind: "daily" | "weekly" | "interval" | "manual";
+  time_of_day?: string;
+  weekdays?: number[];
+  interval_minutes?: number;
+  enabled: boolean;
+  profile?: string;
+}
+
+export async function fetchAutomations(): Promise<AutomationTaskDto[]> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/api/automations`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as { tasks?: AutomationTaskDto[] };
+  return data.tasks || [];
+}
+
+export const saveAutomation = (payload: UpsertAutomationPayload) =>
+  postJson<{ ok: boolean; task: AutomationTaskDto }>("/api/automations", payload);
+
+export const toggleAutomation = (id: string, enabled: boolean) =>
+  postJson<{ ok: boolean; task: AutomationTaskDto }>("/api/automations/toggle", {
+    id,
+    enabled,
+  });
+
+export const deleteAutomation = (id: string) =>
+  postJson<{ ok: boolean; removed: boolean }>("/api/automations/delete", { id });
+
+export const runAutomationNow = (id: string) =>
+  postJson<{ ok: boolean; session_id: string }>("/api/automations/run", { id });
 
 export function connectEventSocket(
   onNotification: (notif: ServerNotification) => void,

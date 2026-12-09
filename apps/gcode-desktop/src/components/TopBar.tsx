@@ -5,6 +5,7 @@ import {
   PanelRight,
   ChevronRight,
   FolderOpen,
+  Radio,
 } from "lucide-react";
 
 interface TopBarProps {
@@ -13,6 +14,8 @@ interface TopBarProps {
   changesOpen: boolean;
   changedCount: number;
   onToggleChanges: () => void;
+  liveOpen?: boolean;
+  onToggleLive?: () => void;
   onRevealWorkspace: () => void;
   workspaceName: string;
   sessionTitle: string;
@@ -25,6 +28,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   changesOpen,
   changedCount,
   onToggleChanges,
+  liveOpen,
+  onToggleLive,
   onRevealWorkspace,
   workspaceName,
   sessionTitle,
@@ -59,8 +64,23 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       </div>
 
-      {/* 右侧：打开目录 + 拆分右侧变更面板按钮（Codex 布局） */}
+      {/* 右侧：实时预览 + 打开目录 + 拆分右侧变更面板按钮（Codex 布局） */}
       <div className="flex shrink-0 items-center gap-1">
+        {onToggleLive && (
+          <button
+            onClick={onToggleLive}
+            title={liveOpen ? "关闭实时画面预览" : "打开实时画面预览（MJPEG + 人机交互）"}
+            className={`flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition ${
+              liveOpen
+                ? "bg-emerald-500/20 text-emerald-300"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Radio className="h-4 w-4" />
+            <span>Live</span>
+          </button>
+        )}
+
         <button
           onClick={onRevealWorkspace}
           title="在资源管理器中打开项目文件夹"

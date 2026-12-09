@@ -6,11 +6,13 @@ import {
   connectEventSocket,
   createNewSession,
   createProject,
+  deleteAutomation,
   deleteModelProfile,
   deleteSession,
   duplicateSession,
   exportSessionMarkdown,
   fetchAppState,
+  fetchAutomations,
   fetchGitChanges,
   fetchMemoryInbox,
   forkTurn,
@@ -22,6 +24,8 @@ import {
   removeProject,
   renameSession,
   revealInExplorer,
+  runAutomationNow,
+  saveAutomation,
   saveModelProfile,
   sendPrompt,
   submitApproval,
@@ -31,6 +35,7 @@ import {
   switchReasoningEffort,
   switchToNoProject,
   switchWorkspace,
+  toggleAutomation,
   toggleExtension,
   undoLastTurn,
 } from "./api";
@@ -40,14 +45,21 @@ import { TopBar } from "./components/TopBar";
 import { MessageList } from "./components/MessageList";
 import { Composer } from "./components/Composer";
 import { ChangesPanel } from "./components/ChangesPanel";
+import { AutomationsPanel } from "./components/AutomationsPanel";
 import {
   MediaPreviewPanel,
   type MediaPreviewItem,
+  type MediaPreviewTab,
 } from "./components/MediaPreviewPanel";
 import { MemoryInboxPanel } from "./components/MemoryInboxPanel";
 import { StatusBar } from "./components/StatusBar";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
-import type { AppStateSnapshot, ServerNotification, UiPreferences } from "./types";
+import type {
+  AppStateSnapshot,
+  AutomationTaskDto,
+  ServerNotification,
+  UiPreferences,
+} from "./types";
 
 function detectRecommendedScale(): number {
   if (typeof window === "undefined") return 100;
@@ -100,7 +112,9 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(248);
   const [changesOpen, setChangesOpen] = useState(false);
-  const [mediaPreview, setMediaPreview] = useState<MediaPreviewItem | null>(null);
+  const [previewBySession, setPreviewBySession] = useState<
+    Record<string, { tabs: MediaPreviewTab[]; activeId: string | null }>
+  >({});
   const [mediaPreviewWidth, setMediaPreviewWidth] = useState(460);
   const [inboxOpen, setInboxOpen] = useState(false);
   const [inboxItems, setInboxItems] = useState<MemoryInboxItemDto[]>([]);
@@ -110,6 +124,8 @@ export default function App() {
   const [changesLoading, setChangesLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [automationsOpen, setAutomationsOpen] = useState(false);
+  const [automations, setAutomations] = useState<AutomationTaskDto[]>([]);
   const [prefs, setPrefs] = useState<UiPreferences>(loadPrefs);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -122,6 +138,7 @@ export default function App() {
     Array<{ id: number; text: string; images?: import("./types").ImageAttachment[] }>
   >([]);
   const draggingRef = useRef(false);
+  const currentSessionIdRef = useRef<string>("");
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -244,10 +261,31 @@ export default function App() {
     }
   }, []);
 
+  const refreshAutomations = useCallback(async () => {
+    try {
+      const list = await fetchAutomations();
+      setAutomations(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const refreshState = useCallback(async () => {
     try {
       const snap = await fetchAppState();
+      const switched = currentSessionIdRef.current !== snap.current_session_id;
+      currentSessionIdRef.current = snap.current_session_id;
       setState(snap);
+      setStreamingText(snap.streaming_text || "");
+      setStreamingReasoning(snap.streaming_reasoning || "");
+      setActiveTool(
+        snap.active_tool
+          ? { toolName: snap.active_tool.tool_name, action: snap.active_tool.action }
+          : null
+      );
+      if (switched) {
+        setPendingMessages([]);
+      }
       void refreshGitChanges();
     } catch {
       // 等待 WebSocket 重连后刷新
@@ -256,8 +294,39 @@ export default function App() {
 
   useEffect(() => {
     void refreshState();
+    void refreshAutomations();
     const disconnect = connectEventSocket(
       (notif: ServerNotification) => {
+        if (notif.type === "automations_updated") {
+          void refreshAutomations();
+          void refreshState();
+          return;
+        }
+        const notifSid = "session_id" in notif ? notif.session_id : undefined;
+        const isOtherSession =
+          Boolean(notifSid) &&
+          Boolean(currentSessionIdRef.current) &&
+          notifSid !== currentSessionIdRef.current;
+
+        if (isOtherSession) {
+          if (notif.type === "approval_required") {
+            showToast("有后台会话等待工具权限确认");
+            void refreshState();
+          } else if (notif.type === "question_required") {
+            showToast("有后台会话等待你回答问题");
+            void refreshState();
+          } else if (
+            notif.type === "event_appended" &&
+            (notif.event.kind.type === "turn_started" ||
+              notif.event.kind.type === "turn_finished")
+          ) {
+            void refreshState();
+          } else if (notif.type === "status_message") {
+            showToast(notif.message);
+          }
+          return;
+        }
+
         switch (notif.type) {
           case "stream_delta":
             if (notif.reasoning_delta) {
@@ -355,15 +424,124 @@ export default function App() {
       },
       (isConn) => {
         setConnected(isConn);
-        if (isConn) void refreshState();
+        if (isConn) {
+          void refreshState();
+          void refreshAutomations();
+        }
       }
     );
     return disconnect;
-  }, [refreshState, showToast]);
+  }, [refreshState, refreshAutomations, showToast]);
+
+  const currentPreviewKey = state?.current_session_id || "__default__";
+  const currentPreviewState = previewBySession[currentPreviewKey] ?? {
+    tabs: [],
+    activeId: null,
+  };
+  const activePreviewTab =
+    currentPreviewState.tabs.find((t) => t.id === currentPreviewState.activeId) ??
+    currentPreviewState.tabs[0] ??
+    null;
+
+  const openPreviewTab = useCallback(
+    (item: MediaPreviewItem) => {
+      setChangesOpen(false);
+      setInboxOpen(false);
+      setPreviewBySession((prev) => {
+        const cur = prev[currentPreviewKey] ?? { tabs: [], activeId: null };
+        const existing = cur.tabs.find((t) => {
+          if (t.kind !== item.kind) return false;
+          if (item.kind === "live" && !item.src) return true;
+          return t.src === item.src;
+        });
+        if (existing) {
+          const updatedTabs = cur.tabs.map((t) =>
+            t.id === existing.id
+              ? {
+                  ...t,
+                  startLine: item.startLine ?? t.startLine,
+                  endLine: item.endLine ?? t.endLine,
+                  label: item.label || t.label,
+                }
+              : t
+          );
+          return {
+            ...prev,
+            [currentPreviewKey]: { tabs: updatedTabs, activeId: existing.id },
+          };
+        }
+        const id = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const nextTab: MediaPreviewTab = { ...item, id };
+        return {
+          ...prev,
+          [currentPreviewKey]: {
+            tabs: [...cur.tabs, nextTab],
+            activeId: id,
+          },
+        };
+      });
+    },
+    [currentPreviewKey]
+  );
+
+  const selectPreviewTab = useCallback(
+    (id: string) => {
+      setPreviewBySession((prev) => {
+        const cur = prev[currentPreviewKey];
+        if (!cur) return prev;
+        return { ...prev, [currentPreviewKey]: { ...cur, activeId: id } };
+      });
+    },
+    [currentPreviewKey]
+  );
+
+  const closePreviewTab = useCallback(
+    (id: string) => {
+      setPreviewBySession((prev) => {
+        const cur = prev[currentPreviewKey];
+        if (!cur) return prev;
+        const idx = cur.tabs.findIndex((t) => t.id === id);
+        if (idx < 0) return prev;
+        const nextTabs = cur.tabs.filter((t) => t.id !== id);
+        let nextActive = cur.activeId;
+        if (cur.activeId === id) {
+          nextActive = nextTabs[Math.min(idx, nextTabs.length - 1)]?.id ?? null;
+        }
+        return {
+          ...prev,
+          [currentPreviewKey]: { tabs: nextTabs, activeId: nextActive },
+        };
+      });
+    },
+    [currentPreviewKey]
+  );
+
+  const updatePreviewTab = useCallback(
+    (id: string, patch: Partial<MediaPreviewItem>) => {
+      setPreviewBySession((prev) => {
+        const cur = prev[currentPreviewKey];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [currentPreviewKey]: {
+            ...cur,
+            tabs: cur.tabs.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+          },
+        };
+      });
+    },
+    [currentPreviewKey]
+  );
+
+  const closeAllPreviewTabs = useCallback(() => {
+    setPreviewBySession((prev) => ({
+      ...prev,
+      [currentPreviewKey]: { tabs: [], activeId: null },
+    }));
+  }, [currentPreviewKey]);
 
   const openMemoryInboxPanel = useCallback(async () => {
     setChangesOpen(false);
-    setMediaPreview(null);
     setInboxOpen(true);
     setInboxLoading(true);
     try {
@@ -516,18 +694,34 @@ export default function App() {
             sessions={state.sessions}
             projects={state.projects || []}
             recentThreads={state.recent_threads || []}
+            runningSessions={state.running_sessions || []}
             currentSessionId={state.current_session_id}
             toolCount={
               (state.skills?.length || 0) +
               state.tools.filter((t) => !t.is_builtin).length
             }
+            automationsCount={automations.length}
+            automationsRunningCount={
+              automations.filter((t) => t.last_status === "running").length
+            }
+            automationsOpen={automationsOpen}
+            onOpenAutomations={() => {
+              setAutomationsOpen(true);
+              void refreshAutomations();
+            }}
             onNewSession={(ws) => {
+              setAutomationsOpen(false);
+              setPendingMessages([]);
               void createNewSession(ws).then(refreshState);
             }}
             onOpenSession={(ws, sid) => {
+              setAutomationsOpen(false);
+              setPendingMessages([]);
               void openSession(ws, sid).then(refreshState);
             }}
             onSwitchWorkspace={(path) => {
+              setAutomationsOpen(false);
+              setPendingMessages([]);
               void switchWorkspace(path).then(refreshState);
             }}
             onRemoveProject={(path) => {
@@ -589,17 +783,78 @@ export default function App() {
         </>
       )}
 
+      {automationsOpen ? (
+        <AutomationsPanel
+          tasks={automations}
+          currentWorkspace={state.workspace}
+          projects={state.projects || []}
+          onSave={async (payload) => {
+            try {
+              await saveAutomation(payload);
+              await refreshAutomations();
+              showToast(payload.id ? "已更新定时任务" : "已创建定时任务");
+            } catch (e) {
+              showToast(`保存失败: ${String(e)}`);
+            }
+          }}
+          onToggle={async (id, enabled) => {
+            try {
+              await toggleAutomation(id, enabled);
+              await refreshAutomations();
+              showToast(enabled ? "已启用定时任务" : "已暂停定时任务");
+            } catch (e) {
+              showToast(`操作失败: ${String(e)}`);
+            }
+          }}
+          onDelete={async (id) => {
+            try {
+              await deleteAutomation(id);
+              await refreshAutomations();
+              showToast("已删除定时任务");
+            } catch (e) {
+              showToast(`删除失败: ${String(e)}`);
+            }
+          }}
+          onRunNow={async (id) => {
+            try {
+              await runAutomationNow(id);
+              await refreshAutomations();
+              await refreshState();
+              showToast("任务已在后台启动");
+            } catch (e) {
+              showToast(`启动失败: ${String(e)}`);
+            }
+          }}
+          onOpenSession={(ws, sid) => {
+            setAutomationsOpen(false);
+            setPendingMessages([]);
+            void openSession(ws, sid).then(refreshState);
+          }}
+          onClose={() => setAutomationsOpen(false)}
+        />
+      ) : (
       <div className="flex flex-1 flex-col min-w-0">
         <TopBar
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           changesOpen={changesOpen}
           changedCount={gitChanges?.files.length || 0}
+          liveOpen={!changesOpen && !inboxOpen && activePreviewTab?.kind === "live"}
+          onToggleLive={() => {
+            if (!changesOpen && !inboxOpen && activePreviewTab?.kind === "live") {
+              closePreviewTab(activePreviewTab.id);
+            } else {
+              openPreviewTab({
+                kind: "live",
+                src: "",
+                label: "Live 实时预览",
+              });
+            }
+          }}
           onToggleChanges={() => {
             setChangesOpen((v) => {
               const next = !v;
               if (next) {
-                setMediaPreview(null);
                 setInboxOpen(false);
                 void refreshGitChanges();
               }
@@ -643,9 +898,7 @@ export default function App() {
             void forkTurn(turnId);
           }}
           onOpenMediaPreview={(item) => {
-            setChangesOpen(false);
-            setInboxOpen(false);
-            setMediaPreview(item);
+            openPreviewTab(item);
           }}
         />
 
@@ -690,6 +943,7 @@ export default function App() {
           }}
         />
       </div>
+      )}
 
       {inboxOpen && (
         <MemoryInboxPanel
@@ -702,19 +956,23 @@ export default function App() {
         />
       )}
 
-      {mediaPreview && !inboxOpen && (
+      {activePreviewTab && !changesOpen && !inboxOpen && (
         <MediaPreviewPanel
-          item={mediaPreview}
+          tabs={currentPreviewState.tabs}
+          activeTabId={activePreviewTab.id}
           width={mediaPreviewWidth}
+          onSelectTab={selectPreviewTab}
+          onCloseTab={closePreviewTab}
+          onUpdateTab={updatePreviewTab}
           onResizeWidth={setMediaPreviewWidth}
           onRevealPath={(p) => {
             void revealInExplorer(p, true);
           }}
-          onClose={() => setMediaPreview(null)}
+          onCloseAll={closeAllPreviewTabs}
         />
       )}
 
-      {changesOpen && !mediaPreview && !inboxOpen && (
+      {changesOpen && !inboxOpen && (
         <ChangesPanel
           changes={gitChanges}
           loading={changesLoading}

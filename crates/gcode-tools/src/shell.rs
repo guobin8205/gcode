@@ -68,6 +68,128 @@ fn kill_process_tree(pid: u32) {
     }
 }
 
+/// Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）：
+/// 将所有由 Shell 工具派生的子进程及其孙子进程（如后台 dev server、`sanguosha_cli`）
+/// 统一托管到同一 Job；当 gcode 正常退出或异常崩溃时，Windows 内核自动清理整棵进程树，零残留。
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_SET_QUOTA: Dword = 0x0100;
+    const PROCESS_TERMINATE: Dword = 0x0001;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: Dword,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: Dword,
+        affinity: usize,
+        priority_class: Dword,
+        scheduling_class: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: Dword,
+        ) -> Bool;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
+        fn OpenProcess(
+            dw_desired_access: Dword,
+            b_inherit_handle: Bool,
+            dw_process_id: Dword,
+        ) -> Handle;
+        fn CloseHandle(h_object: Handle) -> Bool;
+    }
+
+    struct JobHandle(usize);
+
+    pub fn global_job() -> Option<Handle> {
+        static JOB: OnceLock<Option<JobHandle>> = OnceLock::new();
+        let h = JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as Dword,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(JobHandle(job as usize))
+        });
+        h.as_ref().map(|j| j.0 as Handle)
+    }
+
+    pub fn assign_pid(pid: u32) -> bool {
+        let Some(job) = global_job() else {
+            return false;
+        };
+        unsafe {
+            let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc.is_null() {
+                return false;
+            }
+            let ok = AssignProcessToJobObject(job, proc) != 0;
+            let _ = CloseHandle(proc);
+            ok
+        }
+    }
+}
+
+fn attach_to_managed_job(pid: Option<u32>) {
+    #[cfg(windows)]
+    if let Some(p) = pid {
+        let _ = win_job::assign_pid(p);
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
 /// 跨平台 Shell 命令执行工具，支持同步超时保护与 `background: true` 后台长进程模式。
 pub struct ShellTool;
 
@@ -118,19 +240,39 @@ impl Tool for ShellTool {
         }
 
         let mut cmd = build_shell_command(&parsed.command);
-        cmd.current_dir(&ctx.workspace_root).kill_on_drop(true);
+        cmd.current_dir(&ctx.workspace_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
-        let timeout = Duration::from_secs(parsed.timeout_secs.clamp(1, 300));
-        let output = match tokio::time::timeout(timeout, cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
                 return ToolOutput {
                     content: format!("命令启动失败: {e}"),
                     is_error: true,
                     images: Vec::new(),
                 };
             }
+        };
+        let pid = child.id();
+        attach_to_managed_job(pid);
+
+        let timeout = Duration::from_secs(parsed.timeout_secs.clamp(1, 300));
+        let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return ToolOutput {
+                    content: format!("命令执行失败: {e}"),
+                    is_error: true,
+                    images: Vec::new(),
+                };
+            }
             Err(_) => {
+                if let Some(p) = pid {
+                    kill_process_tree(p);
+                }
                 return ToolOutput {
                     content: format!("命令执行超时（>{} 秒）并已终止。", timeout.as_secs()),
                     is_error: true,
@@ -204,6 +346,7 @@ async fn spawn_background_command(ctx: &ToolContext, command: &str) -> ToolOutpu
     };
 
     let pid = child.id();
+    attach_to_managed_job(pid);
     let seq = BG_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
     let task_id = format!("bg_{seq}");
     let logs = Arc::new(Mutex::new(String::new()));

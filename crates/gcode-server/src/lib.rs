@@ -1,6 +1,9 @@
+pub use gcode_tools::automation as automations;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -29,9 +32,11 @@ use gcode_protocol::{
 use gcode_tools::default_core_registry;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
+
+use crate::automations::{AutomationStore, UpsertAutomationReq};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionItemDto {
@@ -103,6 +108,19 @@ pub struct PendingQuestionDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ActiveToolDto {
+    pub tool_name: String,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunningSessionDto {
+    pub workspace: String,
+    pub session_id: String,
+    pub has_pending_input: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ProfileItemDto {
     pub name: String,
     pub model_id: String,
@@ -130,6 +148,10 @@ pub struct AppStateSnapshot {
     pub context_window: usize,
     pub is_running: bool,
     pub queued_count: usize,
+    pub streaming_text: String,
+    pub streaming_reasoning: String,
+    pub active_tool: Option<ActiveToolDto>,
+    pub running_sessions: Vec<RunningSessionDto>,
     pub last_usage: TokenUsage,
     pub events: Vec<SessionEvent>,
     pub sessions: Vec<SessionItemDto>,
@@ -144,12 +166,13 @@ pub struct AppStateSnapshot {
     pub reflect_due_count: usize,
 }
 
-enum ServerTask {
+enum SessionTask {
     Prompt {
         turn_id: u64,
         prompt: String,
         images: Vec<ImageAttachment>,
         cancel: CancellationToken,
+        done_tx: Option<oneshot::Sender<std::result::Result<Option<String>, String>>>,
     },
     Compact {
         turn_id: u64,
@@ -167,62 +190,93 @@ enum ServerTask {
         profile: String,
         model_id: Option<String>,
     },
-    SwitchSession {
-        session_id: String,
-    },
-    OpenSession {
-        workspace: PathBuf,
-        session_id: String,
-    },
-    NewSession {
-        workspace: Option<PathBuf>,
-        no_project: bool,
-    },
-    SwitchWorkspace {
-        path: PathBuf,
-    },
-    SwitchToNoProject,
-    CreateProject {
-        parent_dir: PathBuf,
-        name: String,
-    },
-    RemoveProject {
-        path: PathBuf,
-    },
-    DeleteSession {
-        workspace: PathBuf,
-        session_id: String,
-    },
-    DuplicateSession {
-        workspace: PathBuf,
-        session_id: String,
-    },
-    /// 启动后在后台异步连接 MCP Server，避免阻塞桌面端首屏窗口弹出。
     LoadMcp,
 }
 
-struct ServerState {
-    task_tx: mpsc::UnboundedSender<ServerTask>,
-    approval_broker: Arc<ChannelApprovalHandler>,
-    question_broker: Arc<ChannelQuestionHandler>,
-    policy: std::sync::RwLock<Arc<PermissionPolicy>>,
-    reasoning_effort: Arc<std::sync::RwLock<ReasoningEffort>>,
-    broadcast_tx: broadcast::Sender<String>,
-    snapshot: Arc<RwLock<AppStateSnapshot>>,
-    cancel_queue: Mutex<VecDeque<CancellationToken>>,
-    turn_counter: Mutex<u64>,
+#[derive(Clone)]
+struct SessionLiveState {
+    events: Vec<SessionEvent>,
+    last_usage: TokenUsage,
+    is_running: bool,
+    queued_count: usize,
+    streaming_text: String,
+    streaming_reasoning: String,
+    active_tool: Option<ActiveToolDto>,
+    pending_approval: Option<PendingApprovalDto>,
+    pending_question: Option<PendingQuestionDto>,
+    model_id: String,
+    current_profile: Option<String>,
+    context_window: usize,
+    tools: Vec<ToolItemDto>,
+    mcp_status: String,
 }
 
-/// 切换/重建工作区 `AgentRuntime` 时，强制同步 `ServerState` 的共享 `policy` 与 `reasoning_effort` 句柄，
-/// 防止切换项目后在 UI 改权限模式（如 `yolo`）只改到了旧对象导致失效。
-fn sync_runtime_handles(
-    worker_state: &ServerState,
-    new_rt: &mut AgentRuntime,
-    mode: PermissionMode,
+struct SessionActor {
+    workspace: PathBuf,
+    session_id: RwLock<String>,
+    task_tx: mpsc::UnboundedSender<SessionTask>,
+    approval_broker: Arc<ChannelApprovalHandler>,
+    question_broker: Arc<ChannelQuestionHandler>,
+    policy: Arc<PermissionPolicy>,
+    cancel_queue: Mutex<VecDeque<CancellationToken>>,
+    turn_counter: Mutex<u64>,
+    live: Arc<RwLock<SessionLiveState>>,
+    last_active_ms: AtomicU64,
+}
+
+impl SessionActor {
+    fn touch(&self) {
+        self.last_active_ms
+            .store(automations::now_ms(), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveView {
+    workspace: PathBuf,
+    session_id: String,
+}
+
+struct ServerState {
+    active_view: RwLock<ActiveView>,
+    sessions: RwLock<HashMap<(PathBuf, String), Arc<SessionActor>>>,
+    global_mode: std::sync::RwLock<PermissionMode>,
+    global_effort: Arc<std::sync::RwLock<ReasoningEffort>>,
+    global_profile: std::sync::RwLock<Option<String>>,
+    broadcast_tx: broadcast::Sender<String>,
+    automations: Arc<AutomationStore>,
+}
+
+fn broadcast_session_notif(
+    broadcast_tx: &broadcast::Sender<String>,
+    workspace: &Path,
+    session_id: &str,
+    notif: &ServerNotification,
 ) {
-    new_rt.policy.set_mode(mode);
-    *worker_state.policy.write().unwrap() = new_rt.policy.clone();
-    new_rt.reasoning_effort = worker_state.reasoning_effort.clone();
+    if let Ok(mut val) = serde_json::to_value(notif) {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "session_id".to_string(),
+                serde_json::Value::String(session_id.to_string()),
+            );
+            obj.insert(
+                "workspace".to_string(),
+                serde_json::Value::String(workspace.display().to_string()),
+            );
+        }
+        let _ = broadcast_tx.send(val.to_string());
+    }
+}
+
+fn broadcast_global_status(broadcast_tx: &broadcast::Sender<String>, message: String) {
+    let notif = ServerNotification::StatusMessage { message };
+    if let Ok(json) = serde_json::to_string(&notif) {
+        let _ = broadcast_tx.send(json);
+    }
+}
+
+fn broadcast_automations_updated(broadcast_tx: &broadcast::Sender<String>) {
+    let _ = broadcast_tx.send(serde_json::json!({ "type": "automations_updated" }).to_string());
 }
 
 /// 持久化更新全局 `~/.gcode/config.toml` 中的上次使用偏好（模型/权限/思考深度）。
@@ -248,70 +302,145 @@ fn persist_global_preferences(
     let _ = gcode_models::save_global_gcode_config(&cfg);
 }
 
-/// 启动内嵌或独立的 `gcode-server`（HTTP REST + WebSocket），返回实际监听地址与后台句柄。
-pub async fn start_server(
+fn collect_tools_dto(runtime: &AgentRuntime) -> Vec<ToolItemDto> {
+    let cfg = load_gcode_config(&runtime.workspace_root);
+    runtime
+        .tools
+        .definitions()
+        .into_iter()
+        .map(|d| ToolItemDto {
+            enabled: !cfg.disabled_tools.iter().any(|dis| dis == &d.name),
+            is_builtin: is_builtin_core_tool(&d.name),
+            name: d.name,
+            description: d.description,
+        })
+        .collect()
+}
+
+fn extract_last_assistant_summary(events: &[SessionEvent]) -> Option<String> {
+    for ev in events.iter().rev() {
+        if let EventKind::AssistantMessage { content, .. } = &ev.kind {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                let first_line: String = trimmed
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let snippet: String = first_line.chars().take(180).collect();
+                return Some(snippet);
+            }
+        }
+    }
+    None
+}
+
+async fn spawn_session_actor(
+    state: Arc<ServerState>,
     workspace: PathBuf,
+    target_session_id: Option<String>,
     profile_opt: Option<String>,
-    bind_addr: SocketAddr,
-) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    let workspace = clean_canonical_path(&workspace);
-    register_known_workspace(&workspace);
+    mode_override: Option<PermissionMode>,
+    continue_latest: bool,
+) -> Result<(Arc<SessionActor>, String)> {
+    let clean_ws = clean_canonical_path(&workspace);
     let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<ServerNotification>();
     let approval_broker = ChannelApprovalHandler::new(notif_tx.clone());
     let question_broker = ChannelQuestionHandler::new(notif_tx.clone());
 
-    let (runtime, current_session_id, current_profile) = build_runtime_for_workspace(
-        &workspace,
-        profile_opt,
+    let effective_profile = profile_opt.or_else(|| state.global_profile.read().unwrap().clone());
+    let (mut runtime, session_id, resolved_profile) = build_runtime_for_workspace(
+        &clean_ws,
+        target_session_id.as_deref(),
+        effective_profile,
         approval_broker.clone(),
         question_broker.clone(),
-        true,
+        continue_latest,
         false,
     )
     .await?;
 
-    let policy = runtime.policy.clone();
-    let reasoning_effort = runtime.reasoning_effort.clone();
+    let mode = mode_override.unwrap_or_else(|| *state.global_mode.read().unwrap());
+    runtime.policy.set_mode(mode);
+    runtime.reasoning_effort = state.global_effort.clone();
+
+    let events = runtime.store.active_events();
+    let last_usage = extract_last_usage(&events);
     let initial_turn = runtime.store.last_turn_id();
-    let initial_snapshot = build_snapshot(
-        &runtime,
-        current_session_id.clone(),
-        current_profile.clone(),
-    );
+    let tools = collect_tools_dto(&runtime);
+    let live = Arc::new(RwLock::new(SessionLiveState {
+        events,
+        last_usage,
+        is_running: false,
+        queued_count: 0,
+        streaming_text: String::new(),
+        streaming_reasoning: String::new(),
+        active_tool: None,
+        pending_approval: None,
+        pending_question: None,
+        model_id: runtime.profile.model_id.clone(),
+        current_profile: resolved_profile.clone(),
+        context_window: runtime.context_window,
+        tools,
+        mcp_status: runtime.mcp_manager.format_status(),
+    }));
 
-    let snapshot = Arc::new(RwLock::new(initial_snapshot));
-    let (broadcast_tx, _) = broadcast::channel::<String>(512);
-    let (task_tx, mut task_rx) = mpsc::unbounded_channel::<ServerTask>();
-
-    let state = Arc::new(ServerState {
+    let (task_tx, mut task_rx) = mpsc::unbounded_channel::<SessionTask>();
+    let actor = Arc::new(SessionActor {
+        workspace: clean_ws.clone(),
+        session_id: RwLock::new(session_id.clone()),
         task_tx: task_tx.clone(),
         approval_broker: approval_broker.clone(),
         question_broker: question_broker.clone(),
-        policy: std::sync::RwLock::new(policy),
-        reasoning_effort,
-        broadcast_tx: broadcast_tx.clone(),
-        snapshot: snapshot.clone(),
+        policy: runtime.policy.clone(),
         cancel_queue: Mutex::new(VecDeque::new()),
         turn_counter: Mutex::new(initial_turn),
+        live: live.clone(),
+        last_active_ms: AtomicU64::new(automations::now_ms()),
     });
-    // 窗口秒开后在后台静默连接 MCP Server 并刷新工具列表
-    let _ = task_tx.send(ServerTask::LoadMcp);
 
-    // 转发器：接收 AgentRuntime 推送的 ServerNotification，实时更新快照并广播给所有 WebSocket 客户端
-    let fwd_snapshot = snapshot.clone();
-    let fwd_broadcast = broadcast_tx.clone();
+    // 后台静默加载该会话工作区的 MCP Server
+    let _ = task_tx.send(SessionTask::LoadMcp);
+
+    // 1. 通知转发器：更新该会话的 live 状态并向 WebSocket 广播带 session_id 的通知
+    let fwd_actor = actor.clone();
     let fwd_state = state.clone();
+    let fwd_broadcast = state.broadcast_tx.clone();
     tokio::spawn(async move {
         while let Some(notif) = notif_rx.recv().await {
+            fwd_actor.touch();
+            let mut automation_touched = false;
             {
-                let mut snap = fwd_snapshot.write().await;
+                let mut live = fwd_actor.live.write().await;
                 match &notif {
+                    ServerNotification::StreamDelta {
+                        text_delta,
+                        reasoning_delta,
+                        ..
+                    } => {
+                        if let Some(r) = reasoning_delta {
+                            live.streaming_reasoning.push_str(r);
+                        }
+                        if let Some(t) = text_delta {
+                            live.streaming_text.push_str(t);
+                        }
+                    }
+                    ServerNotification::ToolStarted {
+                        tool_name, action, ..
+                    } => {
+                        live.active_tool = Some(ActiveToolDto {
+                            tool_name: tool_name.clone(),
+                            action: action.clone(),
+                        });
+                    }
                     ServerNotification::ApprovalRequired {
                         call_id,
                         tool_name,
                         summary,
                     } => {
-                        snap.pending_approval = Some(PendingApprovalDto {
+                        live.pending_approval = Some(PendingApprovalDto {
                             call_id: call_id.clone(),
                             tool_name: tool_name.clone(),
                             summary: summary.clone(),
@@ -322,78 +451,98 @@ pub async fn start_server(
                         question,
                         options,
                     } => {
-                        snap.pending_question = Some(PendingQuestionDto {
+                        live.pending_question = Some(PendingQuestionDto {
                             call_id: call_id.clone(),
                             question: question.clone(),
                             options: options.clone(),
                         });
                     }
                     ServerNotification::ModelSwitched { model_id } => {
-                        snap.model_id = model_id.clone();
+                        live.model_id = model_id.clone();
                     }
                     ServerNotification::SessionRebuilt { events } => {
-                        snap.events = events.clone();
-                        snap.last_usage = extract_last_usage(events);
+                        live.events = events.clone();
+                        live.last_usage = extract_last_usage(events);
+                        live.streaming_text.clear();
+                        live.streaming_reasoning.clear();
+                        live.active_tool = None;
                     }
                     ServerNotification::EventAppended { event } => {
-                        snap.events.push(event.clone());
+                        live.events.push(event.clone());
                         match &event.kind {
                             EventKind::AssistantMessage { usage, .. } => {
+                                live.streaming_text.clear();
+                                live.streaming_reasoning.clear();
                                 if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
-                                    snap.last_usage = usage.clone();
+                                    live.last_usage = usage.clone();
+                                }
+                            }
+                            EventKind::ToolResult { tool_name, .. } => {
+                                live.active_tool = None;
+                                if tool_name == "automation" {
+                                    automation_touched = true;
                                 }
                             }
                             EventKind::TurnFinished { .. } => {
-                                let mut q = fwd_state.cancel_queue.lock().unwrap();
+                                live.streaming_text.clear();
+                                live.streaming_reasoning.clear();
+                                live.active_tool = None;
+                                live.pending_approval = None;
+                                live.pending_question = None;
+                                let mut q = fwd_actor.cancel_queue.lock().unwrap();
                                 q.pop_front();
-                                snap.is_running = !q.is_empty();
-                                snap.queued_count = q.len().saturating_sub(1);
-                                snap.pending_approval = None;
-                                snap.pending_question = None;
+                                live.is_running = !q.is_empty();
+                                live.queued_count = q.len().saturating_sub(1);
                             }
                             _ => {}
                         }
                     }
-                    _ => {}
+                    ServerNotification::StatusMessage { .. } => {}
                 }
             }
-            if let Ok(json) = serde_json::to_string(&notif) {
-                let _ = fwd_broadcast.send(json);
+            let sid = fwd_actor.session_id.read().await.clone();
+            broadcast_session_notif(&fwd_broadcast, &fwd_actor.workspace, &sid, &notif);
+            if automation_touched {
+                fwd_state.automations.reload_if_changed();
+                broadcast_automations_updated(&fwd_broadcast);
             }
         }
     });
 
-    // 独占持有 AgentRuntime 的后台 Worker 线程
-    let worker_snapshot = snapshot.clone();
+    // 2. 该会话独占的 Worker 协程：互不阻塞其他会话的切换与并发执行
+    let worker_actor = actor.clone();
     let worker_state = state.clone();
     let worker_notif_tx = notif_tx.clone();
-    let worker_approval = approval_broker.clone();
-    let worker_question = question_broker.clone();
     tokio::spawn(async move {
         let mut runtime = runtime;
-        let mut cur_session_id = current_session_id;
-        let mut cur_profile = current_profile;
-
         while let Some(task) = task_rx.recv().await {
+            worker_actor.touch();
             match task {
-                ServerTask::Prompt {
+                SessionTask::Prompt {
                     turn_id,
                     prompt,
                     images,
                     cancel,
+                    done_tx,
                 } => {
-                    if let Err(e) = runtime
+                    let res = runtime
                         .run_turn_with_images(turn_id, prompt, images, cancel, &worker_notif_tx)
-                        .await
-                    {
-                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                            message: format!("执行异常: {e}"),
-                        });
-                        emit_turn_finished(&worker_notif_tx);
+                        .await;
+                    let outcome = match res {
+                        Ok(_) => Ok(extract_last_assistant_summary(&runtime.store.active_events())),
+                        Err(e) => {
+                            let msg = format!("执行异常: {e}");
+                            let _ = worker_notif_tx
+                                .send(ServerNotification::StatusMessage { message: msg.clone() });
+                            emit_turn_finished(&worker_notif_tx);
+                            Err(msg)
+                        }
+                    };
+                    if let Some(tx) = done_tx {
+                        let _ = tx.send(outcome);
                     }
-                    refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id).await;
                 }
-                ServerTask::Compact { turn_id, cancel } => {
+                SessionTask::Compact { turn_id, cancel } => {
                     match runtime.compact(turn_id, 2, cancel, &worker_notif_tx).await {
                         Ok(report) => {
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
@@ -415,25 +564,31 @@ pub async fn start_server(
                     }
                     emit_turn_finished(&worker_notif_tx);
                 }
-                ServerTask::Handoff { goal_hint, cancel } => {
+                SessionTask::Handoff { goal_hint, cancel } => {
                     match runtime
                         .handoff_to_new_session(goal_hint.as_deref(), cancel, &worker_notif_tx)
                         .await
                     {
                         Ok(report) => {
-                            cur_session_id = report.new_session_id.clone();
-                            *worker_state.turn_counter.lock().unwrap() = 0;
+                            let old_sid = worker_actor.session_id.read().await.clone();
+                            let new_sid = report.new_session_id.clone();
+                            *worker_actor.session_id.write().await = new_sid.clone();
+                            *worker_actor.turn_counter.lock().unwrap() = 0;
                             {
-                                let mut snap = worker_snapshot.write().await;
-                                snap.current_session_id = cur_session_id.clone();
-                                snap.events = runtime.store.active_events();
+                                let mut map = worker_state.sessions.write().await;
+                                if let Some(a) = map.remove(&(worker_actor.workspace.clone(), old_sid.clone())) {
+                                    map.insert((worker_actor.workspace.clone(), new_sid.clone()), a);
+                                }
                             }
-                            refresh_sessions_in_snapshot(
-                                &runtime,
-                                &worker_snapshot,
-                                &cur_session_id,
-                            )
-                            .await;
+                            {
+                                let mut av = worker_state.active_view.write().await;
+                                if av.workspace == worker_actor.workspace && av.session_id == old_sid {
+                                    av.session_id = new_sid.clone();
+                                }
+                            }
+                            let events = runtime.store.active_events();
+                            let _ = worker_notif_tx
+                                .send(ServerNotification::SessionRebuilt { events });
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
                                 message: format!(
                                     "已完成交接并切换至干净新会话 `{}`",
@@ -449,7 +604,7 @@ pub async fn start_server(
                     }
                     emit_turn_finished(&worker_notif_tx);
                 }
-                ServerTask::Undo => {
+                SessionTask::Undo => {
                     match runtime.undo_last_turn(&worker_notif_tx) {
                         Ok(rep) => {
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
@@ -462,11 +617,10 @@ pub async fn start_server(
                             });
                         }
                     }
-                    *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
-                    refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id).await;
+                    *worker_actor.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
                     emit_turn_finished(&worker_notif_tx);
                 }
-                ServerTask::Fork { target_turn_id } => {
+                SessionTask::Fork { target_turn_id } => {
                     match runtime.rollback_to_turn(target_turn_id, &worker_notif_tx) {
                         Ok(rep) => {
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
@@ -479,11 +633,10 @@ pub async fn start_server(
                             });
                         }
                     }
-                    *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
-                    refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id).await;
+                    *worker_actor.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
                     emit_turn_finished(&worker_notif_tx);
                 }
-                ServerTask::SwitchModel { profile, model_id } => {
+                SessionTask::SwitchModel { profile, model_id } => {
                     match resolve_provider_model(
                         &runtime.workspace_root,
                         &profile,
@@ -492,7 +645,7 @@ pub async fn start_server(
                         Ok(cfg) => {
                             let new_id = cfg.model_id.clone();
                             runtime.switch_model(&cfg, &worker_notif_tx);
-                            cur_profile = Some(profile.clone());
+                            *worker_state.global_profile.write().unwrap() = Some(profile.clone());
                             persist_global_preferences(
                                 Some(profile.clone()),
                                 Some(new_id.clone()),
@@ -500,9 +653,9 @@ pub async fn start_server(
                                 None,
                             );
                             {
-                                let mut snap = worker_snapshot.write().await;
-                                snap.model_id = new_id.clone();
-                                snap.current_profile = cur_profile.clone();
+                                let mut live = worker_actor.live.write().await;
+                                live.model_id = new_id.clone();
+                                live.current_profile = Some(profile.clone());
                             }
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
                                 message: format!("已切换模型 → {profile} / {new_id}"),
@@ -515,430 +668,300 @@ pub async fn start_server(
                         }
                     }
                 }
-                ServerTask::SwitchSession { session_id } => {
-                    match runtime.switch_session(&session_id, &worker_notif_tx) {
-                        Ok(_) => {
-                            cur_session_id = session_id.clone();
-                            *worker_state.turn_counter.lock().unwrap() =
-                                runtime.store.last_turn_id();
-                            refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id)
-                                .await;
-                        }
-                        Err(e) => {
-                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                                message: format!("切换会话失败: {e}"),
-                            });
-                        }
-                    }
-                }
-                ServerTask::OpenSession {
-                    workspace: target_ws,
-                    session_id,
-                } => {
-                    let clean = clean_canonical_path(&target_ws);
-                    if clean != runtime.workspace_root {
-                        if !clean.is_dir() {
-                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                                message: format!("目录不存在: {}", clean.display()),
-                            });
-                            continue;
-                        }
-                        register_known_workspace(&clean);
-                        let current_mode = runtime.policy.mode();
-                        match build_runtime_for_workspace(
-                            &clean,
-                            cur_profile.clone(),
-                            worker_approval.clone(),
-                            worker_question.clone(),
-                            true,
-                            false,
-                        )
-                        .await
-                        {
-                            Ok((mut new_rt, new_sid, new_prof)) => {
-                                sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
-                                runtime = new_rt;
-                                cur_session_id = new_sid;
-                                cur_profile = new_prof;
-                                let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
-                            }
-                            Err(e) => {
-                                let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                                    message: format!("切换工作区失败: {e}"),
-                                });
-                                continue;
-                            }
-                        }
-                    }
-                    if session_id != cur_session_id
-                        && let Err(e) = runtime.switch_session(&session_id, &worker_notif_tx)
-                    {
-                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                            message: format!("打开会话失败: {e}"),
-                        });
-                    } else {
-                        cur_session_id = session_id;
-                    }
-                    *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
-                    let rebuilt_snap = build_snapshot(
-                        &runtime,
-                        cur_session_id.clone(),
-                        cur_profile.clone(),
-                    );
-                    let events = rebuilt_snap.events.clone();
-                    *worker_snapshot.write().await = rebuilt_snap;
-                    let _ = worker_notif_tx.send(ServerNotification::SessionRebuilt { events });
-                }
-                ServerTask::NewSession {
-                    workspace: target_ws,
-                    no_project,
-                } => {
-                    let desired_ws = if no_project {
-                        Some(no_project_workspace_dir())
-                    } else {
-                        target_ws
-                    };
-                    if let Some(ws) = desired_ws {
-                        let clean = clean_canonical_path(&ws);
-                        if clean.is_dir() && clean != runtime.workspace_root {
-                            if !is_no_project_path(&clean) {
-                                register_known_workspace(&clean);
-                            }
-                            let current_mode = runtime.policy.mode();
-                            if let Ok((mut new_rt, _sid, new_prof)) = build_runtime_for_workspace(
-                                &clean,
-                                cur_profile.clone(),
-                                worker_approval.clone(),
-                                worker_question.clone(),
-                                false,
-                                false,
-                            )
-                            .await
-                            {
-                                sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
-                                runtime = new_rt;
-                                cur_profile = new_prof;
-                                let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
-                            }
-                        }
-                    }
-                    let new_id = Utc::now().format("%Y%m%d_%H%M%S").to_string();
-                    let path = runtime
-                        .workspace_root
-                        .join(".gcode")
-                        .join("sessions")
-                        .join(format!("{new_id}.jsonl"));
-                    if let Ok(mut new_store) = EventStore::open_or_create(&path) {
-                        let _ = new_store.append(
-                            0,
-                            None,
-                            EventKind::SessionStarted {
-                                session_id: new_id.clone(),
-                                workspace: runtime.workspace_root.display().to_string(),
-                                model_id: runtime.profile.model_id.clone(),
-                            },
-                        );
-                        runtime.store = new_store;
-                        cur_session_id = new_id;
-                        *worker_state.turn_counter.lock().unwrap() = 0;
-                        let rebuilt_snap = build_snapshot(
-                            &runtime,
-                            cur_session_id.clone(),
-                            cur_profile.clone(),
-                        );
-                        let active = rebuilt_snap.events.clone();
-                        *worker_snapshot.write().await = rebuilt_snap;
-                        let _ = worker_notif_tx
-                            .send(ServerNotification::SessionRebuilt { events: active });
-                    }
-                }
-                ServerTask::SwitchToNoProject => {
-                    let scratch = no_project_workspace_dir();
-                    let current_mode = runtime.policy.mode();
-                    if let Ok((mut new_rt, new_sid, new_prof)) = build_runtime_for_workspace(
-                        &scratch,
-                        cur_profile.clone(),
-                        worker_approval.clone(),
-                        worker_question.clone(),
-                        false,
-                        false,
-                    )
-                    .await
-                    {
-                        sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
-                        runtime = new_rt;
-                        let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
-                        cur_session_id = new_sid;
-                        cur_profile = new_prof;
-                        *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
-                        let rebuilt_snap = build_snapshot(
-                            &runtime,
-                            cur_session_id.clone(),
-                            cur_profile.clone(),
-                        );
-                        let events = rebuilt_snap.events.clone();
-                        *worker_snapshot.write().await = rebuilt_snap;
-                        let _ = worker_notif_tx
-                            .send(ServerNotification::SessionRebuilt { events });
-                    }
-                }
-                ServerTask::CreateProject { parent_dir, name } => {
-                    let clean_name = name.trim().trim_matches(['/', '\\']);
-                    if clean_name.is_empty() {
-                        continue;
-                    }
-                    let new_dir = parent_dir.join(clean_name);
-                    if let Err(e) = std::fs::create_dir_all(&new_dir) {
-                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                            message: format!("创建项目目录失败: {e}"),
-                        });
-                        continue;
-                    }
-                    let clean = clean_canonical_path(&new_dir);
-                    register_known_workspace(&clean);
-                    let current_mode = runtime.policy.mode();
-                    match build_runtime_for_workspace(
-                        &clean,
-                        cur_profile.clone(),
-                        worker_approval.clone(),
-                        worker_question.clone(),
-                        false,
-                        false,
-                    )
-                    .await
-                    {
-                        Ok((mut new_rt, new_sid, new_prof)) => {
-                            sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
-                            runtime = new_rt;
-                            let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
-                            cur_session_id = new_sid;
-                            cur_profile = new_prof;
-                            *worker_state.turn_counter.lock().unwrap() = 0;
-                            let rebuilt_snap = build_snapshot(
-                                &runtime,
-                                cur_session_id.clone(),
-                                cur_profile.clone(),
-                            );
-                            let events = rebuilt_snap.events.clone();
-                            *worker_snapshot.write().await = rebuilt_snap;
-                            let _ = worker_notif_tx
-                                .send(ServerNotification::SessionRebuilt { events });
-                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                                message: format!("已新建并打开项目 → {}", clean.display()),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                                message: format!("打开新建项目失败: {e}"),
-                            });
-                        }
-                    }
-                }
-                ServerTask::RemoveProject { path } => {
-                    let clean = clean_canonical_path(&path);
-                    if clean != runtime.workspace_root {
-                        remove_known_workspace(&clean);
-                        refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id)
-                            .await;
-                    }
-                }
-                ServerTask::DeleteSession {
-                    workspace: target_ws,
-                    session_id,
-                } => {
-                    let clean = clean_canonical_path(&target_ws);
-                    let file_path = clean
-                        .join(".gcode")
-                        .join("sessions")
-                        .join(format!("{session_id}.jsonl"));
-                    let _ = std::fs::remove_file(&file_path);
-                    remove_session_meta(&clean, &session_id);
-
-                    // 若删除的是当前正在查看的会话，自动切到最新会话或新建一个空会话
-                    if clean == runtime.workspace_root && session_id == cur_session_id {
-                        let remaining = collect_workspace_sessions(&runtime.workspace_root);
-                        if let Some(next) = remaining.first() {
-                            if runtime.switch_session(&next.session_id, &worker_notif_tx).is_ok() {
-                                cur_session_id = next.session_id.clone();
-                            }
-                        } else {
-                            let new_id = Utc::now().format("%Y%m%d_%H%M%S").to_string();
-                            let new_path = runtime
-                                .workspace_root
-                                .join(".gcode")
-                                .join("sessions")
-                                .join(format!("{new_id}.jsonl"));
-                            if let Ok(mut new_store) = EventStore::open_or_create(&new_path) {
-                                let _ = new_store.append(
-                                    0,
-                                    None,
-                                    EventKind::SessionStarted {
-                                        session_id: new_id.clone(),
-                                        workspace: runtime.workspace_root.display().to_string(),
-                                        model_id: runtime.profile.model_id.clone(),
-                                    },
-                                );
-                                runtime.store = new_store;
-                                cur_session_id = new_id;
-                            }
-                        }
-                        *worker_state.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
-                        let rebuilt_snap = build_snapshot(
-                            &runtime,
-                            cur_session_id.clone(),
-                            cur_profile.clone(),
-                        );
-                        let events = rebuilt_snap.events.clone();
-                        *worker_snapshot.write().await = rebuilt_snap;
-                        let _ = worker_notif_tx
-                            .send(ServerNotification::SessionRebuilt { events });
-                    } else {
-                        refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id)
-                            .await;
-                    }
-                }
-                ServerTask::DuplicateSession {
-                    workspace: target_ws,
-                    session_id,
-                } => {
-                    let clean = clean_canonical_path(&target_ws);
-                    let src_path = clean
-                        .join(".gcode")
-                        .join("sessions")
-                        .join(format!("{session_id}.jsonl"));
-                    if !src_path.exists() {
-                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                            message: format!("未找到要复制的会话: {session_id}"),
-                        });
-                        continue;
-                    }
-                    let new_id = format!(
-                        "{}_{:03}",
-                        Utc::now().format("%Y%m%d_%H%M%S"),
-                        Utc::now().timestamp_subsec_millis()
-                    );
-                    let dst_path = clean
-                        .join(".gcode")
-                        .join("sessions")
-                        .join(format!("{new_id}.jsonl"));
-                    if let Err(e) = std::fs::copy(&src_path, &dst_path) {
-                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                            message: format!("复制会话失败: {e}"),
-                        });
-                        continue;
-                    }
-                    // 继承原标题并加上 "(副本)" 后缀
-                    let mut meta = load_session_meta(&clean);
-                    let base_title = meta
-                        .get(&session_id)
-                        .and_then(|m| m.title.clone())
-                        .or_else(|| {
-                            collect_workspace_sessions(&clean)
-                                .into_iter()
-                                .find(|s| s.session_id == session_id)
-                                .map(|s| s.preview)
-                        })
-                        .unwrap_or_else(|| session_id.clone());
-                    meta.insert(
-                        new_id.clone(),
-                        SessionMetaEntry {
-                            title: Some(format!("{base_title} (副本)")),
-                            pinned: false,
-                        },
-                    );
-                    save_session_meta(&clean, &meta);
-
-                    // 若目标在当前工作区则直接切到新副本
-                    if clean == runtime.workspace_root {
-                        if runtime.switch_session(&new_id, &worker_notif_tx).is_ok() {
-                            cur_session_id = new_id;
-                            *worker_state.turn_counter.lock().unwrap() =
-                                runtime.store.last_turn_id();
-                            let rebuilt_snap = build_snapshot(
-                                &runtime,
-                                cur_session_id.clone(),
-                                cur_profile.clone(),
-                            );
-                            let events = rebuilt_snap.events.clone();
-                            *worker_snapshot.write().await = rebuilt_snap;
-                            let _ = worker_notif_tx
-                                .send(ServerNotification::SessionRebuilt { events });
-                        }
-                    } else {
-                        refresh_sessions_in_snapshot(&runtime, &worker_snapshot, &cur_session_id)
-                            .await;
-                    }
-                    let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                        message: "已分叉为新会话副本".to_string(),
-                    });
-                }
-                ServerTask::SwitchWorkspace { path } => {
-                    let clean = clean_canonical_path(&path);
-                    if !clean.is_dir() {
-                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                            message: format!("目录不存在: {}", clean.display()),
-                        });
-                        continue;
-                    }
-                    register_known_workspace(&clean);
-                    let current_mode = runtime.policy.mode();
-                    match build_runtime_for_workspace(
-                        &clean,
-                        cur_profile.clone(),
-                        worker_approval.clone(),
-                        worker_question.clone(),
-                        true,
-                        false,
-                    )
-                    .await
-                    {
-                        Ok((mut new_rt, new_sid, new_prof)) => {
-                            sync_runtime_handles(&worker_state, &mut new_rt, current_mode);
-                            runtime = new_rt;
-                            let _ = worker_state.task_tx.send(ServerTask::LoadMcp);
-                            cur_session_id = new_sid;
-                            cur_profile = new_prof;
-                            *worker_state.turn_counter.lock().unwrap() =
-                                runtime.store.last_turn_id();
-                            let rebuilt_snap = build_snapshot(
-                                &runtime,
-                                cur_session_id.clone(),
-                                cur_profile.clone(),
-                            );
-                            let events = rebuilt_snap.events.clone();
-                            *worker_snapshot.write().await = rebuilt_snap;
-                            let _ = worker_notif_tx
-                                .send(ServerNotification::SessionRebuilt { events });
-                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                                message: format!("已切换工作区 → {}", clean.display()),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
-                                message: format!("切换工作区失败: {e}"),
-                            });
-                        }
-                    }
-                }
-                ServerTask::LoadMcp => {
+                SessionTask::LoadMcp => {
                     runtime.load_mcp_servers().await;
-                    let cfg = load_gcode_config(&runtime.workspace_root);
-                    let tools = runtime
-                        .tools
-                        .definitions()
-                        .into_iter()
-                        .map(|d| ToolItemDto {
-                            enabled: !cfg.disabled_tools.iter().any(|dis| dis == &d.name),
-                            is_builtin: is_builtin_core_tool(&d.name),
-                            name: d.name,
-                            description: d.description,
-                        })
-                        .collect();
+                    let tools = collect_tools_dto(&runtime);
                     let mcp_status = runtime.mcp_manager.format_status();
-                    let mut snap = worker_snapshot.write().await;
-                    snap.tools = tools;
-                    snap.mcp_status = mcp_status;
+                    let mut live = worker_actor.live.write().await;
+                    live.tools = tools;
+                    live.mcp_status = mcp_status;
                 }
+            }
+        }
+    });
+
+    Ok((actor, session_id))
+}
+
+async fn get_or_create_actor(
+    state: &Arc<ServerState>,
+    workspace: &Path,
+    session_id: &str,
+    profile_opt: Option<String>,
+    mode_override: Option<PermissionMode>,
+) -> Result<Arc<SessionActor>> {
+    let clean = clean_canonical_path(workspace);
+    let key = (clean.clone(), session_id.to_string());
+    if let Some(existing) = state.sessions.read().await.get(&key).cloned() {
+        existing.touch();
+        return Ok(existing);
+    }
+
+    let (actor, actual_sid) = spawn_session_actor(
+        state.clone(),
+        clean.clone(),
+        Some(session_id.to_string()),
+        profile_opt,
+        mode_override,
+        false,
+    )
+    .await?;
+
+    let mut map = state.sessions.write().await;
+    let entry = map
+        .entry((clean, actual_sid))
+        .or_insert_with(|| actor.clone())
+        .clone();
+    drop(map);
+
+    evict_idle_actors(state).await;
+    Ok(entry)
+}
+
+async fn evict_idle_actors(state: &Arc<ServerState>) {
+    const MAX_CACHED_ACTORS: usize = 12;
+    let av = state.active_view.read().await.clone();
+    let candidates: Vec<((PathBuf, String), u64)> = {
+        let map = state.sessions.read().await;
+        if map.len() <= MAX_CACHED_ACTORS {
+            return;
+        }
+        let mut idle = Vec::new();
+        for (k, actor) in map.iter() {
+            if k.0 == av.workspace && k.1 == av.session_id {
+                continue;
+            }
+            if let Ok(live) = actor.live.try_read()
+                && !live.is_running
+                && live.pending_approval.is_none()
+                && live.pending_question.is_none()
+            {
+                idle.push((k.clone(), actor.last_active_ms.load(Ordering::Relaxed)));
+            }
+        }
+        idle
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let mut sorted = candidates;
+    sorted.sort_by_key(|(_, ts)| *ts);
+    let mut map = state.sessions.write().await;
+    for (k, _) in sorted {
+        if map.len() <= MAX_CACHED_ACTORS {
+            break;
+        }
+        map.remove(&k);
+    }
+}
+
+async fn get_active_actor(state: &Arc<ServerState>) -> Result<Arc<SessionActor>> {
+    let av = state.active_view.read().await.clone();
+    get_or_create_actor(state, &av.workspace, &av.session_id, None, None).await
+}
+
+async fn trigger_automation_run(
+    state: Arc<ServerState>,
+    task_id: String,
+) -> std::result::Result<String, String> {
+    let Some(task) = state.automations.get(&task_id) else {
+        return Err("未找到指定定时任务".to_string());
+    };
+    let ws = clean_canonical_path(Path::new(&task.workspace));
+    if !ws.is_dir() {
+        return Err(format!("任务工作区目录不存在: {}", ws.display()));
+    }
+    if !is_no_project_path(&ws) {
+        register_known_workspace(&ws);
+    }
+
+    let now = Utc::now();
+    let session_id = format!(
+        "auto_{}_{:03}",
+        now.format("%Y%m%d_%H%M%S"),
+        now.timestamp_subsec_millis()
+    );
+    let run_id = format!(
+        "run_{}_{:03}",
+        now.format("%Y%m%d_%H%M%S"),
+        now.timestamp_subsec_millis()
+    );
+
+    if !state
+        .automations
+        .mark_run_started(&task.id, &run_id, &session_id, &ws.display().to_string())
+    {
+        return Err("该任务正在运行中，请稍候".to_string());
+    }
+
+    // 写入会话标题，侧边栏清晰标注为定时任务
+    let mut meta = load_session_meta(&ws);
+    meta.insert(
+        session_id.clone(),
+        SessionMetaEntry {
+            title: Some(format!("[定时] {}", task.name)),
+            pinned: false,
+        },
+    );
+    save_session_meta(&ws, &meta);
+    broadcast_automations_updated(&state.broadcast_tx);
+
+    let bg_state = state.clone();
+    let bg_task = task.clone();
+    let bg_sid = session_id.clone();
+    let bg_run_id = run_id.clone();
+    tokio::spawn(async move {
+        let actor_res = get_or_create_actor(
+            &bg_state,
+            &ws,
+            &bg_sid,
+            bg_task.profile.clone(),
+            Some(PermissionMode::Yolo),
+        )
+        .await;
+        match actor_res {
+            Ok(actor) => {
+                let turn_id = {
+                    let mut tc = actor.turn_counter.lock().unwrap();
+                    *tc += 1;
+                    *tc
+                };
+                let cancel = CancellationToken::new();
+                {
+                    let mut q = actor.cancel_queue.lock().unwrap();
+                    q.push_back(cancel.clone());
+                }
+                {
+                    let mut live = actor.live.write().await;
+                    live.is_running = true;
+                }
+                let (done_tx, done_rx) = oneshot::channel();
+                let _ = actor.task_tx.send(SessionTask::Prompt {
+                    turn_id,
+                    prompt: bg_task.prompt.clone(),
+                    images: Vec::new(),
+                    cancel,
+                    done_tx: Some(done_tx),
+                });
+                match done_rx.await {
+                    Ok(Ok(summary)) => {
+                        bg_state.automations.mark_run_finished(
+                            &bg_task.id,
+                            &bg_run_id,
+                            true,
+                            summary,
+                            None,
+                        );
+                        broadcast_global_status(
+                            &bg_state.broadcast_tx,
+                            format!("定时任务「{}」执行完成", bg_task.name),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        bg_state.automations.mark_run_finished(
+                            &bg_task.id,
+                            &bg_run_id,
+                            false,
+                            None,
+                            Some(err.clone()),
+                        );
+                        broadcast_global_status(
+                            &bg_state.broadcast_tx,
+                            format!("定时任务「{}」执行失败: {err}", bg_task.name),
+                        );
+                    }
+                    Err(_) => {
+                        bg_state.automations.mark_run_finished(
+                            &bg_task.id,
+                            &bg_run_id,
+                            false,
+                            None,
+                            Some("任务执行通道异常中断".to_string()),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                bg_state.automations.mark_run_finished(
+                    &bg_task.id,
+                    &bg_run_id,
+                    false,
+                    None,
+                    Some(format!("初始化会话失败: {e}")),
+                );
+            }
+        }
+        broadcast_automations_updated(&bg_state.broadcast_tx);
+    });
+
+    Ok(session_id)
+}
+
+/// 启动内嵌或独立的 `gcode-server`（HTTP REST + WebSocket），返回实际监听地址与后台句柄。
+pub async fn start_server(
+    workspace: PathBuf,
+    profile_opt: Option<String>,
+    bind_addr: SocketAddr,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let workspace = clean_canonical_path(&workspace);
+    register_known_workspace(&workspace);
+
+    let gcode_cfg = load_gcode_config(&workspace);
+    let initial_mode = gcode_cfg
+        .default_mode
+        .as_deref()
+        .and_then(PermissionMode::parse)
+        .unwrap_or_default();
+    let initial_effort = gcode_cfg
+        .default_reasoning_effort
+        .as_deref()
+        .and_then(ReasoningEffort::parse)
+        .unwrap_or(ReasoningEffort::Medium);
+
+    let (broadcast_tx, _) = broadcast::channel::<String>(512);
+    let automations = Arc::new(AutomationStore::load_default());
+
+    let state = Arc::new(ServerState {
+        active_view: RwLock::new(ActiveView {
+            workspace: workspace.clone(),
+            session_id: String::new(),
+        }),
+        sessions: RwLock::new(HashMap::new()),
+        global_mode: std::sync::RwLock::new(initial_mode),
+        global_effort: Arc::new(std::sync::RwLock::new(initial_effort)),
+        global_profile: std::sync::RwLock::new(profile_opt.clone()),
+        broadcast_tx: broadcast_tx.clone(),
+        automations,
+    });
+
+    let (initial_actor, initial_sid) = spawn_session_actor(
+        state.clone(),
+        workspace.clone(),
+        None,
+        profile_opt,
+        None,
+        true,
+    )
+    .await?;
+    {
+        state.active_view.write().await.session_id = initial_sid.clone();
+        state
+            .sessions
+            .write()
+            .await
+            .insert((workspace.clone(), initial_sid), initial_actor);
+    }
+
+    // 后台定时任务调度循环：每 15 秒扫描一次到点任务
+    let sched_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            interval.tick().await;
+            let now = automations::now_ms();
+            let due_ids = sched_state.automations.due_task_ids(now);
+            for id in due_ids {
+                let _ = trigger_automation_run(sched_state.clone(), id).await;
             }
         }
     });
@@ -973,6 +996,10 @@ pub async fn start_server(
         .route("/api/sessions/duplicate", post(post_duplicate_session))
         .route("/api/sessions/delete", post(post_delete_session))
         .route("/api/sessions/export", post(post_export_session))
+        .route("/api/automations", get(get_automations).post(post_upsert_automation))
+        .route("/api/automations/toggle", post(post_toggle_automation))
+        .route("/api/automations/delete", post(post_delete_automation))
+        .route("/api/automations/run", post(post_run_automation))
         .route("/api/reveal", post(post_reveal_path))
         .route("/api/media", get(get_media))
         .route("/api/file", get(get_file_preview))
@@ -1001,23 +1028,178 @@ pub async fn start_server(
 }
 
 async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    let mut snap = state.snapshot.read().await.clone();
-    snap.permission_mode = state.policy.read().unwrap().mode().label().to_string();
-    snap.reasoning_effort = state.reasoning_effort.read().unwrap().label().to_string();
-    let ws_path = Path::new(&snap.workspace);
+    let av = state.active_view.read().await.clone();
+    let actor = match get_or_create_actor(&state, &av.workspace, &av.session_id, None, None).await {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut running_sessions = Vec::new();
+    {
+        let map = state.sessions.read().await;
+        for ((ws, sid), a) in map.iter() {
+            if let Ok(live) = a.live.try_read()
+                && (live.is_running
+                    || live.pending_approval.is_some()
+                    || live.pending_question.is_some())
+            {
+                running_sessions.push(RunningSessionDto {
+                    workspace: ws.display().to_string(),
+                    session_id: sid.clone(),
+                    has_pending_input: live.pending_approval.is_some()
+                        || live.pending_question.is_some(),
+                });
+            }
+        }
+    }
+
+    let live = actor.live.read().await.clone();
+    let ws_path = av.workspace.as_path();
     let cfg = load_gcode_config(ws_path);
-    for t in &mut snap.tools {
+    let mut tools = live.tools;
+    for t in &mut tools {
         t.enabled = !cfg.disabled_tools.iter().any(|d| d == &t.name);
     }
-    snap.skills = collect_skill_items(ws_path, &cfg.disabled_skills);
-    let reminder = gcode_core::compute_reflect_reminder(ws_path);
-    snap.inbox_count = reminder.inbox_count;
-    snap.reflect_due_count = if reminder.due {
-        reminder.new_feedback_count
+    let skills = collect_skill_items(ws_path, &cfg.disabled_skills);
+    let sessions = collect_workspace_sessions(ws_path);
+    let (projects, recent_threads) = collect_projects_and_recent(ws_path);
+    let (available_profiles, profile_items) = collect_profile_items(ws_path);
+    let is_no_project = is_no_project_path(ws_path);
+    let workspace_name = if is_no_project {
+        "无项目".to_string()
     } else {
-        0
+        ws_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| ws_path.display().to_string())
     };
-    Json(snap)
+    let reminder = gcode_core::compute_reflect_reminder(ws_path);
+
+    let snap = AppStateSnapshot {
+        workspace: ws_path.display().to_string(),
+        workspace_name,
+        is_no_project,
+        current_session_id: av.session_id,
+        model_id: live.model_id,
+        current_profile: live.current_profile,
+        available_profiles,
+        profile_items,
+        permission_mode: actor.policy.mode().label().to_string(),
+        reasoning_effort: state.global_effort.read().unwrap().label().to_string(),
+        context_window: live.context_window,
+        is_running: live.is_running,
+        queued_count: live.queued_count,
+        streaming_text: live.streaming_text,
+        streaming_reasoning: live.streaming_reasoning,
+        active_tool: live.active_tool,
+        running_sessions,
+        last_usage: live.last_usage,
+        events: live.events,
+        sessions,
+        projects,
+        recent_threads,
+        tools,
+        skills,
+        mcp_status: live.mcp_status,
+        pending_approval: live.pending_approval,
+        pending_question: live.pending_question,
+        inbox_count: reminder.inbox_count,
+        reflect_due_count: if reminder.due {
+            reminder.new_feedback_count
+        } else {
+            0
+        },
+    };
+    Json(snap).into_response()
+}
+
+async fn get_automations(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    Json(serde_json::json!({ "tasks": state.automations.list() }))
+}
+
+async fn post_upsert_automation(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<UpsertAutomationReq>,
+) -> impl IntoResponse {
+    if req.name.trim().is_empty() || req.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "任务名称和指令内容不能为空" })),
+        );
+    }
+    let mut req = req;
+    if req.workspace.trim().is_empty() {
+        req.workspace = state
+            .active_view
+            .read()
+            .await
+            .workspace
+            .display()
+            .to_string();
+    }
+    let task = state.automations.upsert(req);
+    broadcast_automations_updated(&state.broadcast_tx);
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "task": task })))
+}
+
+#[derive(Deserialize)]
+struct ToggleAutomationReq {
+    id: String,
+    enabled: bool,
+}
+
+async fn post_toggle_automation(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ToggleAutomationReq>,
+) -> impl IntoResponse {
+    match state.automations.toggle(&req.id, req.enabled) {
+        Some(task) => {
+            broadcast_automations_updated(&state.broadcast_tx);
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true, "task": task })))
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "未找到任务" })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct IdReq {
+    id: String,
+}
+
+async fn post_delete_automation(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<IdReq>,
+) -> impl IntoResponse {
+    let removed = state.automations.delete(&req.id);
+    if removed {
+        broadcast_automations_updated(&state.broadcast_tx);
+    }
+    Json(serde_json::json!({ "ok": true, "removed": removed }))
+}
+
+async fn post_run_automation(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<IdReq>,
+) -> impl IntoResponse {
+    match trigger_automation_run(state, req.id).await {
+        Ok(session_id) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "session_id": session_id })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1029,7 +1211,7 @@ struct ToggleExtensionReq {
 }
 
 async fn post_toggle_extension(
-    State(state): State<Arc<ServerState>>,
+    State(_state): State<Arc<ServerState>>,
     Json(req): Json<ToggleExtensionReq>,
 ) -> impl IntoResponse {
     let name = req.name.trim().to_string();
@@ -1062,20 +1244,6 @@ async fn post_toggle_extension(
         );
     }
 
-    let mut snap = state.snapshot.write().await;
-    if req.kind == "skill" {
-        for s in &mut snap.skills {
-            if s.name == name {
-                s.enabled = req.enabled;
-            }
-        }
-    } else {
-        for t in &mut snap.tools {
-            if t.name == name {
-                t.enabled = req.enabled;
-            }
-        }
-    }
     (
         StatusCode::OK,
         Json(serde_json::json!({ "ok": true, "enabled": req.enabled })),
@@ -1097,14 +1265,27 @@ async fn post_prompt(
 ) -> impl IntoResponse {
     let mut trimmed = req.prompt.trim().to_string();
     if trimmed.is_empty() && req.images.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "empty prompt" })));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "empty prompt" })),
+        );
     }
     if trimmed.is_empty() && !req.images.is_empty() {
         trimmed = "请查看附带的图片。".to_string();
     }
 
+    let actor = match get_active_actor(&state).await {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
+
     if req.interrupt {
-        let q = state.cancel_queue.lock().unwrap();
+        let q = actor.cancel_queue.lock().unwrap();
         if let Some(c) = q.front() {
             c.cancel();
         }
@@ -1118,16 +1299,16 @@ async fn post_prompt(
             .map(str::to_string);
         let cancel = CancellationToken::new();
         let (is_running, queued_count) = {
-            let mut q = state.cancel_queue.lock().unwrap();
+            let mut q = actor.cancel_queue.lock().unwrap();
             q.push_back(cancel.clone());
             (true, q.len().saturating_sub(1))
         };
         {
-            let mut snap = state.snapshot.write().await;
-            snap.is_running = is_running;
-            snap.queued_count = queued_count;
+            let mut live = actor.live.write().await;
+            live.is_running = is_running;
+            live.queued_count = queued_count;
         }
-        let _ = state.task_tx.send(ServerTask::Handoff {
+        let _ = actor.task_tx.send(SessionTask::Handoff {
             goal_hint: hint,
             cancel,
         });
@@ -1135,27 +1316,28 @@ async fn post_prompt(
     }
 
     let turn_id = {
-        let mut tc = state.turn_counter.lock().unwrap();
+        let mut tc = actor.turn_counter.lock().unwrap();
         *tc += 1;
         *tc
     };
     let cancel = CancellationToken::new();
     let (is_running, queued_count) = {
-        let mut q = state.cancel_queue.lock().unwrap();
+        let mut q = actor.cancel_queue.lock().unwrap();
         q.push_back(cancel.clone());
         (true, q.len().saturating_sub(1))
     };
     {
-        let mut snap = state.snapshot.write().await;
-        snap.is_running = is_running;
-        snap.queued_count = queued_count;
+        let mut live = actor.live.write().await;
+        live.is_running = is_running;
+        live.queued_count = queued_count;
     }
 
-    let _ = state.task_tx.send(ServerTask::Prompt {
+    let _ = actor.task_tx.send(SessionTask::Prompt {
         turn_id,
         prompt: trimmed,
         images: req.images,
         cancel,
+        done_tx: None,
     });
     (StatusCode::OK, Json(serde_json::json!({ "turn_id": turn_id })))
 }
@@ -1199,7 +1381,7 @@ async fn get_file_preview(
     } else {
         let ws = match q.workspace.filter(|s| !s.trim().is_empty()) {
             Some(w) => PathBuf::from(w),
-            None => PathBuf::from(state.snapshot.read().await.workspace.clone()),
+            None => state.active_view.read().await.workspace.clone(),
         };
         ws.join(candidate)
     };
@@ -1301,7 +1483,7 @@ async fn get_media(
     } else {
         let ws = match q.workspace.filter(|s| !s.trim().is_empty()) {
             Some(w) => PathBuf::from(w),
-            None => PathBuf::from(state.snapshot.read().await.workspace.clone()),
+            None => state.active_view.read().await.workspace.clone(),
         };
         ws.join(candidate)
     };
@@ -1466,9 +1648,11 @@ async fn post_attachment(Json(req): Json<UploadAttachmentReq>) -> impl IntoRespo
 }
 
 async fn post_abort(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    let q = state.cancel_queue.lock().unwrap();
-    if let Some(c) = q.front() {
-        c.cancel();
+    if let Ok(actor) = get_active_actor(&state).await {
+        let q = actor.cancel_queue.lock().unwrap();
+        if let Some(c) = q.front() {
+            c.cancel();
+        }
     }
     Json(serde_json::json!({ "ok": true }))
 }
@@ -1488,8 +1672,25 @@ async fn post_approval(
         "allow_session" => ApprovalOutcome::AllowSession,
         _ => ApprovalOutcome::Deny,
     };
-    state.approval_broker.resolve(&req.call_id, outcome);
-    state.snapshot.write().await.pending_approval = None;
+    let actors: Vec<Arc<SessionActor>> = state.sessions.read().await.values().cloned().collect();
+    for actor in actors {
+        let matches = actor
+            .live
+            .read()
+            .await
+            .pending_approval
+            .as_ref()
+            .is_some_and(|p| p.call_id == req.call_id);
+        if matches {
+            actor.approval_broker.resolve(&req.call_id, outcome);
+            actor.live.write().await.pending_approval = None;
+            return Json(serde_json::json!({ "ok": true }));
+        }
+    }
+    if let Ok(actor) = get_active_actor(&state).await {
+        actor.approval_broker.resolve(&req.call_id, outcome);
+        actor.live.write().await.pending_approval = None;
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1503,8 +1704,25 @@ async fn post_question(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<QuestionReq>,
 ) -> impl IntoResponse {
-    state.question_broker.resolve(&req.call_id, req.choice);
-    state.snapshot.write().await.pending_question = None;
+    let actors: Vec<Arc<SessionActor>> = state.sessions.read().await.values().cloned().collect();
+    for actor in actors {
+        let matches = actor
+            .live
+            .read()
+            .await
+            .pending_question
+            .as_ref()
+            .is_some_and(|p| p.call_id == req.call_id);
+        if matches {
+            actor.question_broker.resolve(&req.call_id, req.choice);
+            actor.live.write().await.pending_question = None;
+            return Json(serde_json::json!({ "ok": true }));
+        }
+    }
+    if let Ok(actor) = get_active_actor(&state).await {
+        actor.question_broker.resolve(&req.call_id, req.choice);
+        actor.live.write().await.pending_question = None;
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1519,10 +1737,14 @@ async fn post_model(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ModelReq>,
 ) -> impl IntoResponse {
-    let _ = state.task_tx.send(ServerTask::SwitchModel {
-        profile: req.profile,
-        model_id: req.model_id.filter(|s| !s.trim().is_empty()),
-    });
+    let model_id = req.model_id.filter(|s| !s.trim().is_empty());
+    *state.global_profile.write().unwrap() = Some(req.profile.clone());
+    if let Ok(actor) = get_active_actor(&state).await {
+        let _ = actor.task_tx.send(SessionTask::SwitchModel {
+            profile: req.profile,
+            model_id,
+        });
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1536,17 +1758,17 @@ async fn post_mode(
     Json(req): Json<ModeReq>,
 ) -> impl IntoResponse {
     if let Some(m) = PermissionMode::parse(&req.mode) {
-        state.policy.read().unwrap().set_mode(m);
+        *state.global_mode.write().unwrap() = m;
         persist_global_preferences(None, None, Some(m.label().to_string()), None);
-        let mut snap = state.snapshot.write().await;
-        snap.permission_mode = m.label().to_string();
-        // 若切换到 yolo 模式时当前正卡着待审批弹窗，立刻自动放行并关闭弹窗
-        if m == PermissionMode::Yolo
-            && let Some(pending) = snap.pending_approval.take()
-        {
-            state
-                .approval_broker
-                .resolve(&pending.call_id, ApprovalOutcome::AllowOnce);
+        if let Ok(actor) = get_active_actor(&state).await {
+            actor.policy.set_mode(m);
+            if m == PermissionMode::Yolo
+                && let Some(pending) = actor.live.write().await.pending_approval.take()
+            {
+                actor
+                    .approval_broker
+                    .resolve(&pending.call_id, ApprovalOutcome::AllowOnce);
+            }
         }
         (StatusCode::OK, Json(serde_json::json!({ "mode": m.label() })))
     } else {
@@ -1567,9 +1789,8 @@ async fn post_reasoning(
     Json(req): Json<ReasoningReq>,
 ) -> impl IntoResponse {
     if let Some(e) = ReasoningEffort::parse(&req.effort) {
-        *state.reasoning_effort.write().unwrap() = e;
+        *state.global_effort.write().unwrap() = e;
         persist_global_preferences(None, None, None, Some(e.label().to_string()));
-        state.snapshot.write().await.reasoning_effort = e.label().to_string();
         (StatusCode::OK, Json(serde_json::json!({ "effort": e.label() })))
     } else {
         (
@@ -1652,20 +1873,14 @@ async fn post_upsert_profile(
         );
     }
 
-    // 刷新快照中的提供商与模型列表
-    {
-        let mut snap = state.snapshot.write().await;
-        let ws = PathBuf::from(&snap.workspace);
-        let (avail, items) = collect_profile_items(&ws);
-        snap.available_profiles = avail;
-        snap.profile_items = items;
-    }
-
     if req.switch_now {
-        let _ = state.task_tx.send(ServerTask::SwitchModel {
-            profile: name.clone(),
-            model_id: Some(primary_model),
-        });
+        *state.global_profile.write().unwrap() = Some(name.clone());
+        if let Ok(actor) = get_active_actor(&state).await {
+            let _ = actor.task_tx.send(SessionTask::SwitchModel {
+                profile: name.clone(),
+                model_id: Some(primary_model),
+            });
+        }
     }
 
     (StatusCode::OK, Json(serde_json::json!({ "ok": true, "name": name })))
@@ -1677,28 +1892,41 @@ struct DeleteProfileReq {
 }
 
 async fn post_delete_profile(
-    State(state): State<Arc<ServerState>>,
+    State(_state): State<Arc<ServerState>>,
     Json(req): Json<DeleteProfileReq>,
 ) -> impl IntoResponse {
     match delete_global_profile(req.name.trim()) {
-        Ok(removed) => {
-            if removed {
-                let mut snap = state.snapshot.write().await;
-                let ws = PathBuf::from(&snap.workspace);
-                let (avail, items) = collect_profile_items(&ws);
-                snap.available_profiles = avail;
-                snap.profile_items = items;
-            }
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "ok": true, "removed": removed })),
-            )
-        }
+        Ok(removed) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "removed": removed })),
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("删除失败: {e}") })),
         ),
     }
+}
+
+async fn switch_active_view_to_session(
+    state: &Arc<ServerState>,
+    workspace: PathBuf,
+    session_id: String,
+) -> Result<()> {
+    let clean = clean_canonical_path(&workspace);
+    let actor = get_or_create_actor(state, &clean, &session_id, None, None).await?;
+    {
+        let mut av = state.active_view.write().await;
+        av.workspace = clean.clone();
+        av.session_id = session_id.clone();
+    }
+    let events = actor.live.read().await.events.clone();
+    broadcast_session_notif(
+        &state.broadcast_tx,
+        &clean,
+        &session_id,
+        &ServerNotification::SessionRebuilt { events },
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1710,14 +1938,49 @@ async fn post_workspace(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<WorkspaceReq>,
 ) -> impl IntoResponse {
-    let _ = state.task_tx.send(ServerTask::SwitchWorkspace {
-        path: PathBuf::from(req.path),
-    });
-    Json(serde_json::json!({ "ok": true }))
+    let clean = clean_canonical_path(Path::new(&req.path));
+    if !clean.is_dir() {
+        broadcast_global_status(
+            &state.broadcast_tx,
+            format!("目录不存在: {}", clean.display()),
+        );
+        return Json(serde_json::json!({ "ok": false, "error": "目录不存在" }));
+    }
+    register_known_workspace(&clean);
+    let target_sid = EventStore::find_latest_session_path(&clean)
+        .ok()
+        .flatten()
+        .map(|(id, _)| id)
+        .unwrap_or_else(|| {
+            format!(
+                "{}_{:03}",
+                Utc::now().format("%Y%m%d_%H%M%S"),
+                Utc::now().timestamp_subsec_millis()
+            )
+        });
+    match switch_active_view_to_session(&state, clean.clone(), target_sid).await {
+        Ok(_) => {
+            broadcast_global_status(
+                &state.broadcast_tx,
+                format!("已切换工作区 → {}", clean.display()),
+            );
+            Json(serde_json::json!({ "ok": true }))
+        }
+        Err(e) => {
+            broadcast_global_status(&state.broadcast_tx, format!("切换工作区失败: {e}"));
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() }))
+        }
+    }
 }
 
 async fn post_no_project(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    let _ = state.task_tx.send(ServerTask::SwitchToNoProject);
+    let scratch = no_project_workspace_dir();
+    let new_sid = format!(
+        "{}_{:03}",
+        Utc::now().format("%Y%m%d_%H%M%S"),
+        Utc::now().timestamp_subsec_millis()
+    );
+    let _ = switch_active_view_to_session(&state, scratch, new_sid).await;
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1731,16 +1994,36 @@ async fn post_create_project(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CreateProjectReq>,
 ) -> impl IntoResponse {
-    if req.parent_dir.trim().is_empty() || req.name.trim().is_empty() {
+    let clean_name = req.name.trim().trim_matches(['/', '\\']);
+    if req.parent_dir.trim().is_empty() || clean_name.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "父目录和项目名称不能为空" })),
         );
     }
-    let _ = state.task_tx.send(ServerTask::CreateProject {
-        parent_dir: PathBuf::from(req.parent_dir.trim()),
-        name: req.name.trim().to_string(),
-    });
+    let new_dir = PathBuf::from(req.parent_dir.trim()).join(clean_name);
+    if let Err(e) = std::fs::create_dir_all(&new_dir) {
+        broadcast_global_status(&state.broadcast_tx, format!("创建项目目录失败: {e}"));
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("创建项目目录失败: {e}") })),
+        );
+    }
+    let clean = clean_canonical_path(&new_dir);
+    register_known_workspace(&clean);
+    let new_sid = format!(
+        "{}_{:03}",
+        Utc::now().format("%Y%m%d_%H%M%S"),
+        Utc::now().timestamp_subsec_millis()
+    );
+    if let Err(e) = switch_active_view_to_session(&state, clean.clone(), new_sid).await {
+        broadcast_global_status(&state.broadcast_tx, format!("打开新建项目失败: {e}"));
+    } else {
+        broadcast_global_status(
+            &state.broadcast_tx,
+            format!("已新建并打开项目 → {}", clean.display()),
+        );
+    }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
 
@@ -1748,9 +2031,11 @@ async fn post_remove_project(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<WorkspaceReq>,
 ) -> impl IntoResponse {
-    let _ = state.task_tx.send(ServerTask::RemoveProject {
-        path: PathBuf::from(req.path),
-    });
+    let clean = clean_canonical_path(Path::new(&req.path));
+    let cur_ws = state.active_view.read().await.workspace.clone();
+    if clean != cur_ws {
+        remove_known_workspace(&clean);
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1765,7 +2050,7 @@ async fn post_new_session(
     State(state): State<Arc<ServerState>>,
     body: Option<Json<NewSessionReq>>,
 ) -> impl IntoResponse {
-    let (workspace, no_project) = match body {
+    let (workspace_opt, no_project) = match body {
         Some(Json(r)) => (
             r.workspace
                 .filter(|s| !s.trim().is_empty())
@@ -1774,10 +2059,29 @@ async fn post_new_session(
         ),
         None => (None, false),
     };
-    let _ = state
-        .task_tx
-        .send(ServerTask::NewSession { workspace, no_project });
-    Json(serde_json::json!({ "ok": true }))
+    let target_ws = if no_project {
+        no_project_workspace_dir()
+    } else if let Some(ws) = workspace_opt {
+        let clean = clean_canonical_path(&ws);
+        if clean.is_dir() {
+            if !is_no_project_path(&clean) {
+                register_known_workspace(&clean);
+            }
+            clean
+        } else {
+            state.active_view.read().await.workspace.clone()
+        }
+    } else {
+        state.active_view.read().await.workspace.clone()
+    };
+
+    let new_id = format!(
+        "{}_{:03}",
+        Utc::now().format("%Y%m%d_%H%M%S"),
+        Utc::now().timestamp_subsec_millis()
+    );
+    let _ = switch_active_view_to_session(&state, target_ws, new_id.clone()).await;
+    Json(serde_json::json!({ "ok": true, "session_id": new_id }))
 }
 
 #[derive(Deserialize)]
@@ -1790,10 +2094,21 @@ async fn post_open_session(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<OpenSessionReq>,
 ) -> impl IntoResponse {
-    let _ = state.task_tx.send(ServerTask::OpenSession {
-        workspace: PathBuf::from(req.workspace),
-        session_id: req.session_id,
-    });
+    let clean = clean_canonical_path(Path::new(&req.workspace));
+    if !clean.is_dir() {
+        broadcast_global_status(
+            &state.broadcast_tx,
+            format!("目录不存在: {}", clean.display()),
+        );
+        return Json(serde_json::json!({ "ok": false, "error": "目录不存在" }));
+    }
+    if !is_no_project_path(&clean) {
+        register_known_workspace(&clean);
+    }
+    if let Err(e) = switch_active_view_to_session(&state, clean, req.session_id).await {
+        broadcast_global_status(&state.broadcast_tx, format!("打开会话失败: {e}"));
+        return Json(serde_json::json!({ "ok": false, "error": e.to_string() }));
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1805,7 +2120,7 @@ struct RenameSessionReq {
 }
 
 async fn post_rename_session(
-    State(state): State<Arc<ServerState>>,
+    State(_state): State<Arc<ServerState>>,
     Json(req): Json<RenameSessionReq>,
 ) -> impl IntoResponse {
     let ws = clean_canonical_path(Path::new(&req.workspace));
@@ -1814,7 +2129,6 @@ async fn post_rename_session(
     let trimmed = req.title.trim().to_string();
     entry.title = if trimmed.is_empty() { None } else { Some(trimmed) };
     save_session_meta(&ws, &meta);
-    refresh_projects_only(&state).await;
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1826,7 +2140,7 @@ struct PinSessionReq {
 }
 
 async fn post_pin_session(
-    State(state): State<Arc<ServerState>>,
+    State(_state): State<Arc<ServerState>>,
     Json(req): Json<PinSessionReq>,
 ) -> impl IntoResponse {
     let ws = clean_canonical_path(Path::new(&req.workspace));
@@ -1834,7 +2148,6 @@ async fn post_pin_session(
     let entry = meta.entry(req.session_id).or_default();
     entry.pinned = req.pinned;
     save_session_meta(&ws, &meta);
-    refresh_projects_only(&state).await;
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1842,10 +2155,51 @@ async fn post_duplicate_session(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<OpenSessionReq>,
 ) -> impl IntoResponse {
-    let _ = state.task_tx.send(ServerTask::DuplicateSession {
-        workspace: PathBuf::from(req.workspace),
-        session_id: req.session_id,
-    });
+    let clean = clean_canonical_path(Path::new(&req.workspace));
+    let src_path = gcode_protocol::workspace_sessions_dir(&clean)
+        .join(format!("{}.jsonl", req.session_id));
+    if !src_path.exists() {
+        broadcast_global_status(
+            &state.broadcast_tx,
+            format!("未找到要复制的会话: {}", req.session_id),
+        );
+        return Json(serde_json::json!({ "ok": false }));
+    }
+    let new_id = format!(
+        "{}_{:03}",
+        Utc::now().format("%Y%m%d_%H%M%S"),
+        Utc::now().timestamp_subsec_millis()
+    );
+    let dst_path = gcode_protocol::workspace_sessions_dir(&clean).join(format!("{new_id}.jsonl"));
+    if let Err(e) = std::fs::copy(&src_path, &dst_path) {
+        broadcast_global_status(&state.broadcast_tx, format!("复制会话失败: {e}"));
+        return Json(serde_json::json!({ "ok": false }));
+    }
+    let mut meta = load_session_meta(&clean);
+    let base_title = meta
+        .get(&req.session_id)
+        .and_then(|m| m.title.clone())
+        .or_else(|| {
+            collect_workspace_sessions(&clean)
+                .into_iter()
+                .find(|s| s.session_id == req.session_id)
+                .map(|s| s.preview)
+        })
+        .unwrap_or_else(|| req.session_id.clone());
+    meta.insert(
+        new_id.clone(),
+        SessionMetaEntry {
+            title: Some(format!("{base_title} (副本)")),
+            pinned: false,
+        },
+    );
+    save_session_meta(&clean, &meta);
+
+    let cur_ws = state.active_view.read().await.workspace.clone();
+    if clean == cur_ws {
+        let _ = switch_active_view_to_session(&state, clean, new_id).await;
+    }
+    broadcast_global_status(&state.broadcast_tx, "已分叉为新会话副本".to_string());
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1853,18 +2207,45 @@ async fn post_delete_session(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<OpenSessionReq>,
 ) -> impl IntoResponse {
-    let _ = state.task_tx.send(ServerTask::DeleteSession {
-        workspace: PathBuf::from(req.workspace),
-        session_id: req.session_id,
-    });
+    let clean = clean_canonical_path(Path::new(&req.workspace));
+    // 如果该会话正在运行，先取消并移出缓存
+    if let Some(actor) = state
+        .sessions
+        .write()
+        .await
+        .remove(&(clean.clone(), req.session_id.clone()))
+    {
+        let q = actor.cancel_queue.lock().unwrap();
+        for c in q.iter() {
+            c.cancel();
+        }
+    }
+    let file_path = gcode_protocol::workspace_sessions_dir(&clean)
+        .join(format!("{}.jsonl", req.session_id));
+    let _ = std::fs::remove_file(&file_path);
+    remove_session_meta(&clean, &req.session_id);
+
+    let av = state.active_view.read().await.clone();
+    if clean == av.workspace && req.session_id == av.session_id {
+        let remaining = collect_workspace_sessions(&clean);
+        let next_sid = remaining
+            .first()
+            .map(|s| s.session_id.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}_{:03}",
+                    Utc::now().format("%Y%m%d_%H%M%S"),
+                    Utc::now().timestamp_subsec_millis()
+                )
+            });
+        let _ = switch_active_view_to_session(&state, clean, next_sid).await;
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
 async fn post_export_session(Json(req): Json<OpenSessionReq>) -> impl IntoResponse {
     let ws = clean_canonical_path(Path::new(&req.workspace));
-    let file_path = ws
-        .join(".gcode")
-        .join("sessions")
+    let file_path = gcode_protocol::workspace_sessions_dir(&ws)
         .join(format!("{}.jsonl", req.session_id));
     match EventStore::open_or_create(&file_path) {
         Ok(store) => {
@@ -1918,19 +2299,6 @@ async fn post_reveal_path(Json(req): Json<RevealReq>) -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true }))
 }
 
-async fn refresh_projects_only(state: &Arc<ServerState>) {
-    let ws = {
-        let snap = state.snapshot.read().await;
-        PathBuf::from(&snap.workspace)
-    };
-    let sessions = collect_workspace_sessions(&ws);
-    let (projects, recent_threads) = collect_projects_and_recent(&ws);
-    let mut snap = state.snapshot.write().await;
-    snap.sessions = sessions;
-    snap.projects = projects;
-    snap.recent_threads = recent_threads;
-}
-
 #[derive(Deserialize)]
 struct SwitchSessionReq {
     session_id: String,
@@ -1940,17 +2308,20 @@ async fn post_switch_session(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<SwitchSessionReq>,
 ) -> impl IntoResponse {
-    let _ = state.task_tx.send(ServerTask::SwitchSession {
-        session_id: req.session_id,
-    });
+    let ws = state.active_view.read().await.workspace.clone();
+    if let Err(e) = switch_active_view_to_session(&state, ws, req.session_id).await {
+        broadcast_global_status(&state.broadcast_tx, format!("切换会话失败: {e}"));
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
 async fn post_undo(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    let cancel = CancellationToken::new();
-    state.cancel_queue.lock().unwrap().push_back(cancel);
-    state.snapshot.write().await.is_running = true;
-    let _ = state.task_tx.send(ServerTask::Undo);
+    if let Ok(actor) = get_active_actor(&state).await {
+        let cancel = CancellationToken::new();
+        actor.cancel_queue.lock().unwrap().push_back(cancel);
+        actor.live.write().await.is_running = true;
+        let _ = actor.task_tx.send(SessionTask::Undo);
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1963,21 +2334,25 @@ async fn post_fork(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ForkReq>,
 ) -> impl IntoResponse {
-    let cancel = CancellationToken::new();
-    state.cancel_queue.lock().unwrap().push_back(cancel);
-    state.snapshot.write().await.is_running = true;
-    let _ = state.task_tx.send(ServerTask::Fork {
-        target_turn_id: req.target_turn_id,
-    });
+    if let Ok(actor) = get_active_actor(&state).await {
+        let cancel = CancellationToken::new();
+        actor.cancel_queue.lock().unwrap().push_back(cancel);
+        actor.live.write().await.is_running = true;
+        let _ = actor.task_tx.send(SessionTask::Fork {
+            target_turn_id: req.target_turn_id,
+        });
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
 async fn post_compact(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    let turn_id = *state.turn_counter.lock().unwrap();
-    let cancel = CancellationToken::new();
-    state.cancel_queue.lock().unwrap().push_back(cancel.clone());
-    state.snapshot.write().await.is_running = true;
-    let _ = state.task_tx.send(ServerTask::Compact { turn_id, cancel });
+    if let Ok(actor) = get_active_actor(&state).await {
+        let turn_id = *actor.turn_counter.lock().unwrap();
+        let cancel = CancellationToken::new();
+        actor.cancel_queue.lock().unwrap().push_back(cancel.clone());
+        actor.live.write().await.is_running = true;
+        let _ = actor.task_tx.send(SessionTask::Compact { turn_id, cancel });
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1995,12 +2370,14 @@ async fn post_handoff(
         .and_then(|Json(r)| r.goal)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let cancel = CancellationToken::new();
-    state.cancel_queue.lock().unwrap().push_back(cancel.clone());
-    state.snapshot.write().await.is_running = true;
-    let _ = state
-        .task_tx
-        .send(ServerTask::Handoff { goal_hint, cancel });
+    if let Ok(actor) = get_active_actor(&state).await {
+        let cancel = CancellationToken::new();
+        actor.cancel_queue.lock().unwrap().push_back(cancel.clone());
+        actor.live.write().await.is_running = true;
+        let _ = actor
+            .task_tx
+            .send(SessionTask::Handoff { goal_hint, cancel });
+    }
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -2013,7 +2390,7 @@ struct MemoryInboxItemDto {
 }
 
 async fn get_memory_inbox(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    let ws = PathBuf::from(state.snapshot.read().await.workspace.clone());
+    let ws = state.active_view.read().await.workspace.clone();
     let items: Vec<MemoryInboxItemDto> = gcode_core::load_memory_inbox(&ws)
         .into_iter()
         .map(|it| MemoryInboxItemDto {
@@ -2038,9 +2415,11 @@ async fn post_memory_inbox_action(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<MemoryInboxActionReq>,
 ) -> impl IntoResponse {
-    let (ws, model_id) = {
-        let snap = state.snapshot.read().await;
-        (PathBuf::from(snap.workspace.clone()), snap.model_id.clone())
+    let ws = state.active_view.read().await.workspace.clone();
+    let model_id = if let Ok(actor) = get_active_actor(&state).await {
+        actor.live.read().await.model_id.clone()
+    } else {
+        String::new()
     };
     let family = infer_model_family(&model_id, "");
     let res = match req.action.as_str() {
@@ -2064,8 +2443,6 @@ async fn post_memory_inbox_action(
                     hits: it.hits,
                 })
                 .collect();
-            let mut snap = state.snapshot.write().await;
-            snap.inbox_count = remaining.len();
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -2108,10 +2485,7 @@ fn hidden_git_cmd() -> std::process::Command {
 }
 
 async fn get_git_changes(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    let ws = {
-        let snap = state.snapshot.read().await;
-        PathBuf::from(&snap.workspace)
-    };
+    let ws = state.active_view.read().await.workspace.clone();
     let resp = tokio::task::spawn_blocking(move || {
         let is_repo = hidden_git_cmd()
             .arg("-C")
@@ -2209,6 +2583,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
 
 async fn build_runtime_for_workspace(
     workspace: &Path,
+    target_session_id: Option<&str>,
     profile_opt: Option<String>,
     approval: Arc<ChannelApprovalHandler>,
     question: Arc<ChannelQuestionHandler>,
@@ -2235,13 +2610,21 @@ async fn build_runtime_for_workspace(
         }
     };
 
-    let sessions_dir = workspace.join(".gcode").join("sessions");
-    let (mut store, session_id, resumed) = if continue_latest
+    let sessions_dir = gcode_protocol::workspace_sessions_dir(workspace);
+    let (mut store, session_id, resumed) = if let Some(explicit_id) = target_session_id {
+        let path = sessions_dir.join(format!("{explicit_id}.jsonl"));
+        let existed = path.exists();
+        (EventStore::open_or_create(&path)?, explicit_id.to_string(), existed)
+    } else if continue_latest
         && let Ok(Some((id, path))) = EventStore::find_latest_session_path(workspace)
     {
         (EventStore::open_or_create(&path)?, id, true)
     } else {
-        let id = Utc::now().format("%Y%m%d_%H%M%S").to_string();
+        let id = format!(
+            "{}_{:03}",
+            Utc::now().format("%Y%m%d_%H%M%S"),
+            Utc::now().timestamp_subsec_millis()
+        );
         let path = sessions_dir.join(format!("{id}.jsonl"));
         (EventStore::open_or_create(&path)?, id, false)
     };
@@ -2325,6 +2708,7 @@ fn is_builtin_core_tool(name: &str) -> bool {
             | "shell"
             | "bg_task"
             | "todo"
+            | "automation"
             | "web_fetch"
             | "web_search"
             | "session_search"
@@ -2359,100 +2743,6 @@ fn collect_skill_items(workspace_root: &Path, disabled_skills: &[String]) -> Vec
             }
         })
         .collect()
-}
-
-fn build_snapshot(
-    runtime: &AgentRuntime,
-    current_session_id: String,
-    current_profile: Option<String>,
-) -> AppStateSnapshot {
-    let events = runtime.store.active_events();
-    let last_usage = extract_last_usage(&events);
-    let sessions = collect_workspace_sessions(&runtime.workspace_root);
-    let (projects, recent_threads) = collect_projects_and_recent(&runtime.workspace_root);
-    let cfg = load_gcode_config(&runtime.workspace_root);
-    let tools = runtime
-        .tools
-        .definitions()
-        .into_iter()
-        .map(|d| {
-            let enabled = !cfg.disabled_tools.iter().any(|dis| dis == &d.name);
-            let is_builtin = is_builtin_core_tool(&d.name);
-            ToolItemDto {
-                name: d.name,
-                description: d.description,
-                is_builtin,
-                enabled,
-            }
-        })
-        .collect();
-    let skills = collect_skill_items(&runtime.workspace_root, &cfg.disabled_skills);
-    let is_no_project = is_no_project_path(&runtime.workspace_root);
-    let workspace_name = if is_no_project {
-        "无项目".to_string()
-    } else {
-        runtime
-            .workspace_root
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| runtime.workspace_root.display().to_string())
-    };
-
-    let (available_profiles, profile_items) = collect_profile_items(&runtime.workspace_root);
-    let reminder = gcode_core::compute_reflect_reminder(&runtime.workspace_root);
-
-    AppStateSnapshot {
-        workspace: runtime.workspace_root.display().to_string(),
-        workspace_name,
-        is_no_project,
-        current_session_id,
-        model_id: runtime.profile.model_id.clone(),
-        current_profile,
-        available_profiles,
-        profile_items,
-        permission_mode: runtime.policy.mode().label().to_string(),
-        reasoning_effort: runtime.reasoning_effort.read().unwrap().label().to_string(),
-        context_window: runtime.context_window,
-        is_running: false,
-        queued_count: 0,
-        last_usage,
-        events,
-        sessions,
-        projects,
-        recent_threads,
-        tools,
-        skills,
-        mcp_status: runtime.mcp_manager.format_status(),
-        pending_approval: None,
-        pending_question: None,
-        inbox_count: reminder.inbox_count,
-        reflect_due_count: if reminder.due {
-            reminder.new_feedback_count
-        } else {
-            0
-        },
-    }
-}
-
-async fn refresh_sessions_in_snapshot(
-    runtime: &AgentRuntime,
-    snapshot: &Arc<RwLock<AppStateSnapshot>>,
-    current_session_id: &str,
-) {
-    let sessions = collect_workspace_sessions(&runtime.workspace_root);
-    let (projects, recent_threads) = collect_projects_and_recent(&runtime.workspace_root);
-    let reminder = gcode_core::compute_reflect_reminder(&runtime.workspace_root);
-    let mut snap = snapshot.write().await;
-    snap.current_session_id = current_session_id.to_string();
-    snap.sessions = sessions;
-    snap.inbox_count = reminder.inbox_count;
-    snap.reflect_due_count = if reminder.due {
-        reminder.new_feedback_count
-    } else {
-        0
-    };
-    snap.projects = projects;
-    snap.recent_threads = recent_threads;
 }
 
 fn collect_profile_items(workspace: &Path) -> (Vec<String>, Vec<ProfileItemDto>) {
@@ -2591,7 +2881,7 @@ fn file_mtime_ms(path: &Path) -> u64 {
 }
 
 fn session_meta_path(workspace: &Path) -> PathBuf {
-    workspace.join(".gcode").join("session_meta.json")
+    gcode_protocol::workspace_state_dir(workspace).join("session_meta.json")
 }
 
 fn load_session_meta(workspace: &Path) -> HashMap<String, SessionMetaEntry> {

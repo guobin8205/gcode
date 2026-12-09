@@ -205,7 +205,7 @@ pub fn shell_permission_scope(command: &str) -> String {
 impl PermissionPolicy {
     /// 从 `<workspace>/.gcode/permissions.json` 加载已保存的放行白名单。
     pub fn load_for_workspace(workspace_root: &Path) -> Self {
-        let persist_path = workspace_root.join(".gcode").join("permissions.json");
+        let persist_path = gcode_protocol::workspace_state_dir(workspace_root).join("permissions.json");
         let mut persisted = HashSet::new();
         if let Ok(raw) = fs::read_to_string(&persist_path)
             && let Ok(parsed) = serde_json::from_str::<PersistedPermissions>(&raw)
@@ -292,7 +292,12 @@ impl PermissionPolicy {
         }
         match mode {
             PermissionMode::Auto => {
-                if is_readonly || matches!(tool_name, "edit_file" | "write_file" | "bg_task") {
+                if is_readonly
+                    || matches!(
+                        tool_name,
+                        "edit_file" | "write_file" | "bg_task" | "automation"
+                    )
+                {
                     PermissionDecision::Allow
                 } else {
                     PermissionDecision::Ask

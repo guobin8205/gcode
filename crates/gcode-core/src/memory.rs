@@ -88,7 +88,7 @@ pub fn global_model_memory_path(family: ModelFamily) -> Option<PathBuf> {
 
 /// 返回当前项目长期记忆路径 `<workspace>/.gcode/MEMORY.md`。
 pub fn workspace_memory_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".gcode").join("MEMORY.md")
+    gcode_protocol::workspace_state_dir(workspace_root).join("MEMORY.md")
 }
 
 /// 读取全局个人画像（上限 ~4000 字符，防止异常膨胀破坏前缀预算）。
@@ -415,12 +415,12 @@ pub fn parse_quick_memory_command(input: &str) -> Option<QuickMemoryAction> {
 
 /// 返回候选记忆收件箱路径 `<workspace>/.gcode/memory_inbox.md`。
 pub fn memory_inbox_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".gcode").join("memory_inbox.md")
+    gcode_protocol::workspace_state_dir(workspace_root).join("memory_inbox.md")
 }
 
 /// 返回 `/reflect` 拒绝记录路径 `<workspace>/.gcode/reflect_rejected.md`（防止重复提议）。
 pub fn reflect_rejected_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".gcode").join("reflect_rejected.md")
+    gcode_protocol::workspace_state_dir(workspace_root).join("reflect_rejected.md")
 }
 
 /// 读取候选记忆收件箱中的全部待审核条目。
@@ -619,7 +619,7 @@ struct ReflectStateFile {
 }
 
 fn reflect_state_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".gcode").join("reflect_state.json")
+    gcode_protocol::workspace_state_dir(workspace_root).join("reflect_state.json")
 }
 
 /// 记录一次 `/reflect` 复盘完成时间戳，重置新增反馈计数基准。
@@ -645,7 +645,7 @@ pub fn compute_reflect_reminder(workspace_root: &Path) -> ReflectReminderStatus 
         .and_then(|s| s.last_reflect_at);
 
     let days_since_last = last_reflect_at.map(|ts| (Utc::now() - ts).num_days());
-    let dir = workspace_root.join(".gcode").join("sessions");
+    let dir = gcode_protocol::workspace_sessions_dir(workspace_root);
     let mut new_feedback_count = 0usize;
 
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -691,7 +691,7 @@ pub fn compute_reflect_reminder(workspace_root: &Path) -> ReflectReminderStatus 
 
 /// 收集当前工作区最近 N 个会话中的 `Feedback` 隐式信号摘要（供 `/reflect` 离线复盘使用）。
 pub fn collect_recent_feedback_summary(workspace_root: &Path, max_sessions: usize) -> String {
-    let dir = workspace_root.join(".gcode").join("sessions");
+    let dir = gcode_protocol::workspace_sessions_dir(workspace_root);
     let Ok(entries) = fs::read_dir(&dir) else {
         return String::new();
     };
@@ -779,7 +779,7 @@ pub fn format_memory_overview(workspace_root: &Path) -> String {
 
 /// 扫描当前工作区所有历史会话 JSONL，按 `model_id` 汇总表现指标（供 `/stats models` 使用）。
 pub fn compute_workspace_model_stats(workspace_root: &Path) -> Result<Vec<ModelPerformanceStats>> {
-    let dir = workspace_root.join(".gcode").join("sessions");
+    let dir = gcode_protocol::workspace_sessions_dir(workspace_root);
     if !dir.exists() {
         return Ok(Vec::new());
     }

@@ -108,7 +108,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let sessions_dir = workspace.join(".gcode").join("sessions");
+    let sessions_dir = gcode_protocol::workspace_sessions_dir(&workspace);
     let (store, resumed) = if let Some(target_id) = &cli.resume {
         let path = sessions_dir.join(format!("{target_id}.jsonl"));
         if !path.exists() {
