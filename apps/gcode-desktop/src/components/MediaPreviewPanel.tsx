@@ -18,7 +18,7 @@ import {
   Eye,
   Radio,
 } from "lucide-react";
-import { fetchFilePreview, type FilePreviewDto } from "../api";
+import { fetchFilePreview, openExternalUrl, type FilePreviewDto } from "../api";
 import { LivePreviewView } from "./LivePreviewView";
 
 export interface MediaPreviewItem {
@@ -413,7 +413,32 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
             )}
             {item.kind === "markdown" && !mdRawMode ? (
               <div className="markdown-body p-4 select-text">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{fileData.content}</ReactMarkdown>
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  components={{
+                    a({ href, children, ...props }) {
+                      return (
+                        <a
+                          href={href}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => {
+                            if (href && /^https?:\/\//i.test(href)) {
+                              e.preventDefault();
+                              void openExternalUrl(href);
+                            }
+                          }}
+                          className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
+                          {...props}
+                        >
+                          {children}
+                        </a>
+                      );
+                    },
+                  }}
+                >
+                  {fileData.content}
+                </ReactMarkdown>
               </div>
             ) : (
               <div className="py-2">{renderLines(fileData.content)}</div>

@@ -18,7 +18,7 @@ import {
   Play,
   Film,
 } from "lucide-react";
-import { buildMediaUrl, pickWorkspaceFolder } from "../api";
+import { buildMediaUrl, openExternalUrl, pickWorkspaceFolder } from "../api";
 import type {
   ImageAttachment,
   ProjectThreadsDto,
@@ -1085,6 +1085,12 @@ export const MessageList: React.FC<MessageListProps> = ({
                         href={href}
                         target="_blank"
                         rel="noreferrer"
+                        onClick={(e) => {
+                          if (href && /^https?:\/\//i.test(href)) {
+                            e.preventDefault();
+                            void openExternalUrl(href);
+                          }
+                        }}
                         className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
                         {...props}
                       >

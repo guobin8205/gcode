@@ -258,6 +258,9 @@ export const exportSessionMarkdown = (workspace: string, session_id: string) =>
 export const revealInExplorer = (path: string, select_file = false) =>
   postJson("/api/reveal", { path, select_file });
 
+export const openExternalUrl = (url: string) =>
+  postJson("/api/open_url", { url });
+
 export interface GitChangeItem {
   status: string;
   path: string;

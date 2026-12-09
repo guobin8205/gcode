@@ -1001,6 +1001,7 @@ pub async fn start_server(
         .route("/api/automations/delete", post(post_delete_automation))
         .route("/api/automations/run", post(post_run_automation))
         .route("/api/reveal", post(post_reveal_path))
+        .route("/api/open_url", post(post_open_url))
         .route("/api/media", get(get_media))
         .route("/api/file", get(get_file_preview))
         .route(
@@ -2297,6 +2298,38 @@ async fn post_reveal_path(Json(req): Json<RevealReq>) -> impl IntoResponse {
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
     Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct OpenUrlReq {
+    url: String,
+}
+
+async fn post_open_url(Json(req): Json<OpenUrlReq>) -> impl IntoResponse {
+    let url = req.url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "仅支持打开 http/https 链接" })),
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
