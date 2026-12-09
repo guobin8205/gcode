@@ -39,12 +39,29 @@ function isImageSrc(src?: string): boolean {
   return Boolean(src && IMAGE_EXT_RE.test(src.trim()));
 }
 
+function markdownUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  // 保留 file:/// 协议与 Windows 盘符绝对路径（如 C:/...），避免被 react-markdown 默认 urlTransform 过滤成空串
+  if (/^file:/i.test(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^(javascript|vbscript|data):/i.test(trimmed)) {
+    return "";
+  }
+  return trimmed;
+}
+
 function parseFileLink(rawHref: string): {
   path: string;
   startLine?: number;
   endLine?: number;
 } {
   let clean = rawHref.trim();
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {
+    // ignore malformed percent-encoding
+  }
   let startLine: number | undefined;
   let endLine: number | undefined;
   const hashIdx = clean.indexOf("#");
@@ -878,6 +895,7 @@ export const MessageList: React.FC<MessageListProps> = ({
             <div key={block.key} className="markdown-body">
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
+                urlTransform={markdownUrlTransform}
                 components={{
                   code({ className, children, ...props }) {
                     const codeText = String(children).replace(/\n$/, "");
@@ -1087,7 +1105,12 @@ export const MessageList: React.FC<MessageListProps> = ({
         )}
         {streamingText && (
           <div className="markdown-body">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamingText}</ReactMarkdown>
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              urlTransform={markdownUrlTransform}
+            >
+              {streamingText}
+            </ReactMarkdown>
           </div>
         )}
 
