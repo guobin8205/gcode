@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{Local, Utc};
 use futures::{SinkExt, StreamExt};
 use gcode_core::{
     AgentRuntime, ApprovalOutcome, ChannelApprovalHandler, ChannelQuestionHandler, EventStore,
@@ -799,7 +799,11 @@ async fn trigger_automation_run(
     meta.insert(
         session_id.clone(),
         SessionMetaEntry {
-            title: Some(format!("[定时] {}", task.name)),
+            title: Some(format!(
+                "[定时] {} · {}",
+                task.name,
+                now.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+            )),
             pinned: false,
         },
     );
@@ -2888,12 +2892,28 @@ fn save_known_workspaces(list: &[PathBuf]) {
     }
 }
 
+fn save_last_workspace(workspace: &Path) {
+    if let Some(dir) = gcode_protocol::gcode_home_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join("last_workspace.txt"),
+            workspace.display().to_string(),
+        );
+    }
+}
+
 fn register_known_workspace(workspace: &Path) {
     let clean = clean_canonical_path(workspace);
+    save_last_workspace(&clean);
     let mut list = load_known_workspaces();
-    list.retain(|p| clean_canonical_path(p) != clean);
-    list.insert(0, clean);
-    list.truncate(20);
+    // 已存在时保持原有位置不动，避免点击会话时左侧项目列表反复跳动重排
+    if list.iter().any(|p| clean_canonical_path(p) == clean) {
+        return;
+    }
+    list.push(clean);
+    if list.len() > 20 {
+        list.drain(0..list.len() - 20);
+    }
     save_known_workspaces(&list);
 }
 

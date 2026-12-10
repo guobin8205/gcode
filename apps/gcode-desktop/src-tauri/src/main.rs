@@ -52,6 +52,13 @@ fn resolve_startup_workspace() -> PathBuf {
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
     {
+        let last_ws = home.join(".gcode").join("last_workspace.txt");
+        if let Ok(raw) = std::fs::read_to_string(&last_ws) {
+            let p = PathBuf::from(raw.trim());
+            if p.is_dir() && !is_exe_build_dir(&p) {
+                return p;
+            }
+        }
         let reg = home.join(".gcode").join("workspaces.json");
         if let Ok(raw) = std::fs::read_to_string(&reg)
             && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
