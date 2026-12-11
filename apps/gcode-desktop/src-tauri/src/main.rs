@@ -29,8 +29,9 @@ async fn pick_workspace_folder(app: tauri::AppHandle) -> Option<String> {
 }
 
 /// 在主窗口右侧预览区嵌入/导航原生 Edge WebView2 子视图（复用系统内核，无 403 / X-Frame-Options 限制）。
+/// 注意：Windows 上创建 WebView2 子视图必须在 `async fn` 中执行，否则会阻塞主 UI 线程消息循环导致死锁。
 #[tauri::command]
-fn show_embedded_web(
+async fn show_embedded_web(
     app: tauri::AppHandle,
     state: tauri::State<'_, EmbeddedWebState>,
     url: String,
@@ -53,10 +54,17 @@ fn show_embedded_web(
 
     if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
         let _ = wv.set_bounds(bounds);
-        let mut last = state.0.lock().unwrap();
-        if *last != trimmed {
+        let need_nav = {
+            let mut last = state.0.lock().unwrap();
+            if *last != trimmed {
+                *last = trimmed.to_string();
+                true
+            } else {
+                false
+            }
+        };
+        if need_nav {
             wv.navigate(parsed).map_err(|e| format!("导航失败: {e}"))?;
-            *last = trimmed.to_string();
         }
         wv.show().map_err(|e| format!("显示 WebView 失败: {e}"))?;
         return Ok(());
@@ -64,6 +72,7 @@ fn show_embedded_web(
 
     let window = app
         .get_window("main")
+        .or_else(|| app.windows().into_values().next())
         .ok_or_else(|| "未找到主窗口".to_string())?;
     let builder = WebviewBuilder::new(EMBEDDED_WEB_LABEL, WebviewUrl::External(parsed));
     window
@@ -78,7 +87,7 @@ fn show_embedded_web(
 }
 
 #[tauri::command]
-fn resize_embedded_web(
+async fn resize_embedded_web(
     app: tauri::AppHandle,
     x: f64,
     y: f64,
@@ -97,7 +106,7 @@ fn resize_embedded_web(
 }
 
 #[tauri::command]
-fn reload_embedded_web(
+async fn reload_embedded_web(
     app: tauri::AppHandle,
     state: tauri::State<'_, EmbeddedWebState>,
     url: String,
@@ -112,7 +121,7 @@ fn reload_embedded_web(
 }
 
 #[tauri::command]
-fn hide_embedded_web(app: tauri::AppHandle) -> Result<(), String> {
+async fn hide_embedded_web(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
         let _ = wv.hide();
     }

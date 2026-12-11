@@ -184,7 +184,6 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
       window.cancelAnimationFrame(rafId);
       observer.disconnect();
       window.removeEventListener("resize", syncResize);
-      void hideEmbeddedWeb();
     };
   }, [useEmbeddedBrowser, suspended, item.src, width]);
 
