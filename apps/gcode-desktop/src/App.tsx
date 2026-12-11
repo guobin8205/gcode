@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   abortTurn,
   actOnMemoryInbox,
+  closeAllEmbeddedWeb,
+  closeEmbeddedWeb,
   compactContext,
   connectEventSocket,
   createNewSession,
@@ -524,6 +526,7 @@ export default function App() {
 
   const closePreviewTab = useCallback(
     (id: string) => {
+      void closeEmbeddedWeb(id);
       setPreviewBySession((prev) => {
         const cur = prev[currentPreviewKey];
         if (!cur) return prev;
@@ -561,6 +564,7 @@ export default function App() {
   );
 
   const closeAllPreviewTabs = useCallback(() => {
+    void closeAllEmbeddedWeb();
     setPreviewBySession((prev) => ({
       ...prev,
       [currentPreviewKey]: { tabs: [], activeId: null },

@@ -279,12 +279,14 @@ export interface EmbeddedWebRect {
 }
 
 export async function showEmbeddedWeb(
+  tabId: string,
   url: string,
   rect: EmbeddedWebRect
 ): Promise<void> {
   if (!isTauriEnv()) return;
   const { invoke } = await import("@tauri-apps/api/core");
   await invoke("show_embedded_web", {
+    tabId,
     url,
     x: rect.x,
     y: rect.y,
@@ -293,10 +295,14 @@ export async function showEmbeddedWeb(
   });
 }
 
-export async function resizeEmbeddedWeb(rect: EmbeddedWebRect): Promise<void> {
+export async function resizeEmbeddedWeb(
+  tabId: string,
+  rect: EmbeddedWebRect
+): Promise<void> {
   if (!isTauriEnv()) return;
   const { invoke } = await import("@tauri-apps/api/core");
   await invoke("resize_embedded_web", {
+    tabId,
     x: rect.x,
     y: rect.y,
     width: rect.width,
@@ -304,10 +310,13 @@ export async function resizeEmbeddedWeb(rect: EmbeddedWebRect): Promise<void> {
   });
 }
 
-export async function reloadEmbeddedWeb(url: string): Promise<void> {
+export async function reloadEmbeddedWeb(
+  tabId: string,
+  url: string
+): Promise<void> {
   if (!isTauriEnv()) return;
   const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("reload_embedded_web", { url });
+  await invoke("reload_embedded_web", { tabId, url });
 }
 
 export async function hideEmbeddedWeb(): Promise<void> {
@@ -315,6 +324,26 @@ export async function hideEmbeddedWeb(): Promise<void> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke("hide_embedded_web");
+  } catch {
+    // ignore
+  }
+}
+
+export async function closeEmbeddedWeb(tabId: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("close_embedded_web", { tabId });
+  } catch {
+    // ignore
+  }
+}
+
+export async function closeAllEmbeddedWeb(): Promise<void> {
+  if (!isTauriEnv()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("close_all_embedded_web");
   } catch {
     // ignore
   }

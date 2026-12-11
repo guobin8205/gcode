@@ -160,7 +160,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
       if (cancelled) return;
       const rect = readRect();
       if (rect.width < 40 || rect.height < 40) return;
-      void showEmbeddedWeb(item.src, rect).catch((err) => {
+      void showEmbeddedWeb(item.id, item.src, rect).catch((err) => {
         if (!cancelled) {
           setEmbeddedError(err instanceof Error ? err.message : String(err));
         }
@@ -171,7 +171,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
       if (cancelled) return;
       const rect = readRect();
       if (rect.width < 40 || rect.height < 40) return;
-      void resizeEmbeddedWeb(rect);
+      void resizeEmbeddedWeb(item.id, rect);
     };
 
     const rafId = window.requestAnimationFrame(syncShow);
@@ -185,7 +185,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
       observer.disconnect();
       window.removeEventListener("resize", syncResize);
     };
-  }, [useEmbeddedBrowser, suspended, item.src, width]);
+  }, [useEmbeddedBrowser, suspended, item.id, item.src, width]);
 
   // 切换不同媒体或文件时重置状态并加载文本/阅读版网页内容
   useEffect(() => {
@@ -481,7 +481,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
                 type="button"
                 onClick={() => {
                   if (useEmbeddedBrowser) {
-                    void reloadEmbeddedWeb(item.src);
+                    void reloadEmbeddedWeb(item.id, item.src);
                   } else {
                     setWebReloadTick((n) => n + 1);
                   }

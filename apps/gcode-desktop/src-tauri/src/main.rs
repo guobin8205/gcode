@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -7,10 +8,16 @@ use std::sync::Mutex;
 use tauri::{LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl, webview::WebviewBuilder};
 use tauri_plugin_dialog::DialogExt;
 
-const EMBEDDED_WEB_LABEL: &str = "embedded_web_preview";
-
 struct ServerUrlState(String);
-struct EmbeddedWebState(Mutex<String>);
+struct EmbeddedWebState(Mutex<HashSet<String>>);
+
+fn web_label(tab_id: &str) -> String {
+    let clean: String = tab_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    format!("web_{clean}")
+}
 
 #[tauri::command]
 fn get_server_url(state: tauri::State<'_, ServerUrlState>) -> String {
@@ -28,12 +35,13 @@ async fn pick_workspace_folder(app: tauri::AppHandle) -> Option<String> {
     rx.await.ok().flatten()
 }
 
-/// 在主窗口右侧预览区嵌入/导航原生 Edge WebView2 子视图（复用系统内核，无 403 / X-Frame-Options 限制）。
+/// 为每个网页标签页维护独立的 Edge WebView2 子视图：切换标签页零重载、零闪烁、保留滚动与状态。
 /// 注意：Windows 上创建 WebView2 子视图必须在 `async fn` 中执行，否则会阻塞主 UI 线程消息循环导致死锁。
 #[tauri::command]
 async fn show_embedded_web(
     app: tauri::AppHandle,
     state: tauri::State<'_, EmbeddedWebState>,
+    tab_id: String,
     url: String,
     x: f64,
     y: f64,
@@ -45,6 +53,7 @@ async fn show_embedded_web(
         return Err("仅支持 http/https 链接".to_string());
     }
     let parsed = Url::parse(trimmed).map_err(|e| format!("无效 URL: {e}"))?;
+    let label = web_label(&tab_id);
     let w = width.max(100.0);
     let h = height.max(100.0);
     let bounds = Rect {
@@ -52,49 +61,53 @@ async fn show_embedded_web(
         size: LogicalSize::new(w, h).into(),
     };
 
-    if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
+    // 先显示/创建目标标签页的 WebView，再隐藏其他标签页，避免切页时露出底色闪烁
+    if let Some(wv) = app.get_webview(&label) {
         let _ = wv.set_bounds(bounds);
-        let need_nav = {
-            let mut last = state.0.lock().unwrap();
-            if *last != trimmed {
-                *last = trimmed.to_string();
-                true
-            } else {
-                false
-            }
-        };
-        if need_nav {
-            wv.navigate(parsed).map_err(|e| format!("导航失败: {e}"))?;
-        }
         wv.show().map_err(|e| format!("显示 WebView 失败: {e}"))?;
-        return Ok(());
+    } else {
+        let window = app
+            .get_window("main")
+            .or_else(|| app.windows().into_values().next())
+            .ok_or_else(|| "未找到主窗口".to_string())?;
+        let builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed));
+        window
+            .add_child(
+                builder,
+                LogicalPosition::new(x.max(0.0), y.max(0.0)),
+                LogicalSize::new(w, h),
+            )
+            .map_err(|e| format!("创建内嵌浏览器视图失败: {e}"))?;
+        state.0.lock().unwrap().insert(label.clone());
     }
 
-    let window = app
-        .get_window("main")
-        .or_else(|| app.windows().into_values().next())
-        .ok_or_else(|| "未找到主窗口".to_string())?;
-    let builder = WebviewBuilder::new(EMBEDDED_WEB_LABEL, WebviewUrl::External(parsed));
-    window
-        .add_child(
-            builder,
-            LogicalPosition::new(x.max(0.0), y.max(0.0)),
-            LogicalSize::new(w, h),
-        )
-        .map_err(|e| format!("创建内嵌浏览器视图失败: {e}"))?;
-    *state.0.lock().unwrap() = trimmed.to_string();
+    let others: Vec<String> = state
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| *l != &label)
+        .cloned()
+        .collect();
+    for other in others {
+        if let Some(wv) = app.get_webview(&other) {
+            let _ = wv.hide();
+        }
+    }
     Ok(())
 }
 
 #[tauri::command]
 async fn resize_embedded_web(
     app: tauri::AppHandle,
+    tab_id: String,
     x: f64,
     y: f64,
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
+    let label = web_label(&tab_id);
+    if let Some(wv) = app.get_webview(&label) {
         let bounds = Rect {
             position: LogicalPosition::new(x.max(0.0), y.max(0.0)).into(),
             size: LogicalSize::new(width.max(100.0), height.max(100.0)).into(),
@@ -108,22 +121,56 @@ async fn resize_embedded_web(
 #[tauri::command]
 async fn reload_embedded_web(
     app: tauri::AppHandle,
-    state: tauri::State<'_, EmbeddedWebState>,
+    tab_id: String,
     url: String,
 ) -> Result<(), String> {
     let trimmed = url.trim();
     let parsed = Url::parse(trimmed).map_err(|e| format!("无效 URL: {e}"))?;
-    if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
+    let label = web_label(&tab_id);
+    if let Some(wv) = app.get_webview(&label) {
         wv.navigate(parsed).map_err(|e| format!("刷新失败: {e}"))?;
-        *state.0.lock().unwrap() = trimmed.to_string();
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn hide_embedded_web(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
-        let _ = wv.hide();
+async fn hide_embedded_web(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, EmbeddedWebState>,
+) -> Result<(), String> {
+    let labels: Vec<String> = state.0.lock().unwrap().iter().cloned().collect();
+    for label in labels {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.hide();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn close_embedded_web(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, EmbeddedWebState>,
+    tab_id: String,
+) -> Result<(), String> {
+    let label = web_label(&tab_id);
+    state.0.lock().unwrap().remove(&label);
+    if let Some(wv) = app.get_webview(&label) {
+        let _ = wv.close();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn close_all_embedded_web(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, EmbeddedWebState>,
+) -> Result<(), String> {
+    let labels: Vec<String> = state.0.lock().unwrap().drain().collect();
+    for label in labels {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.close();
+        }
     }
     Ok(())
 }
@@ -199,14 +246,16 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ServerUrlState(server_url))
-        .manage(EmbeddedWebState(Mutex::new(String::new())))
+        .manage(EmbeddedWebState(Mutex::new(HashSet::new())))
         .invoke_handler(tauri::generate_handler![
             get_server_url,
             pick_workspace_folder,
             show_embedded_web,
             resize_embedded_web,
             reload_embedded_web,
-            hide_embedded_web
+            hide_embedded_web,
+            close_embedded_web,
+            close_all_embedded_web
         ])
         .run(tauri::generate_context!())
         .expect("error while running gcode desktop application");
