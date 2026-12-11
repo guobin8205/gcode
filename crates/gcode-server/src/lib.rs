@@ -1,4 +1,5 @@
 pub use gcode_tools::automation as automations;
+pub mod quota;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -245,6 +246,7 @@ struct ServerState {
     global_profile: std::sync::RwLock<Option<String>>,
     broadcast_tx: broadcast::Sender<String>,
     automations: Arc<AutomationStore>,
+    quota_cache: Arc<quota::QuotaCache>,
 }
 
 fn broadcast_session_notif(
@@ -936,6 +938,7 @@ pub async fn start_server(
         global_profile: std::sync::RwLock::new(profile_opt.clone()),
         broadcast_tx: broadcast_tx.clone(),
         automations,
+        quota_cache: Arc::new(quota::QuotaCache::new()),
     });
 
     let (initial_actor, initial_sid) = spawn_session_actor(
@@ -978,6 +981,7 @@ pub async fn start_server(
     let app = Router::new()
         .route("/api/health", get(|| async { Json(serde_json::json!({ "ok": true })) }))
         .route("/api/state", get(get_state))
+        .route("/api/quota", get(get_quota))
         .route("/api/prompt", post(post_prompt))
         .route("/api/abort", post(post_abort))
         .route("/api/approval", post(post_approval))
@@ -1122,6 +1126,21 @@ async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
         },
     };
     Json(snap).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct QuotaQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn get_quota(
+    State(state): State<Arc<ServerState>>,
+    Query(q): Query<QuotaQuery>,
+) -> impl IntoResponse {
+    let ws = state.active_view.read().await.workspace.clone();
+    let items = state.quota_cache.get_or_refresh(&ws, q.force).await;
+    Json(serde_json::json!({ "items": items }))
 }
 
 async fn get_automations(State(state): State<Arc<ServerState>>) -> impl IntoResponse {

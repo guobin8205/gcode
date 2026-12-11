@@ -134,6 +134,26 @@ export interface RunningSessionDto {
   has_pending_input: boolean;
 }
 
+export interface QuotaLimitDto {
+  label: string;
+  percentage: number;
+  next_reset_ms?: number | null;
+  reset_text?: string | null;
+  level: "ok" | "warn" | "danger" | string;
+}
+
+export interface QuotaItemDto {
+  profile: string;
+  provider_kind: "deepseek" | "zhipu" | "moonshot" | string;
+  label: string;
+  level: "ok" | "warn" | "danger" | string;
+  detail: string;
+  limits: QuotaLimitDto[];
+  balance?: number | null;
+  currency?: string | null;
+  updated_at_ms: number;
+}
+
 export interface AutomationRunRecord {
   run_id: string;
   started_at_ms: number;

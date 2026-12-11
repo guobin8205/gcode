@@ -1,6 +1,6 @@
-import React from "react";
-import { GitBranch, Inbox, Sparkles } from "lucide-react";
-import type { TokenUsage } from "../types";
+import React, { useEffect, useRef, useState } from "react";
+import { Gauge, GitBranch, Inbox, RefreshCw, Sparkles } from "lucide-react";
+import type { QuotaItemDto, TokenUsage } from "../types";
 
 interface StatusBarProps {
   connected: boolean;
@@ -9,10 +9,14 @@ interface StatusBarProps {
   changedCount: number;
   contextWindow: number;
   lastUsage: TokenUsage;
+  currentProfile: string | null;
+  quotas: QuotaItemDto[];
+  quotasLoading: boolean;
   uiScale: number;
   isRunning: boolean;
   inboxCount: number;
   reflectDueCount: number;
+  onRefreshQuotas: (force?: boolean) => void;
   onToggleChanges: () => void;
   onCompact: () => void;
   onReviewInbox: () => void;
@@ -25,7 +29,19 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
-/** 底部全局状态栏（26px）：承接连接状态、分支/变更数、上下文窗口用量 (200k) 与缩放比例。 */
+function levelTextClass(level: string): string {
+  if (level === "danger") return "text-red-400";
+  if (level === "warn") return "text-amber-300";
+  return "text-emerald-400";
+}
+
+function levelBarClass(level: string): string {
+  if (level === "danger") return "bg-red-400";
+  if (level === "warn") return "bg-amber-400";
+  return "bg-emerald-400";
+}
+
+/** 底部全局状态栏：连接状态、Git 分支/变更、模型余量/余额弹层、上下文窗口用量与缩放比例。 */
 export const StatusBar: React.FC<StatusBarProps> = ({
   connected,
   workspace,
@@ -33,16 +49,41 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   changedCount,
   contextWindow,
   lastUsage,
+  currentProfile,
+  quotas,
+  quotasLoading,
   uiScale,
   isRunning,
   inboxCount,
   reflectDueCount,
+  onRefreshQuotas,
   onToggleChanges,
   onCompact,
   onReviewInbox,
   onRunReflect,
   onOpenAppearance,
 }) => {
+  const [quotaOpen, setQuotaOpen] = useState(false);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!quotaOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setQuotaOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setQuotaOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [quotaOpen]);
+
   const ctxPct = Math.min(
     100,
     Math.round(((lastUsage.prompt_tokens || 0) * 100) / Math.max(1, contextWindow))
@@ -52,8 +93,12 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       ? Math.round((lastUsage.cache_hit_tokens * 100) / lastUsage.prompt_tokens)
       : 0;
 
+  const activeQuota =
+    (currentProfile && quotas.find((q) => q.profile === currentProfile)) || null;
+  const displayQuota = activeQuota || quotas[0] || null;
+
   return (
-    <footer className="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 text-base text-[var(--text-muted)] select-none">
+    <footer className="relative flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 text-base text-[var(--text-muted)] select-none">
       {/* 左侧：连接状态 + Git 分支与变更数 + 路径 */}
       <div className="flex items-center gap-3 min-w-0">
         <span className="flex items-center gap-1.5 shrink-0">
@@ -84,7 +129,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         </span>
       </div>
 
-      {/* 右侧：待审记忆/复盘提醒徽标 + 上下文 200k 用量条 + 缩放比例 */}
+      {/* 右侧：待审记忆/复盘 + 模型额度/余额 + 上下文 200k 用量条 + 缩放比例 */}
       <div className="flex shrink-0 items-center gap-3 tabular-nums">
         {inboxCount > 0 && (
           <button
@@ -108,6 +153,141 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             <span>建议复盘 · {reflectDueCount}</span>
           </button>
         )}
+
+        {/* 模型余量 / 余额按钮 + 多模型详情弹层 */}
+        <div ref={popoverRef} className="relative">
+          <button
+            onClick={() => {
+              const next = !quotaOpen;
+              setQuotaOpen(next);
+              if (next) onRefreshQuotas(false);
+            }}
+            title={
+              activeQuota
+                ? `${activeQuota.detail}（点击查看全部模型余量/余额）`
+                : displayQuota
+                  ? `点击查看全部模型余量与余额（共 ${quotas.length} 个已接入）`
+                  : "点击查询各模型余量与余额"
+            }
+            className={`flex items-center gap-1.5 rounded px-1.5 py-0.5 text-sm transition hover:bg-[var(--bg-hover)] ${
+              activeQuota
+                ? levelTextClass(activeQuota.level)
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Gauge className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              {activeQuota
+                ? activeQuota.label
+                : displayQuota
+                  ? `${displayQuota.profile} ${displayQuota.label}`
+                  : "用量"}
+            </span>
+          </button>
+
+          {quotaOpen && (
+            <div className="absolute right-0 bottom-10 z-50 w-80 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3 shadow-2xl">
+              <div className="mb-2.5 flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  模型余量与余额
+                </span>
+                <button
+                  onClick={() => onRefreshQuotas(true)}
+                  disabled={quotasLoading}
+                  title="强制刷新（跳过 2 分钟缓存）"
+                  className="flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${quotasLoading ? "animate-spin" : ""}`}
+                  />
+                  <span>刷新</span>
+                </button>
+              </div>
+
+              {quotas.length === 0 ? (
+                <div className="py-4 text-center text-xs text-[var(--text-muted)]">
+                  {quotasLoading
+                    ? "正在查询各模型额度与余额…"
+                    : "暂无可查询的额度信息（支持 智谱/Z.ai、DeepSeek、Kimi）"}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {quotas.map((item) => {
+                    const isCur = item.profile === currentProfile;
+                    return (
+                      <div
+                        key={item.profile}
+                        className={`rounded-lg border p-2.5 ${
+                          isCur
+                            ? "border-[var(--border-strong)] bg-[var(--bg-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-primary)]/60"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                            <span>{item.profile}</span>
+                            {isCur && (
+                              <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                                当前
+                              </span>
+                            )}
+                          </span>
+                          {item.balance != null && (
+                            <span
+                              className={`font-mono text-xs font-semibold ${levelTextClass(
+                                item.level
+                              )}`}
+                            >
+                              {item.label}
+                            </span>
+                          )}
+                        </div>
+
+                        {item.limits && item.limits.length > 0 && (
+                          <div className="mt-2 space-y-1.5">
+                            {item.limits.map((lim) => (
+                              <div key={lim.label} className="space-y-1">
+                                <div className="flex items-center justify-between text-[11px]">
+                                  <span className="text-[var(--text-secondary)]">
+                                    {lim.label} 窗口
+                                  </span>
+                                  <span className="flex items-center gap-1.5">
+                                    <span
+                                      className={`font-mono font-medium ${levelTextClass(
+                                        lim.level
+                                      )}`}
+                                    >
+                                      {lim.percentage}%
+                                    </span>
+                                    {lim.reset_text && (
+                                      <span className="text-[10px] text-[var(--text-muted)]">
+                                        {lim.reset_text}
+                                      </span>
+                                    )}
+                                  </span>
+                                </div>
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
+                                  <div
+                                    className={`h-full transition-all ${levelBarClass(
+                                      lim.level
+                                    )}`}
+                                    style={{
+                                      width: `${Math.min(100, Math.max(2, lim.percentage))}%`,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         <button
           onClick={onCompact}

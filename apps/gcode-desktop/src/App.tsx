@@ -15,6 +15,7 @@ import {
   fetchAutomations,
   fetchGitChanges,
   fetchMemoryInbox,
+  fetchQuotas,
   forkTurn,
   type GitChangesResp,
   type MemoryInboxItemDto,
@@ -57,6 +58,7 @@ import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import type {
   AppStateSnapshot,
   AutomationTaskDto,
+  QuotaItemDto,
   ServerNotification,
   UiPreferences,
 } from "./types";
@@ -126,6 +128,8 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [automations, setAutomations] = useState<AutomationTaskDto[]>([]);
+  const [quotas, setQuotas] = useState<QuotaItemDto[]>([]);
+  const [quotasLoading, setQuotasLoading] = useState(false);
   const [prefs, setPrefs] = useState<UiPreferences>(loadPrefs);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -270,6 +274,18 @@ export default function App() {
     }
   }, []);
 
+  const refreshQuotas = useCallback(async (force = false) => {
+    setQuotasLoading(true);
+    try {
+      const items = await fetchQuotas(force);
+      setQuotas(items);
+    } catch {
+      // ignore
+    } finally {
+      setQuotasLoading(false);
+    }
+  }, []);
+
   const refreshState = useCallback(async () => {
     try {
       const snap = await fetchAppState();
@@ -295,6 +311,10 @@ export default function App() {
   useEffect(() => {
     void refreshState();
     void refreshAutomations();
+    void refreshQuotas(false);
+    const quotaTimer = window.setInterval(() => {
+      void refreshQuotas(false);
+    }, 120_000);
     const disconnect = connectEventSocket(
       (notif: ServerNotification) => {
         if (notif.type === "automations_updated") {
@@ -379,6 +399,7 @@ export default function App() {
           case "model_switched":
             setState((prev) => (prev ? { ...prev, model_id: notif.model_id } : prev));
             void refreshState();
+            void refreshQuotas(false);
             break;
           case "session_rebuilt":
             setStreamingText("");
@@ -403,6 +424,7 @@ export default function App() {
               setActiveTool(null);
               setPendingMessages([]);
               void refreshState();
+              void refreshQuotas(false);
             }
             setState((prev) =>
               prev
@@ -427,11 +449,15 @@ export default function App() {
         if (isConn) {
           void refreshState();
           void refreshAutomations();
+          void refreshQuotas(false);
         }
       }
     );
-    return disconnect;
-  }, [refreshState, refreshAutomations, showToast]);
+    return () => {
+      window.clearInterval(quotaTimer);
+      disconnect();
+    };
+  }, [refreshState, refreshAutomations, refreshQuotas, showToast]);
 
   const currentPreviewKey = state?.current_session_id || "__default__";
   const currentPreviewState = previewBySession[currentPreviewKey] ?? {
@@ -990,10 +1016,14 @@ export default function App() {
         changedCount={gitChanges?.files.length || 0}
         contextWindow={state.context_window}
         lastUsage={state.last_usage}
+        currentProfile={state.current_profile}
+        quotas={quotas}
+        quotasLoading={quotasLoading}
         uiScale={prefs.uiScale}
         isRunning={state.is_running}
         inboxCount={state.inbox_count || 0}
         reflectDueCount={state.reflect_due_count || 0}
+        onRefreshQuotas={(force) => void refreshQuotas(Boolean(force))}
         onToggleChanges={() => {
           setChangesOpen((v) => {
             const next = !v;

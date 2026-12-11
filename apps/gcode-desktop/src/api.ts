@@ -2,6 +2,7 @@ import type {
   AppStateSnapshot,
   AutomationTaskDto,
   ImageAttachment,
+  QuotaItemDto,
   ServerNotification,
 } from "./types";
 
@@ -97,6 +98,15 @@ export async function fetchAppState(): Promise<AppStateSnapshot> {
   const res = await fetch(`${base}/api/state`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
+}
+
+export async function fetchQuotas(force = false): Promise<QuotaItemDto[]> {
+  const base = await getApiBaseUrl();
+  const url = force ? `${base}/api/quota?force=true` : `${base}/api/quota`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as { items?: QuotaItemDto[] };
+  return data.items || [];
 }
 
 export function getCachedApiBaseUrl(): string {
