@@ -1085,10 +1085,19 @@ export const MessageList: React.FC<MessageListProps> = ({
                         href={href}
                         target="_blank"
                         rel="noreferrer"
+                        title={href ? `在右侧预览网页（Ctrl+点击用系统浏览器打开）：${href}` : undefined}
                         onClick={(e) => {
                           if (href && /^https?:\/\//i.test(href)) {
                             e.preventDefault();
-                            void openExternalUrl(href);
+                            if (e.ctrlKey || e.metaKey) {
+                              void openExternalUrl(href);
+                            } else {
+                              onOpenMediaPreview({
+                                kind: "web",
+                                src: href,
+                                label: String(children || href),
+                              });
+                            }
                           }
                         }}
                         className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"

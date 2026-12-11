@@ -271,6 +271,24 @@ export const revealInExplorer = (path: string, select_file = false) =>
 export const openExternalUrl = (url: string) =>
   postJson("/api/open_url", { url });
 
+export interface WebPreviewDto {
+  url: string;
+  title: string;
+  markdown: string;
+  truncated: boolean;
+}
+
+export async function fetchWebPreview(url: string): Promise<WebPreviewDto> {
+  const base = await getApiBaseUrl();
+  const params = new URLSearchParams({ url });
+  const res = await fetch(`${base}/api/web_preview?${params.toString()}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data as WebPreviewDto;
+}
+
 export interface GitChangeItem {
   status: string;
   path: string;

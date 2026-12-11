@@ -1,5 +1,6 @@
 pub use gcode_tools::automation as automations;
 pub mod quota;
+pub mod web_preview;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -1010,6 +1011,7 @@ pub async fn start_server(
         .route("/api/automations/run", post(post_run_automation))
         .route("/api/reveal", post(post_reveal_path))
         .route("/api/open_url", post(post_open_url))
+        .route("/api/web_preview", get(get_web_preview))
         .route("/api/media", get(get_media))
         .route("/api/file", get(get_file_preview))
         .route(
@@ -2353,6 +2355,21 @@ async fn post_open_url(Json(req): Json<OpenUrlReq>) -> impl IntoResponse {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct WebPreviewQuery {
+    url: String,
+}
+
+async fn get_web_preview(Query(q): Query<WebPreviewQuery>) -> impl IntoResponse {
+    match web_preview::fetch_web_preview(&q.url).await {
+        Ok(dto) => (StatusCode::OK, Json(serde_json::to_value(dto).unwrap_or_default())),
+        Err(msg) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": msg })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]

@@ -989,6 +989,7 @@ export default function App() {
           width={mediaPreviewWidth}
           onSelectTab={selectPreviewTab}
           onCloseTab={closePreviewTab}
+          onOpenTab={openPreviewTab}
           onUpdateTab={updatePreviewTab}
           onResizeWidth={setMediaPreviewWidth}
           onRevealPath={(p) => {

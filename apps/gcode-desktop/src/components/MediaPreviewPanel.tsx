@@ -17,13 +17,22 @@ import {
   Code,
   Eye,
   Radio,
+  Globe,
+  ExternalLink,
+  RefreshCw,
 } from "lucide-react";
-import { fetchFilePreview, openExternalUrl, type FilePreviewDto } from "../api";
+import {
+  fetchFilePreview,
+  fetchWebPreview,
+  openExternalUrl,
+  type FilePreviewDto,
+  type WebPreviewDto,
+} from "../api";
 import { LivePreviewView } from "./LivePreviewView";
 
 export interface MediaPreviewItem {
-  kind: "image" | "video" | "markdown" | "code" | "live";
-  /** image/video 时为 `/api/media` URL；markdown/code 时为原始文件路径；live 时为本地 MJPEG URL */
+  kind: "image" | "video" | "markdown" | "code" | "live" | "web";
+  /** image/video 时为 `/api/media` URL；markdown/code 时为原始文件路径；live 时为本地 MJPEG URL；web 时为 http/https 链接 */
   src: string;
   label: string;
   workspace?: string;
@@ -42,6 +51,7 @@ interface MediaPreviewPanelProps {
   width: number;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
+  onOpenTab?: (item: MediaPreviewItem) => void;
   onUpdateTab?: (id: string, patch: Partial<MediaPreviewItem>) => void;
   onResizeWidth: (next: number) => void;
   onRevealPath?: (path: string) => void;
@@ -53,12 +63,21 @@ function tabShortName(tab: MediaPreviewTab): string {
     const m = tab.src.match(/:(\d+)/);
     return m ? `Live :${m[1]}` : "Live";
   }
+  if (tab.kind === "web") {
+    if (tab.label && tab.label !== tab.src) return tab.label;
+    try {
+      return new URL(tab.src).hostname.replace(/^www\./, "");
+    } catch {
+      return tab.src;
+    }
+  }
   const clean = (tab.label || tab.src).split("#")[0];
   return clean.split(/[\\/]/).pop() || clean;
 }
 
 function renderKindIcon(kind: MediaPreviewItem["kind"], sizeClass = "h-3.5 w-3.5") {
   if (kind === "live") return <Radio className={`${sizeClass} shrink-0 text-emerald-400`} />;
+  if (kind === "web") return <Globe className={`${sizeClass} shrink-0 text-sky-400`} />;
   if (kind === "video") return <Film className={`${sizeClass} shrink-0 text-[var(--text-muted)]`} />;
   if (kind === "image") return <ImageIcon className={`${sizeClass} shrink-0 text-[var(--text-muted)]`} />;
   if (kind === "markdown") return <FileText className={`${sizeClass} shrink-0 text-[var(--text-muted)]`} />;
@@ -71,6 +90,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
   width,
   onSelectTab,
   onCloseTab,
+  onOpenTab,
   onUpdateTab,
   onResizeWidth,
   onRevealPath,
@@ -84,15 +104,51 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
   const [fileData, setFileData] = useState<FilePreviewDto | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [webData, setWebData] = useState<WebPreviewDto | null>(null);
+  const [webLoading, setWebLoading] = useState(false);
+  const [webError, setWebError] = useState<string | null>(null);
+  const [webReloadTick, setWebReloadTick] = useState(0);
   const [mdRawMode, setMdRawMode] = useState(false);
   const targetLineRef = useRef<HTMLDivElement | null>(null);
 
   const isTextKind = item.kind === "markdown" || item.kind === "code";
+  const isWebKind = item.kind === "web";
 
-  // 切换不同媒体或文件时重置状态并加载文本内容
+  // 切换不同媒体或文件时重置状态并加载文本/网页内容
   useEffect(() => {
     setZoom(1);
     setMdRawMode(Boolean(item.startLine));
+    if (isWebKind) {
+      setFileData(null);
+      setFileError(null);
+      setFileLoading(false);
+      let cancelled = false;
+      setWebLoading(true);
+      setWebError(null);
+      void fetchWebPreview(item.src)
+        .then((res) => {
+          if (!cancelled) {
+            setWebData(res);
+            setWebLoading(false);
+            if (res.title && item.label === item.src) {
+              onUpdateTab?.(item.id, { label: res.title });
+            }
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setWebData(null);
+            setWebError(err instanceof Error ? err.message : String(err));
+            setWebLoading(false);
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+    setWebData(null);
+    setWebError(null);
+    setWebLoading(false);
     if (!isTextKind) {
       setFileData(null);
       setFileError(null);
@@ -119,7 +175,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [item.kind, item.src, item.workspace, item.startLine, isTextKind]);
+  }, [item.id, item.kind, item.src, item.workspace, item.startLine, isTextKind, isWebKind, webReloadTick]);
 
   // 定位并滚动到指定起始行（如 #L120-L145）
   useEffect(() => {
@@ -314,6 +370,28 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
             </>
           )}
 
+          {isWebKind && (
+            <>
+              <button
+                type="button"
+                onClick={() => setWebReloadTick((n) => n + 1)}
+                title="重新抓取网页"
+                className="rounded p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${webLoading ? "animate-spin" : ""}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(item.src)}
+                title="在系统默认浏览器中打开"
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>浏览器</span>
+              </button>
+            </>
+          )}
+
           {isLocalPath && onRevealPath && (
             <button
               type="button"
@@ -359,7 +437,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
         className={`flex flex-1 min-h-0 overflow-auto bg-[var(--code-bg)] ${
           item.kind === "live" || item.kind === "video"
             ? "flex-col overflow-hidden bg-black"
-            : isTextKind
+            : isTextKind || isWebKind
               ? "flex-col"
               : "items-center justify-center p-4"
         }`}
@@ -373,6 +451,81 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
               onUpdateTab?.(item.id, { src: nextUrl, label: nextUrl || "Live 实时预览" })
             }
           />
+        ) : item.kind === "web" ? (
+          webLoading ? (
+            <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>正在提取网页阅读版…</span>
+            </div>
+          ) : webError ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+              <Globe className="h-8 w-8 text-[var(--text-muted)]" />
+              <div className="max-w-md text-xs leading-relaxed text-amber-300 select-text">
+                {webError}
+              </div>
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(item.src)}
+                className="flex items-center gap-1.5 rounded-lg bg-[var(--text-primary)] px-3.5 py-1.5 text-xs font-medium text-[var(--bg-primary)] transition hover:opacity-90"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>在系统浏览器打开</span>
+              </button>
+            </div>
+          ) : webData ? (
+            <div className="markdown-body p-5 select-text">
+              <div className="mb-4 border-b border-[var(--border-subtle)] pb-3">
+                <h1 className="!mt-0 !mb-1 text-lg font-semibold text-[var(--text-primary)]">
+                  {webData.title}
+                </h1>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                  <span className="truncate font-mono">{webData.url}</span>
+                  <button
+                    type="button"
+                    onClick={() => void openExternalUrl(webData.url)}
+                    className="shrink-0 text-sky-400 hover:underline"
+                  >
+                    原网页 ↗
+                  </button>
+                </div>
+              </div>
+              {webData.truncated && (
+                <div className="mb-3 rounded border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-300">
+                  页面较长，已截断显示前 12 万字。
+                </div>
+              )}
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={{
+                  a({ href, children, ...props }) {
+                    return (
+                      <a
+                        href={href}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(e) => {
+                          if (href && /^https?:\/\//i.test(href)) {
+                            e.preventDefault();
+                            if (e.ctrlKey || e.metaKey || !onOpenTab) {
+                              void openExternalUrl(href);
+                            } else {
+                              onOpenTab({ kind: "web", src: href, label: String(children || href) });
+                            }
+                          }
+                        }}
+                        className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
+                        {...props}
+                      >
+                        {children}
+                      </a>
+                    );
+                  },
+                }}
+              >
+                {webData.markdown}
+              </ReactMarkdown>
+            </div>
+          ) : null
         ) : item.kind === "video" ? (
           <video
             key={item.src}
@@ -425,7 +578,15 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
                           onClick={(e) => {
                             if (href && /^https?:\/\//i.test(href)) {
                               e.preventDefault();
-                              void openExternalUrl(href);
+                              if (e.ctrlKey || e.metaKey || !onOpenTab) {
+                                void openExternalUrl(href);
+                              } else {
+                                onOpenTab({
+                                  kind: "web",
+                                  src: href,
+                                  label: String(children || href),
+                                });
+                              }
                             }
                           }}
                           className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-300"
