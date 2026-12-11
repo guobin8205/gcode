@@ -22,6 +22,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import {
+  extractEmbeddedWebReader,
   fetchFilePreview,
   fetchWebPreview,
   hideEmbeddedWeb,
@@ -204,7 +205,17 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
       let cancelled = false;
       setWebLoading(true);
       setWebError(null);
-      void fetchWebPreview(item.src)
+      const loadReader = async () => {
+        if (isTauriEnv()) {
+          try {
+            return await extractEmbeddedWebReader(item.id);
+          } catch {
+            // 若该标签尚未初始化 WebView2，回退到后端抓取
+          }
+        }
+        return fetchWebPreview(item.src);
+      };
+      void loadReader()
         .then((res) => {
           if (!cancelled) {
             setWebData(res);
@@ -635,6 +646,27 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
                 components={{
+                  img({ src, alt }) {
+                    if (!src) return null;
+                    if (/\.(mp4|webm|mov)(\?.*)?$/i.test(src) || alt === "video") {
+                      return (
+                        <video
+                          src={src}
+                          controls
+                          playsInline
+                          className="my-3 max-h-96 w-full rounded-lg border border-[var(--border-subtle)] bg-black"
+                        />
+                      );
+                    }
+                    return (
+                      <img
+                        src={src}
+                        alt={alt || ""}
+                        loading="lazy"
+                        className="my-3 max-w-full rounded-lg border border-[var(--border-subtle)] object-contain"
+                      />
+                    );
+                  },
                   a({ href, children, ...props }) {
                     return (
                       <a

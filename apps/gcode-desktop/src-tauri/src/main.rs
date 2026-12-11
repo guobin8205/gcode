@@ -175,6 +175,96 @@ async fn close_all_embedded_web(
     Ok(())
 }
 
+/// 直接从已打开的 WebView2 页面 DOM 提取标题与正文并转为阅读版 Markdown（无视 403 / 反爬 / CSP）。
+#[tauri::command]
+async fn extract_embedded_web_reader(
+    app: tauri::AppHandle,
+    tab_id: String,
+) -> Result<gcode_server::web_preview::WebPreviewDto, String> {
+    #[cfg(windows)]
+    {
+        use webview2_com::ExecuteScriptCompletedHandler;
+        use windows::core::HSTRING;
+
+        let label = web_label(&tab_id);
+        let wv = app
+            .get_webview(&label)
+            .ok_or_else(|| "内嵌网页尚未加载".to_string())?;
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let tx = std::sync::Arc::new(Mutex::new(Some(tx)));
+        let js = r#"(() => {
+            const root = document.querySelector('article') || document.querySelector('main') || document.body;
+            return {
+                url: location.href,
+                title: document.title || '',
+                html: root ? root.innerHTML : ''
+            };
+        })()"#;
+
+        let tx_clone = tx.clone();
+        wv.with_webview(move |platform_wv| {
+            let send_err = |msg: String| {
+                if let Some(sender) = tx_clone.lock().unwrap().take() {
+                    let _ = sender.send(Err(msg));
+                }
+            };
+            unsafe {
+                let core = match platform_wv.controller().CoreWebView2() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        send_err(format!("获取 CoreWebView2 失败: {e}"));
+                        return;
+                    }
+                };
+                let tx_cb = tx_clone.clone();
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
+                    if let Some(sender) = tx_cb.lock().unwrap().take() {
+                        match hr {
+                            Ok(()) => {
+                                let _ = sender.send(Ok(result));
+                            }
+                            Err(e) => {
+                                let _ = sender.send(Err(format!("ExecuteScript 失败: {e}")));
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+                let script = HSTRING::from(js);
+                if let Err(e) = core.ExecuteScript(&script, &handler) {
+                    send_err(format!("调用 ExecuteScript 失败: {e}"));
+                }
+            }
+        })
+        .map_err(|e| format!("访问 WebView2 失败: {e}"))?;
+
+        let raw_json = tokio::time::timeout(std::time::Duration::from_secs(6), rx)
+            .await
+            .map_err(|_| "提取网页 DOM 超时".to_string())?
+            .map_err(|_| "提取通道异常关闭".to_string())??;
+
+        #[derive(serde::Deserialize)]
+        struct DomExtract {
+            url: String,
+            title: String,
+            html: String,
+        }
+        let extracted: DomExtract = serde_json::from_str(&raw_json)
+            .map_err(|e| format!("解析 DOM 提取结果失败: {e}"))?;
+        gcode_server::web_preview::build_web_preview_from_html(
+            &extracted.url,
+            Some(&extracted.title),
+            &extracted.html,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, tab_id);
+        Err("当前平台暂不支持从内嵌 WebView 提取 DOM".to_string())
+    }
+}
+
 fn resolve_startup_workspace() -> PathBuf {
     if let Some(arg) = std::env::args().nth(1) {
         let p = PathBuf::from(arg);
@@ -255,7 +345,8 @@ fn main() {
             reload_embedded_web,
             hide_embedded_web,
             close_embedded_web,
-            close_all_embedded_web
+            close_all_embedded_web,
+            extract_embedded_web_reader
         ])
         .run(tauri::generate_context!())
         .expect("error while running gcode desktop application");

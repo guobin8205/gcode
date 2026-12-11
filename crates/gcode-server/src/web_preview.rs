@@ -58,7 +58,7 @@ pub async fn fetch_web_preview(raw_url: &str) -> Result<WebPreviewDto, String> {
         .await
         .map_err(|e| format!("读取网页内容失败: {e}"))?;
 
-    let (title, mut md) = if content_type.contains("text/plain")
+    let (title, md) = if content_type.contains("text/plain")
         || content_type.contains("text/markdown")
         || content_type.contains("application/json")
     {
@@ -70,14 +70,32 @@ pub async fn fetch_web_preview(raw_url: &str) -> Result<WebPreviewDto, String> {
         };
         (fallback_title, content)
     } else {
-        let title = extract_title(&body).unwrap_or_else(|| url_host_or_path(&final_url));
-        let md = html_to_markdown(&body, &final_url);
-        (title, md)
+        return build_web_preview_from_html(&final_url, None, &body);
     };
 
+    finalize_web_preview(&final_url, title, md)
+}
+
+/// 直接从浏览器（如内嵌 WebView2）已渲染好的 DOM HTML 生成阅读版 Markdown，绕过 403 / 反爬 / JS 渲染限制。
+pub fn build_web_preview_from_html(
+    url: &str,
+    title_override: Option<&str>,
+    html: &str,
+) -> Result<WebPreviewDto, String> {
+    let title = title_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_title(html))
+        .unwrap_or_else(|| url_host_or_path(url));
+    let md = html_to_markdown(html, url);
+    finalize_web_preview(url, title, md)
+}
+
+fn finalize_web_preview(url: &str, title: String, mut md: String) -> Result<WebPreviewDto, String> {
     if md.trim().is_empty() {
         return Err(
-            "该页面正文由前端脚本动态渲染，无法直接提取静态阅读版，请点击右上角在系统浏览器中打开。"
+            "当前页面未提取到可读正文内容，请等待网页加载完成后重试，或切回网页版查看。"
                 .to_string(),
         );
     }
@@ -88,7 +106,7 @@ pub async fn fetch_web_preview(raw_url: &str) -> Result<WebPreviewDto, String> {
     }
 
     Ok(WebPreviewDto {
-        url: final_url,
+        url: url.to_string(),
         title,
         markdown: md,
         truncated,
@@ -162,13 +180,68 @@ fn html_to_markdown(html: &str, base_url: &str) -> String {
         }
     }
 
-    // 超链接 <a href="...">text</a>
+    // 视频 <video> / <source> 保留为视频 Markdown 标记
     let base = reqwest::Url::parse(base_url).ok();
+    if let Ok(re_vid) = Regex::new(r#"(?is)<video\b[^>]*>(.*?)</video>"#) {
+        let re_src = Regex::new(r#"(?is)\bsrc\s*=\s*["']([^"']+)["']"#).ok();
+        s = re_vid
+            .replace_all(&s, |caps: &regex::Captures| {
+                let full = &caps[0];
+                if let Some(ref rs) = re_src
+                    && let Some(m) = rs.captures(full)
+                {
+                    let resolved = resolve_url(base.as_ref(), decode_entities(m[1].trim()).trim());
+                    if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                        return format!("\n\n![video]({resolved})\n\n");
+                    }
+                }
+                String::new()
+            })
+            .to_string();
+    }
+
+    // 图片 <img src="..." / data-src="..."> 保留为标准 Markdown 图片（跳过 base64 占位图）
+    if let Ok(re_img) = Regex::new(r#"(?is)<img\b[^>]*>"#) {
+        let re_src =
+            Regex::new(r#"(?is)\b(?:data-src|data-original|src)\s*=\s*["']([^"']+)["']"#).ok();
+        let re_alt = Regex::new(r#"(?is)\balt\s*=\s*["']([^"']*)["']"#).ok();
+        s = re_img
+            .replace_all(&s, |caps: &regex::Captures| {
+                let tag = &caps[0];
+                let Some(ref rs) = re_src else {
+                    return String::new();
+                };
+                let Some(m) = rs.captures(tag) else {
+                    return String::new();
+                };
+                let raw_src = decode_entities(m[1].trim());
+                if raw_src.is_empty() || raw_src.starts_with("data:") {
+                    return String::new();
+                }
+                let resolved = resolve_url(base.as_ref(), &raw_src);
+                if !(resolved.starts_with("http://") || resolved.starts_with("https://")) {
+                    return String::new();
+                }
+                let alt = re_alt
+                    .as_ref()
+                    .and_then(|ra| ra.captures(tag))
+                    .map(|c| collapse_inline(&decode_entities(&c[1])))
+                    .unwrap_or_default();
+                format!("\n\n![{alt}]({resolved})\n\n")
+            })
+            .to_string();
+    }
+
+    // 超链接 <a href="...">text</a>（若内部已转为图片则直接保留图片）
     if let Ok(re_a) = Regex::new(r#"(?is)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#) {
         s = re_a
             .replace_all(&s, |caps: &regex::Captures| {
+                let inner_raw = &caps[2];
+                if inner_raw.contains("![") {
+                    return inner_raw.to_string();
+                }
                 let raw_href = decode_entities(caps[1].trim());
-                let txt = collapse_inline(&decode_entities(&strip_tags(&caps[2])));
+                let txt = collapse_inline(&decode_entities(&strip_tags(inner_raw)));
                 if txt.is_empty() {
                     return String::new();
                 }

@@ -95,6 +95,23 @@ const ALL_THEME_CLASSES = [
 ];
 
 const PREFS_STORAGE_KEY = "gcode_desktop_prefs_v2";
+const PREVIEW_WIDTH_STORAGE_KEY = "gcode_preview_width_v1";
+
+function loadPreviewWidth(): number {
+  try {
+    const raw = localStorage.getItem(PREVIEW_WIDTH_STORAGE_KEY);
+    if (raw) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 320 && n <= 2400) return Math.round(n);
+    }
+  } catch {
+    // ignore
+  }
+  if (typeof window !== "undefined") {
+    return Math.max(560, Math.min(760, Math.round(window.innerWidth * 0.48)));
+  }
+  return 640;
+}
 
 function loadPrefs(): UiPreferences {
   try {
@@ -119,7 +136,17 @@ export default function App() {
   const [previewBySession, setPreviewBySession] = useState<
     Record<string, { tabs: MediaPreviewTab[]; activeId: string | null }>
   >({});
-  const [mediaPreviewWidth, setMediaPreviewWidth] = useState(460);
+  const [mediaPreviewWidth, setMediaPreviewWidth] = useState<number>(loadPreviewWidth);
+
+  const handleResizePreviewWidth = useCallback((next: number) => {
+    const rounded = Math.round(next);
+    setMediaPreviewWidth(rounded);
+    try {
+      localStorage.setItem(PREVIEW_WIDTH_STORAGE_KEY, String(rounded));
+    } catch {
+      // ignore
+    }
+  }, []);
   const [inboxOpen, setInboxOpen] = useState(false);
   const [inboxItems, setInboxItems] = useState<MemoryInboxItemDto[]>([]);
   const [inboxLoading, setInboxLoading] = useState(false);
@@ -997,7 +1024,7 @@ export default function App() {
           onCloseTab={closePreviewTab}
           onOpenTab={openPreviewTab}
           onUpdateTab={updatePreviewTab}
-          onResizeWidth={setMediaPreviewWidth}
+          onResizeWidth={handleResizePreviewWidth}
           onRevealPath={(p) => {
             void revealInExplorer(p, true);
           }}

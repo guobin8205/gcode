@@ -349,6 +349,13 @@ export async function closeAllEmbeddedWeb(): Promise<void> {
   }
 }
 
+export async function extractEmbeddedWebReader(
+  tabId: string
+): Promise<WebPreviewDto> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<WebPreviewDto>("extract_embedded_web_reader", { tabId });
+}
+
 export interface WebPreviewDto {
   url: string;
   title: string;

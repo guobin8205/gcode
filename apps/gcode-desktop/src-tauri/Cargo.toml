@@ -17,6 +17,10 @@ tauri = { version = "2", features = ["unstable"] }
 tauri-plugin-dialog = "2"
 tokio = { version = "1", features = ["full"] }
 
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation"] }
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
