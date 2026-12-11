@@ -123,10 +123,6 @@ export const TitleMenuBar: React.FC<TitleMenuBarProps> = ({
     <div
       ref={barRef}
       data-tauri-drag-region
-      onDoubleClick={(e) => {
-        if ((e.target as HTMLElement).closest("button")) return;
-        void windowToggleMaximize();
-      }}
       className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] pl-2.5 pr-0 text-base select-none"
     >
       {/* 左侧：自适应主题 Logo + 全局菜单项 */}
