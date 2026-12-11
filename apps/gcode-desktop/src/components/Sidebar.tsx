@@ -71,17 +71,20 @@ interface ContextMenuState {
   pinned: boolean;
 }
 
-function formatRelativeTime(ms: number): string {
+function formatRelativeTime(ms: number, nowMs: number): string {
   if (!ms) return "";
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
   if (diffSec < 60) return "刚刚";
   const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m`;
+  if (mins < 60) return `${mins}分钟前`;
   const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h`;
+  if (hours < 24) return `${hours}小时前`;
   const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d`;
-  return new Date(ms).toLocaleDateString();
+  if (days < 30) return `${days}天前`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}个月前`;
+  const years = Math.floor(days / 365);
+  return `${years}年前`;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -121,7 +124,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const menuRef = useRef<HTMLDivElement | null>(null);
+
+  // 每分钟刷新一次相对时间显示（如“刚刚”→“1分钟前”）
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     setCollapsedProjects((prev) =>
@@ -460,8 +470,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               )}
                               <span className="truncate text-[15px]">{displayTitle}</span>
                             </span>
-                            <span className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums">
-                              {s.turns}
+                            <span
+                              title={
+                                s.updated_at_ms
+                                  ? `${new Date(s.updated_at_ms).toLocaleString()} · ${s.turns} 轮`
+                                  : `${s.turns} 轮`
+                              }
+                              className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums"
+                            >
+                              {s.updated_at_ms
+                                ? formatRelativeTime(s.updated_at_ms, nowMs)
+                                : `${s.turns} 轮`}
                             </span>
                           </button>
                         );
@@ -551,8 +570,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {displayTitle}
                     </span>
                   </span>
-                  <span className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums">
-                    {formatRelativeTime(item.updated_at_ms)}
+                  <span
+                    title={
+                      item.updated_at_ms
+                        ? new Date(item.updated_at_ms).toLocaleString()
+                        : undefined
+                    }
+                    className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums"
+                  >
+                    {formatRelativeTime(item.updated_at_ms, nowMs)}
                   </span>
                 </div>
                 <div className="mt-0.5 flex items-center justify-between text-xs text-[var(--text-muted)]">
