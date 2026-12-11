@@ -257,7 +257,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                                         lim.level
                                       )}`}
                                     >
-                                      {lim.percentage}%
+                                      剩余 {lim.percentage}%
                                     </span>
                                     {lim.reset_text && (
                                       <span className="text-[10px] text-[var(--text-muted)]">

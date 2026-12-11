@@ -232,18 +232,20 @@ async fn fetch_zhipu_quota(
     let mut limits = Vec::new();
     let mut parts = Vec::new();
     let mut detail_parts = Vec::new();
-    let mut max_pct: u32 = 0;
+    let mut min_remain: u32 = 100;
 
     for lim in limits_arr {
         if lim.get("type").and_then(|t| t.as_str()) != Some("TOKENS_LIMIT") {
             continue;
         }
-        let pct = lim
+        let used_pct = lim
             .get("percentage")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0)
-            .round() as u32;
-        max_pct = max_pct.max(pct);
+            .round()
+            .clamp(0.0, 100.0) as u32;
+        let remain_pct = 100u32.saturating_sub(used_pct);
+        min_remain = min_remain.min(remain_pct);
         let unit = lim.get("unit").and_then(|u| u.as_u64()).unwrap_or(0);
         let label = match unit {
             3 => "5h".to_string(),
@@ -252,22 +254,22 @@ async fn fetch_zhipu_quota(
         };
         let next_reset_ms = lim.get("nextResetTime").and_then(|v| v.as_u64());
         let reset_text = next_reset_ms.and_then(|ts| format_reset_countdown(ts, now));
-        let level = if pct < 50 {
+        let level = if remain_pct > 50 {
             "ok"
-        } else if pct < 80 {
+        } else if remain_pct > 20 {
             "warn"
         } else {
             "danger"
         };
-        parts.push(format!("{label} {pct}%"));
+        parts.push(format!("{label} 剩{remain_pct}%"));
         if let Some(rt) = &reset_text {
-            detail_parts.push(format!("{label} 已用 {pct}%（{rt}）"));
+            detail_parts.push(format!("{label} 剩余 {remain_pct}%（{rt}）"));
         } else {
-            detail_parts.push(format!("{label} 已用 {pct}%"));
+            detail_parts.push(format!("{label} 剩余 {remain_pct}%"));
         }
         limits.push(QuotaLimitDto {
             label,
-            percentage: pct,
+            percentage: remain_pct,
             next_reset_ms,
             reset_text,
             level: level.to_string(),
@@ -277,9 +279,9 @@ async fn fetch_zhipu_quota(
     if limits.is_empty() {
         return None;
     }
-    let overall_level = if max_pct < 50 {
+    let overall_level = if min_remain > 50 {
         "ok"
-    } else if max_pct < 80 {
+    } else if min_remain > 20 {
         "warn"
     } else {
         "danger"
