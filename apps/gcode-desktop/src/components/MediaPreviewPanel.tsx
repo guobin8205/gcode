@@ -24,7 +24,12 @@ import {
 import {
   fetchFilePreview,
   fetchWebPreview,
+  hideEmbeddedWeb,
+  isTauriEnv,
   openExternalUrl,
+  reloadEmbeddedWeb,
+  resizeEmbeddedWeb,
+  showEmbeddedWeb,
   type FilePreviewDto,
   type WebPreviewDto,
 } from "../api";
@@ -49,6 +54,7 @@ interface MediaPreviewPanelProps {
   tabs: MediaPreviewTab[];
   activeTabId: string;
   width: number;
+  suspended?: boolean;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onOpenTab?: (item: MediaPreviewItem) => void;
@@ -88,6 +94,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
   tabs,
   activeTabId,
   width,
+  suspended = false,
   onSelectTab,
   onCloseTab,
   onOpenTab,
@@ -108,13 +115,80 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
   const [webLoading, setWebLoading] = useState(false);
   const [webError, setWebError] = useState<string | null>(null);
   const [webReloadTick, setWebReloadTick] = useState(0);
+  const [webMode, setWebMode] = useState<"browser" | "reader">(() =>
+    isTauriEnv() ? "browser" : "reader"
+  );
+  const [embeddedError, setEmbeddedError] = useState<string | null>(null);
   const [mdRawMode, setMdRawMode] = useState(false);
   const targetLineRef = useRef<HTMLDivElement | null>(null);
+  const webHostRef = useRef<HTMLDivElement | null>(null);
 
   const isTextKind = item.kind === "markdown" || item.kind === "code";
   const isWebKind = item.kind === "web";
+  const useEmbeddedBrowser = isWebKind && webMode === "browser" && isTauriEnv();
 
-  // 切换不同媒体或文件时重置状态并加载文本/网页内容
+  // 卸载面板时确保隐藏原生 WebView2 子视图
+  useEffect(() => {
+    return () => {
+      void hideEmbeddedWeb();
+    };
+  }, []);
+
+  // 原生 WebView2 子视图挂载与几何尺寸同步
+  useEffect(() => {
+    if (!useEmbeddedBrowser || suspended) {
+      void hideEmbeddedWeb();
+      return;
+    }
+    const el = webHostRef.current;
+    if (!el) return;
+
+    let cancelled = false;
+    setEmbeddedError(null);
+
+    const readRect = () => {
+      const r = el.getBoundingClientRect();
+      return {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      };
+    };
+
+    const syncShow = () => {
+      if (cancelled) return;
+      const rect = readRect();
+      if (rect.width < 40 || rect.height < 40) return;
+      void showEmbeddedWeb(item.src, rect).catch((err) => {
+        if (!cancelled) {
+          setEmbeddedError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    };
+
+    const syncResize = () => {
+      if (cancelled) return;
+      const rect = readRect();
+      if (rect.width < 40 || rect.height < 40) return;
+      void resizeEmbeddedWeb(rect);
+    };
+
+    const rafId = window.requestAnimationFrame(syncShow);
+    const observer = new ResizeObserver(syncResize);
+    observer.observe(el);
+    window.addEventListener("resize", syncResize);
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      observer.disconnect();
+      window.removeEventListener("resize", syncResize);
+      void hideEmbeddedWeb();
+    };
+  }, [useEmbeddedBrowser, suspended, item.src, width]);
+
+  // 切换不同媒体或文件时重置状态并加载文本/阅读版网页内容
   useEffect(() => {
     setZoom(1);
     setMdRawMode(Boolean(item.startLine));
@@ -122,6 +196,12 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
       setFileData(null);
       setFileError(null);
       setFileLoading(false);
+      if (useEmbeddedBrowser) {
+        setWebData(null);
+        setWebError(null);
+        setWebLoading(false);
+        return;
+      }
       let cancelled = false;
       setWebLoading(true);
       setWebError(null);
@@ -175,7 +255,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [item.id, item.kind, item.src, item.workspace, item.startLine, isTextKind, isWebKind, webReloadTick]);
+  }, [item.id, item.kind, item.src, item.workspace, item.startLine, isTextKind, isWebKind, useEmbeddedBrowser, webReloadTick]);
 
   // 定位并滚动到指定起始行（如 #L120-L145）
   useEffect(() => {
@@ -372,10 +452,42 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
 
           {isWebKind && (
             <>
+              {isTauriEnv() && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setWebMode((m) => (m === "browser" ? "reader" : "browser"))
+                  }
+                  title={
+                    webMode === "browser"
+                      ? "切换为暗色纯净阅读版"
+                      : "切换为内嵌真实 WebView2 网页"
+                  }
+                  className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {webMode === "browser" ? (
+                    <>
+                      <FileText className="h-3.5 w-3.5" />
+                      <span>阅读版</span>
+                    </>
+                  ) : (
+                    <>
+                      <Globe className="h-3.5 w-3.5" />
+                      <span>网页版</span>
+                    </>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setWebReloadTick((n) => n + 1)}
-                title="重新抓取网页"
+                onClick={() => {
+                  if (useEmbeddedBrowser) {
+                    void reloadEmbeddedWeb(item.src);
+                  } else {
+                    setWebReloadTick((n) => n + 1);
+                  }
+                }}
+                title="重新加载网页"
                 className="rounded p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${webLoading ? "animate-spin" : ""}`} />
@@ -452,7 +564,34 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
             }
           />
         ) : item.kind === "web" ? (
-          webLoading ? (
+          useEmbeddedBrowser ? (
+            <div
+              ref={webHostRef}
+              className="flex flex-1 min-h-0 w-full flex-col items-center justify-center bg-[var(--code-bg)]"
+            >
+              {embeddedError ? (
+                <div className="flex flex-col items-center gap-3 p-6 text-center">
+                  <div className="text-xs text-red-400">{embeddedError}</div>
+                  <button
+                    type="button"
+                    onClick={() => setWebMode("reader")}
+                    className="rounded-lg bg-[var(--bg-elevated)] px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    切换为阅读版
+                  </button>
+                </div>
+              ) : suspended ? (
+                <div className="text-xs text-[var(--text-muted)]">
+                  弹窗打开中，内嵌浏览器已暂时隐藏…
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>正在加载内嵌 WebView2 网页…</span>
+                </div>
+              )}
+            </div>
+          ) : webLoading ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
               <Loader2 className="h-4 w-4 animate-spin" />
               <span>正在提取网页阅读版…</span>

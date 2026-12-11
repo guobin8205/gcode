@@ -2,10 +2,15 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
+use tauri::{LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl, webview::WebviewBuilder};
 use tauri_plugin_dialog::DialogExt;
 
+const EMBEDDED_WEB_LABEL: &str = "embedded_web_preview";
+
 struct ServerUrlState(String);
+struct EmbeddedWebState(Mutex<String>);
 
 #[tauri::command]
 fn get_server_url(state: tauri::State<'_, ServerUrlState>) -> String {
@@ -21,6 +26,97 @@ async fn pick_workspace_folder(app: tauri::AppHandle) -> Option<String> {
         let _ = tx.send(path);
     });
     rx.await.ok().flatten()
+}
+
+/// 在主窗口右侧预览区嵌入/导航原生 Edge WebView2 子视图（复用系统内核，无 403 / X-Frame-Options 限制）。
+#[tauri::command]
+fn show_embedded_web(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, EmbeddedWebState>,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("仅支持 http/https 链接".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("无效 URL: {e}"))?;
+    let w = width.max(100.0);
+    let h = height.max(100.0);
+    let bounds = Rect {
+        position: LogicalPosition::new(x.max(0.0), y.max(0.0)).into(),
+        size: LogicalSize::new(w, h).into(),
+    };
+
+    if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
+        let _ = wv.set_bounds(bounds);
+        let mut last = state.0.lock().unwrap();
+        if *last != trimmed {
+            wv.navigate(parsed).map_err(|e| format!("导航失败: {e}"))?;
+            *last = trimmed.to_string();
+        }
+        wv.show().map_err(|e| format!("显示 WebView 失败: {e}"))?;
+        return Ok(());
+    }
+
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| "未找到主窗口".to_string())?;
+    let builder = WebviewBuilder::new(EMBEDDED_WEB_LABEL, WebviewUrl::External(parsed));
+    window
+        .add_child(
+            builder,
+            LogicalPosition::new(x.max(0.0), y.max(0.0)),
+            LogicalSize::new(w, h),
+        )
+        .map_err(|e| format!("创建内嵌浏览器视图失败: {e}"))?;
+    *state.0.lock().unwrap() = trimmed.to_string();
+    Ok(())
+}
+
+#[tauri::command]
+fn resize_embedded_web(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
+        let bounds = Rect {
+            position: LogicalPosition::new(x.max(0.0), y.max(0.0)).into(),
+            size: LogicalSize::new(width.max(100.0), height.max(100.0)).into(),
+        };
+        wv.set_bounds(bounds)
+            .map_err(|e| format!("调整 WebView 尺寸失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reload_embedded_web(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, EmbeddedWebState>,
+    url: String,
+) -> Result<(), String> {
+    let trimmed = url.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| format!("无效 URL: {e}"))?;
+    if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
+        wv.navigate(parsed).map_err(|e| format!("刷新失败: {e}"))?;
+        *state.0.lock().unwrap() = trimmed.to_string();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_embedded_web(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(wv) = app.get_webview(EMBEDDED_WEB_LABEL) {
+        let _ = wv.hide();
+    }
+    Ok(())
 }
 
 fn resolve_startup_workspace() -> PathBuf {
@@ -94,9 +190,14 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ServerUrlState(server_url))
+        .manage(EmbeddedWebState(Mutex::new(String::new())))
         .invoke_handler(tauri::generate_handler![
             get_server_url,
-            pick_workspace_folder
+            pick_workspace_folder,
+            show_embedded_web,
+            resize_embedded_web,
+            reload_embedded_web,
+            hide_embedded_web
         ])
         .run(tauri::generate_context!())
         .expect("error while running gcode desktop application");

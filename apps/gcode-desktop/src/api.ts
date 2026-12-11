@@ -271,6 +271,55 @@ export const revealInExplorer = (path: string, select_file = false) =>
 export const openExternalUrl = (url: string) =>
   postJson("/api/open_url", { url });
 
+export interface EmbeddedWebRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export async function showEmbeddedWeb(
+  url: string,
+  rect: EmbeddedWebRect
+): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("show_embedded_web", {
+    url,
+    x: rect.x,
+    y: rect.y,
+    width: rect.width,
+    height: rect.height,
+  });
+}
+
+export async function resizeEmbeddedWeb(rect: EmbeddedWebRect): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("resize_embedded_web", {
+    x: rect.x,
+    y: rect.y,
+    width: rect.width,
+    height: rect.height,
+  });
+}
+
+export async function reloadEmbeddedWeb(url: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("reload_embedded_web", { url });
+}
+
+export async function hideEmbeddedWeb(): Promise<void> {
+  if (!isTauriEnv()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("hide_embedded_web");
+  } catch {
+    // ignore
+  }
+}
+
 export interface WebPreviewDto {
   url: string;
   title: string;

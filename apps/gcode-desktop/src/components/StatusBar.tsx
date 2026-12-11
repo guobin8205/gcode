@@ -17,6 +17,7 @@ interface StatusBarProps {
   inboxCount: number;
   reflectDueCount: number;
   onRefreshQuotas: (force?: boolean) => void;
+  onQuotaOpenChange?: (open: boolean) => void;
   onToggleChanges: () => void;
   onCompact: () => void;
   onReviewInbox: () => void;
@@ -57,6 +58,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   inboxCount,
   reflectDueCount,
   onRefreshQuotas,
+  onQuotaOpenChange,
   onToggleChanges,
   onCompact,
   onReviewInbox,
@@ -65,6 +67,10 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 }) => {
   const [quotaOpen, setQuotaOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    onQuotaOpenChange?.(quotaOpen);
+  }, [quotaOpen, onQuotaOpenChange]);
 
   useEffect(() => {
     if (!quotaOpen) return;

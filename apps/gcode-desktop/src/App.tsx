@@ -130,6 +130,7 @@ export default function App() {
   const [automations, setAutomations] = useState<AutomationTaskDto[]>([]);
   const [quotas, setQuotas] = useState<QuotaItemDto[]>([]);
   const [quotasLoading, setQuotasLoading] = useState(false);
+  const [quotaPopoverOpen, setQuotaPopoverOpen] = useState(false);
   const [prefs, setPrefs] = useState<UiPreferences>(loadPrefs);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -987,6 +988,7 @@ export default function App() {
           tabs={currentPreviewState.tabs}
           activeTabId={activePreviewTab.id}
           width={mediaPreviewWidth}
+          suspended={settingsOpen || automationsOpen || quotaPopoverOpen}
           onSelectTab={selectPreviewTab}
           onCloseTab={closePreviewTab}
           onOpenTab={openPreviewTab}
@@ -1025,6 +1027,7 @@ export default function App() {
         inboxCount={state.inbox_count || 0}
         reflectDueCount={state.reflect_due_count || 0}
         onRefreshQuotas={(force) => void refreshQuotas(Boolean(force))}
+        onQuotaOpenChange={setQuotaPopoverOpen}
         onToggleChanges={() => {
           setChangesOpen((v) => {
             const next = !v;
