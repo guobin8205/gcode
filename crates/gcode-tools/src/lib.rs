@@ -30,7 +30,7 @@ pub use skills::{
     upsert_skill_with_audit,
 };
 pub use todo::{TodoItem, TodoTool};
-pub use web::{WebFetchTool, WebSearchTool};
+pub use web::{FetchedWebPage, WebFetchTool, WebSearchTool, fetch_public_web};
 
 /// 构建包含核心编码工具的默认确定性注册表（13 个常驻核心工具）。
 pub fn default_core_registry() -> ToolRegistry {
@@ -48,7 +48,7 @@ pub fn default_core_registry() -> ToolRegistry {
     reg.register(Arc::new(BgTaskTool));
     reg.register(Arc::new(TodoTool));
     reg.register(Arc::new(AutomationTool));
-    reg.register(Arc::new(WebFetchTool::default()));
+    reg.register(Arc::new(WebFetchTool));
     reg.register(Arc::new(WebSearchTool::default()));
     reg
 }
@@ -73,7 +73,10 @@ mod tests {
         let write_res = reg
             .get("write_file")
             .unwrap()
-            .execute(ctx.clone(), json!({"path": "hello.rs", "content": "fn main() {\n    let x = 1;\n}\n"}))
+            .execute(
+                ctx.clone(),
+                json!({"path": "hello.rs", "content": "fn main() {\n    let x = 1;\n}\n"}),
+            )
             .await;
         assert!(!write_res.is_error);
 

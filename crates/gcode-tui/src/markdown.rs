@@ -91,7 +91,12 @@ pub fn render_markdown_lines(text: &str) -> Vec<Line<'static>> {
         {
             let mut spans = vec![
                 Span::raw(indent.to_string()),
-                Span::styled("• ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "• ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ];
             spans.extend(parse_inline_spans(item, Style::default()));
             out.push(Line::from(spans));
@@ -113,7 +118,9 @@ pub fn render_diff_lines(text: &str, max_lines: usize) -> Vec<Line<'static>> {
         let line = if raw.starts_with("@@") {
             Line::from(Span::styled(
                 raw.to_string(),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             ))
         } else if raw.starts_with("+ ") || (raw.starts_with('+') && !raw.starts_with("+++")) {
             Line::from(Span::styled(
@@ -175,10 +182,7 @@ fn parse_inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
         {
             flush(&mut buf, &mut spans, base);
             let bold_text: String = chars[i + 2..i + 2 + end_rel].iter().collect();
-            spans.push(Span::styled(
-                bold_text,
-                base.add_modifier(Modifier::BOLD),
-            ));
+            spans.push(Span::styled(bold_text, base.add_modifier(Modifier::BOLD)));
             i += end_rel + 4;
             continue;
         }

@@ -1,13 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
-use gcode_protocol::{
-    ImageAttachment, MAX_IMAGE_BYTES, ToolDefinition, image_mime_from_path,
-};
+use gcode_protocol::{ImageAttachment, MAX_IMAGE_BYTES, ToolDefinition, image_mime_from_path};
 use serde_json::{Value, json};
 
-use crate::fs::{build_object_schema, normalize_lexical};
+use crate::fs::build_object_schema;
 use crate::registry::{Tool, ToolContext, ToolOutput};
+use gcode_protocol::resolve_media_path;
 
 /// 对标 Codex 的 `view_image` 工具：安全校验本地图片并将其作为多模态图片附件返回给模型查看，同时供桌面端内嵌渲染预览。
 pub struct ViewImageTool;
@@ -49,14 +48,15 @@ impl Tool for ViewImageTool {
             };
         }
 
-        let resolved: PathBuf = {
-            let p = Path::new(raw_trimmed);
-            let joined = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                ctx.workspace_root.join(p)
-            };
-            normalize_lexical(&joined)
+        let resolved = match resolve_media_path(&ctx.workspace_root, Path::new(raw_trimmed)) {
+            Ok(path) => path,
+            Err(content) => {
+                return ToolOutput {
+                    content,
+                    is_error: true,
+                    images: Vec::new(),
+                };
+            }
         };
 
         let Some(mime) = image_mime_from_path(&resolved) else {
@@ -108,9 +108,7 @@ impl Tool for ViewImageTool {
             .unwrap_or_default();
 
         ToolOutput {
-            content: format!(
-                "已加载图片：{canonical_str} ({mime}{dims}, {size_bytes} bytes)"
-            ),
+            content: format!("已加载图片：{canonical_str} ({mime}{dims}, {size_bytes} bytes)"),
             is_error: false,
             images: vec![ImageAttachment {
                 path: canonical_str,

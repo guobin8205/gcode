@@ -16,7 +16,11 @@ pub enum ClientCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerNotification {
-    EventAppended { event: SessionEvent },
+    /// A queued server task has exited. This transport notification is not persisted.
+    TaskFinished,
+    EventAppended {
+        event: SessionEvent,
+    },
     StreamDelta {
         turn_id: u64,
         step_id: u64,

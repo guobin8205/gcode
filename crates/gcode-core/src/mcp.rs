@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -38,15 +38,23 @@ pub struct McpServerConfig {
 
 /// 加载并合并 `~/.gcode/mcp.json`（全局）与 `<workspace>/.gcode/mcp.json`（项目级覆盖）。
 pub fn load_mcp_config(workspace_root: &Path) -> McpConfigFile {
+    load_mcp_configs(workspace_root, crate::is_project_trusted(workspace_root)).0
+}
+
+fn load_mcp_configs(workspace_root: &Path, trusted: bool) -> (McpConfigFile, McpConfigFile) {
     let mut merged = McpConfigFile::default();
-    if let Some(home) = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-    {
-        merge_mcp_file(&home.join(".gcode").join("mcp.json"), &mut merged);
+    if let Some(home) = gcode_protocol::gcode_home_dir() {
+        merge_mcp_file(&home.join("mcp.json"), &mut merged);
     }
-    merge_mcp_file(&workspace_root.join(".gcode").join("mcp.json"), &mut merged);
-    merged
+    let mut project = McpConfigFile::default();
+    if trusted {
+        merge_mcp_file(
+            &workspace_root.join(".gcode").join("mcp.json"),
+            &mut project,
+        );
+        merged.mcp_servers.extend(project.mcp_servers.clone());
+    }
+    (merged, project)
 }
 
 fn merge_mcp_file(path: &Path, target: &mut McpConfigFile) {
@@ -73,7 +81,11 @@ pub struct McpClient {
 }
 
 impl McpClient {
-    pub async fn connect(server_name: &str, cfg: &McpServerConfig, cwd: &Path) -> Result<Arc<Self>> {
+    pub async fn connect(
+        server_name: &str,
+        cfg: &McpServerConfig,
+        cwd: &Path,
+    ) -> Result<Arc<Self>> {
         let mut cmd = Command::new(&cfg.command);
         cmd.args(&cfg.args)
             .current_dir(cwd)
@@ -114,7 +126,9 @@ impl McpClient {
             .await?;
 
         // 2. 发送 initialized 通知
-        client.notify("notifications/initialized", json!({})).await?;
+        client
+            .notify("notifications/initialized", json!({}))
+            .await?;
 
         Ok(client)
     }
@@ -253,11 +267,17 @@ pub struct McpProxyTool {
     remote_name: String,
     description: String,
     parameters: BTreeMap<String, Value>,
-    client: Arc<McpClient>,
+    client: Weak<McpClient>,
+    project_root: Option<PathBuf>,
 }
 
 impl McpProxyTool {
-    fn from_remote(server_name: &str, info: McpRemoteToolInfo, client: Arc<McpClient>) -> Self {
+    fn from_remote(
+        server_name: &str,
+        info: McpRemoteToolInfo,
+        client: &Arc<McpClient>,
+        project_root: Option<PathBuf>,
+    ) -> Self {
         let qualified_name = format!("mcp__{server_name}__{}", info.name);
         let mut parameters = BTreeMap::new();
         if let Some(obj) = info.input_schema.as_object() {
@@ -273,7 +293,8 @@ impl McpProxyTool {
             remote_name: info.name,
             description: format!("[MCP:{server_name}] {}", info.description),
             parameters,
-            client,
+            client: Arc::downgrade(client),
+            project_root,
         }
     }
 }
@@ -289,8 +310,23 @@ impl Tool for McpProxyTool {
     }
 
     async fn execute(&self, _ctx: ToolContext, args: Value) -> ToolOutput {
-        match self.client.call_tool(&self.remote_name, args).await {
-            Ok((content, is_error)) => ToolOutput { content, is_error, images: Vec::new() },
+        let available = self
+            .project_root
+            .as_deref()
+            .is_none_or(crate::is_project_trusted);
+        let Some(client) = self.client.upgrade().filter(|_| available) else {
+            return ToolOutput {
+                content: "MCP 连接已失效或工作区信任已撤销".into(),
+                is_error: true,
+                ..ToolOutput::default()
+            };
+        };
+        match client.call_tool(&self.remote_name, args).await {
+            Ok((content, is_error)) => ToolOutput {
+                content,
+                is_error,
+                images: Vec::new(),
+            },
             Err(e) => ToolOutput {
                 content: format!("MCP 工具 `{}` 调用失败: {e}", self.qualified_name),
                 is_error: true,
@@ -314,16 +350,28 @@ pub struct McpServerStatus {
 pub struct McpManager {
     pub statuses: Vec<McpServerStatus>,
     tools: Vec<Arc<dyn Tool>>,
+    clients: Vec<Arc<McpClient>>,
 }
 
 impl McpManager {
     /// 加载 `.gcode/mcp.json` 与 `~/.gcode/mcp.json` 并连接所有启用的 MCP Server（单点失败不阻塞启动）。
     pub async fn connect_from_workspace(workspace_root: &Path) -> Self {
-        let cfg = load_mcp_config(workspace_root);
+        let (cfg, project) =
+            load_mcp_configs(workspace_root, crate::is_project_trusted(workspace_root));
         let mut manager = Self::default();
 
         for (name, server_cfg) in cfg.mcp_servers {
             if server_cfg.disabled {
+                continue;
+            }
+            let project_root = project
+                .mcp_servers
+                .contains_key(&name)
+                .then(|| workspace_root.to_path_buf());
+            if project_root
+                .as_deref()
+                .is_some_and(|root| !crate::is_project_trusted(root))
+            {
                 continue;
             }
             match McpClient::connect(&name, &server_cfg, workspace_root).await {
@@ -331,10 +379,16 @@ impl McpManager {
                     Ok(remote_tools) => {
                         let mut tool_names = Vec::new();
                         for rt in remote_tools {
-                            let proxy = Arc::new(McpProxyTool::from_remote(&name, rt, client.clone()));
+                            let proxy = Arc::new(McpProxyTool::from_remote(
+                                &name,
+                                rt,
+                                &client,
+                                project_root.clone(),
+                            ));
                             tool_names.push(proxy.qualified_name.clone());
                             manager.tools.push(proxy);
                         }
+                        manager.clients.push(client);
                         manager.statuses.push(McpServerStatus {
                             name,
                             connected: true,
@@ -365,6 +419,24 @@ impl McpManager {
         manager
     }
 
+    pub(crate) fn remove_from(&self, registry: &mut ToolRegistry) {
+        if self.tools.is_empty() {
+            return;
+        }
+        let mut retained = ToolRegistry::default();
+        for definition in registry.definitions() {
+            if let Some(tool) = registry.get(&definition.name)
+                && !self
+                    .tools
+                    .iter()
+                    .any(|mcp_tool| Arc::ptr_eq(mcp_tool, &tool))
+            {
+                retained.register(tool);
+            }
+        }
+        *registry = retained;
+    }
+
     pub fn register_into(&self, registry: &mut ToolRegistry) {
         for t in &self.tools {
             registry.register(t.clone());
@@ -375,7 +447,10 @@ impl McpManager {
         if self.statuses.is_empty() {
             return "当前未配置 MCP Server。可在 `.gcode/mcp.json` 或 `~/.gcode/mcp.json` 中添加 `mcpServers` 配置后重启生效。".to_string();
         }
-        let mut lines = vec![format!("── MCP Server 状态（共 {} 个）──", self.statuses.len())];
+        let mut lines = vec![format!(
+            "── MCP Server 状态（共 {} 个）──",
+            self.statuses.len()
+        )];
         for s in &self.statuses {
             if s.connected {
                 lines.push(format!(
@@ -423,7 +498,10 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = load_mcp_config(&dir);
+        let (untrusted, untrusted_project) = load_mcp_configs(&dir, false);
+        assert!(untrusted_project.mcp_servers.is_empty());
+        assert!(!untrusted.mcp_servers.contains_key("demo-server"));
+        let (cfg, _) = load_mcp_configs(&dir, true);
         let srv = cfg.mcp_servers.get("demo-server").unwrap();
         assert_eq!(srv.command, "npx");
         assert_eq!(srv.args.len(), 2);

@@ -56,20 +56,37 @@ struct HookJsonResponse {
 #[derive(Debug, Clone, Default)]
 pub struct HookRunner {
     config: HooksConfig,
+    project_config: bool,
 }
 
 impl HookRunner {
     pub fn load_from_workspace(workspace_root: &Path) -> Self {
+        if !crate::is_project_trusted(workspace_root) {
+            return Self {
+                project_config: true,
+                ..Self::default()
+            };
+        }
         let path = workspace_root.join(".gcode").join("hooks.json");
         let config = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<HooksConfig>(&raw).ok())
             .unwrap_or_default();
-        Self { config }
+        Self {
+            config,
+            project_config: true,
+        }
+    }
+
+    pub(crate) fn is_project_runner(&self) -> bool {
+        self.project_config
     }
 
     pub fn from_config(config: HooksConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            project_config: false,
+        }
     }
 
     /// 执行所有匹配的 `PreToolUse` 钩子；若任一钩子返回非零退出码或 `{"decision":"block"}`，则拦截调用。
@@ -79,6 +96,9 @@ impl HookRunner {
         tool_name: &str,
         arguments: &Value,
     ) -> PreHookDecision {
+        if self.project_config && !crate::is_project_trusted(workspace_root) {
+            return PreHookDecision::Allow;
+        }
         let payload = json!({
             "hook_event": "PreToolUse",
             "tool_name": tool_name,
@@ -93,10 +113,9 @@ impl HookRunner {
             match exec_hook_command(workspace_root, &rule.command, &payload).await {
                 Ok((exit_code, stdout, stderr)) => {
                     if let Ok(parsed) = serde_json::from_str::<HookJsonResponse>(stdout.trim())
-                        && parsed
-                            .decision
-                            .as_deref()
-                            .is_some_and(|d| d.eq_ignore_ascii_case("block") || d.eq_ignore_ascii_case("deny"))
+                        && parsed.decision.as_deref().is_some_and(|d| {
+                            d.eq_ignore_ascii_case("block") || d.eq_ignore_ascii_case("deny")
+                        })
                     {
                         let reason = parsed
                             .reason
@@ -111,7 +130,9 @@ impl HookRunner {
                         } else {
                             format!("退出码 {exit_code}")
                         };
-                        return PreHookDecision::Block(format!("PreToolUse Hook 拒绝执行: {detail}"));
+                        return PreHookDecision::Block(format!(
+                            "PreToolUse Hook 拒绝执行: {detail}"
+                        ));
                     }
                 }
                 Err(err) => {
@@ -142,6 +163,9 @@ impl HookRunner {
         });
 
         let mut notes = Vec::new();
+        if self.project_config && !crate::is_project_trusted(workspace_root) {
+            return None;
+        }
         for rule in &self.config.post_tool_use {
             if !rule.matches(tool_name) {
                 continue;
@@ -242,9 +266,13 @@ mod tests {
         )
         .unwrap();
 
-        let runner = HookRunner::load_from_workspace(&dir);
+        let untrusted = HookRunner::load_from_workspace(&dir);
+        assert!(untrusted.config.pre_tool_use.is_empty());
+        let config =
+            serde_json::from_slice(&fs::read(dir.join(".gcode/hooks.json")).unwrap()).unwrap();
+        let runner = HookRunner::from_config(config);
         let res_shell = runner
-            .run_pre_tool_use(&dir, "shell", &json!({"command": "rm -rf /"}))
+            .run_pre_tool_use(&dir, "shell", &json!({"command": "echo example"}))
             .await;
         assert_eq!(
             res_shell,

@@ -323,10 +323,7 @@ async fn fetch_moonshot_balance(
         return None;
     }
     let json: Value = resp.json().await.ok()?;
-    let bal = json
-        .get("data")?
-        .get("available_balance")?
-        .as_f64()?;
+    let bal = json.get("data")?.get("available_balance")?.as_f64()?;
     let currency = if host.ends_with(".ai") { "USD" } else { "CNY" };
     let sym = if currency == "USD" { "$" } else { "¥" };
     let level = if bal > 20.0 {

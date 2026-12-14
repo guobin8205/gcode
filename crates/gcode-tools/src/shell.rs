@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,6 +23,7 @@ const MAX_BG_LOG_CHARS: usize = 128_000;
 static BG_TASK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct BgTaskEntry {
+    workspace_root: PathBuf,
     command: String,
     pid: Option<u32>,
     started_at: Instant,
@@ -46,7 +48,10 @@ fn append_bg_log(buf: &Arc<Mutex<String>>, line: &str) {
         s.push('\n');
         if s.len() > MAX_BG_LOG_CHARS {
             let keep_from = s.len().saturating_sub(MAX_BG_LOG_CHARS / 2);
-            let safe_idx = s.ceil_char_boundary(keep_from);
+            let mut safe_idx = keep_from;
+            while !s.is_char_boundary(safe_idx) {
+                safe_idx += 1;
+            }
             s.drain(..safe_idx);
         }
     }
@@ -328,8 +333,18 @@ fn build_shell_command(command: &str) -> Command {
 }
 
 async fn spawn_background_command(ctx: &ToolContext, command: &str) -> ToolOutput {
+    let workspace_root = match ctx.workspace_root.canonicalize() {
+        Ok(root) => root,
+        Err(e) => {
+            return ToolOutput {
+                content: format!("无法解析后台任务工作区：{e}"),
+                is_error: true,
+                images: Vec::new(),
+            };
+        }
+    };
     let mut cmd = build_shell_command(command);
-    cmd.current_dir(&ctx.workspace_root)
+    cmd.current_dir(&workspace_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -397,6 +412,7 @@ async fn spawn_background_command(ctx: &ToolContext, command: &str) -> ToolOutpu
         map.insert(
             task_id.clone(),
             BgTaskEntry {
+                workspace_root,
                 command: command.to_string(),
                 pid,
                 started_at: Instant::now(),
@@ -412,7 +428,10 @@ async fn spawn_background_command(ctx: &ToolContext, command: &str) -> ToolOutpu
     let initial_log = logs.lock().map(|s| s.clone()).unwrap_or_default();
     let status_note = match exit_code.lock().ok().and_then(|g| *g) {
         Some(code) => format!("进程已退出 (exit_code: {code})"),
-        None => format!("后台运行中 (PID: {})", pid.map_or("?".into(), |p| p.to_string())),
+        None => format!(
+            "后台运行中 (PID: {})",
+            pid.map_or("?".into(), |p| p.to_string())
+        ),
     };
 
     let preview = if initial_log.trim().is_empty() {
@@ -462,12 +481,23 @@ impl Tool for BgTaskTool {
         }
     }
 
-    async fn execute(&self, _ctx: ToolContext, args: Value) -> ToolOutput {
+    async fn execute(&self, ctx: ToolContext, args: Value) -> ToolOutput {
         let parsed: BgTaskArgs = match serde_json::from_value(args) {
             Ok(v) => v,
             Err(e) => {
                 return ToolOutput {
                     content: format!("bg_task 参数解析失败: {e}"),
+                    is_error: true,
+                    images: Vec::new(),
+                };
+            }
+        };
+
+        let workspace_root = match ctx.workspace_root.canonicalize() {
+            Ok(root) => root,
+            Err(e) => {
+                return ToolOutput {
+                    content: format!("无法解析后台任务工作区：{e}"),
                     is_error: true,
                     images: Vec::new(),
                 };
@@ -487,15 +517,19 @@ impl Tool for BgTaskTool {
 
         match parsed.action.as_str() {
             "list" => {
-                if map.is_empty() {
+                let entries: Vec<_> = map
+                    .iter()
+                    .filter(|(_, entry)| entry.workspace_root == workspace_root)
+                    .collect();
+                if entries.is_empty() {
                     return ToolOutput {
                         content: "当前没有后台进程记录。".to_string(),
                         is_error: false,
                         images: Vec::new(),
                     };
                 }
-                let mut lines = vec![format!("后台任务列表（共 {} 个）：", map.len())];
-                for (id, entry) in map.iter() {
+                let mut lines = vec![format!("后台任务列表（共 {} 个）：", entries.len())];
+                for (id, entry) in entries {
                     let state = match entry.exit_code.lock().ok().and_then(|g| *g) {
                         Some(code) => format!("exited({code})"),
                         None => format!(
@@ -520,7 +554,10 @@ impl Tool for BgTaskTool {
                         images: Vec::new(),
                     };
                 };
-                let Some(entry) = map.get(tid) else {
+                let Some(entry) = map
+                    .get(tid)
+                    .filter(|entry| entry.workspace_root == workspace_root)
+                else {
                     return ToolOutput {
                         content: format!("未找到后台任务: {tid}"),
                         is_error: true,
@@ -553,7 +590,10 @@ impl Tool for BgTaskTool {
                         images: Vec::new(),
                     };
                 };
-                let Some(entry) = map.get_mut(tid) else {
+                let Some(entry) = map
+                    .get_mut(tid)
+                    .filter(|entry| entry.workspace_root == workspace_root)
+                else {
                     return ToolOutput {
                         content: format!("未找到后台任务: {tid}"),
                         is_error: true,
@@ -614,6 +654,18 @@ mod tests {
             .await;
         assert!(!out.is_error);
         assert!(out.content.contains("BG_READY"));
+
+        let other_workspace = ToolContext {
+            workspace_root: std::env::current_dir().unwrap(),
+            call_id: "other".into(),
+        };
+        let denied = BgTaskTool
+            .execute(
+                other_workspace,
+                json!({ "action": "output", "task_id": tid }),
+            )
+            .await;
+        assert!(denied.is_error);
 
         let kill = BgTaskTool
             .execute(ctx, json!({ "action": "kill", "task_id": tid }))

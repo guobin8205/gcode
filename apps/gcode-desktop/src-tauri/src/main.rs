@@ -5,23 +5,44 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use tauri::{LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl, webview::WebviewBuilder};
+use tauri::{
+    LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl, webview::WebviewBuilder,
+};
 use tauri_plugin_dialog::DialogExt;
 
-struct ServerUrlState(String);
+#[derive(serde::Serialize)]
+struct ServerConnection {
+    url: String,
+    token: String,
+}
 struct EmbeddedWebState(Mutex<HashSet<String>>);
 
 fn web_label(tab_id: &str) -> String {
     let clean: String = tab_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     format!("web_{clean}")
 }
 
 #[tauri::command]
-fn get_server_url(state: tauri::State<'_, ServerUrlState>) -> String {
-    state.0.clone()
+fn get_server_connection(
+    webview: tauri::Webview,
+    state: tauri::State<'_, ServerConnection>,
+) -> Result<ServerConnection, String> {
+    if webview.label() != "main" {
+        return Err("仅主界面可访问本地服务".into());
+    }
+    Ok(ServerConnection {
+        url: state.url.clone(),
+        token: state.token.clone(),
+    })
 }
 
 /// 弹出系统原生文件夹选择对话框，返回所选工作区路径。
@@ -29,7 +50,9 @@ fn get_server_url(state: tauri::State<'_, ServerUrlState>) -> String {
 async fn pick_workspace_folder(app: tauri::AppHandle) -> Option<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |folder| {
-        let path = folder.and_then(|f| f.into_path().ok()).map(|p| p.display().to_string());
+        let path = folder
+            .and_then(|f| f.into_path().ok())
+            .map(|p| p.display().to_string());
         let _ = tx.send(path);
     });
     rx.await.ok().flatten()
@@ -250,8 +273,8 @@ async fn extract_embedded_web_reader(
             title: String,
             html: String,
         }
-        let extracted: DomExtract = serde_json::from_str(&raw_json)
-            .map_err(|e| format!("解析 DOM 提取结果失败: {e}"))?;
+        let extracted: DomExtract =
+            serde_json::from_str(&raw_json).map_err(|e| format!("解析 DOM 提取结果失败: {e}"))?;
         gcode_server::web_preview::build_web_preview_from_html(
             &extracted.url,
             Some(&extracted.title),
@@ -321,24 +344,29 @@ fn resolve_startup_workspace() -> PathBuf {
 }
 
 fn main() {
+    let _diagnostics = gcode_server::init_diagnostics();
     let workspace = resolve_startup_workspace();
 
     let bind: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
 
     // 在 Tauri 进程内直接启动 gcode-server（绑定本地空闲端口，关闭窗口自动退出）
-    let server_url = tauri::async_runtime::block_on(async move {
-        let (addr, _handle) = gcode_server::start_server(workspace, None, bind)
+    let connection = tauri::async_runtime::block_on(async move {
+        let token = gcode_server::new_token();
+        let (addr, _handle) = gcode_server::start_server(workspace, None, bind, token.clone())
             .await
             .expect("failed to start embedded gcode-server");
-        format!("http://{addr}")
+        ServerConnection {
+            url: format!("http://{addr}"),
+            token,
+        }
     });
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(ServerUrlState(server_url))
+        .manage(connection)
         .manage(EmbeddedWebState(Mutex::new(HashSet::new())))
         .invoke_handler(tauri::generate_handler![
-            get_server_url,
+            get_server_connection,
             pick_workspace_folder,
             show_embedded_web,
             resize_embedded_web,

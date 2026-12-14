@@ -166,6 +166,7 @@ export interface AutomationRunRecord {
 }
 
 export interface AutomationTaskDto {
+  workspace_trusted?: boolean;
   id: string;
   name: string;
   workspace: string;
@@ -199,6 +200,7 @@ export interface ProfileItemDto {
 export interface AppStateSnapshot {
   workspace: string;
   workspace_name: string;
+  project_trusted: boolean;
   is_no_project?: boolean;
   current_session_id: string;
   model_id: string;
@@ -216,6 +218,7 @@ export interface AppStateSnapshot {
   running_sessions?: RunningSessionDto[];
   last_usage: TokenUsage;
   events: SessionEvent[];
+  events_included: boolean;
   sessions: SessionItemDto[];
   projects?: ProjectThreadsDto[];
   recent_threads?: RecentThreadDto[];
@@ -229,6 +232,7 @@ export interface AppStateSnapshot {
 }
 
 export type ServerNotification =
+  | { type: "task_finished"; session_id?: string; workspace?: string }
   | { type: "event_appended"; event: SessionEvent; session_id?: string; workspace?: string }
   | {
       type: "stream_delta";

@@ -81,6 +81,7 @@ pub fn global_model_memory_path(family: ModelFamily) -> Option<PathBuf> {
         ModelFamily::Kimi => "kimi",
         ModelFamily::OpenAi => "openai",
         ModelFamily::Anthropic => "anthropic",
+        ModelFamily::Gemini => "gemini",
         ModelFamily::Generic => "generic",
     };
     global_gcode_dir().map(|d| d.join("models").join(format!("{slug}.md")))
@@ -193,8 +194,7 @@ pub fn match_situational_memories(
     let mut matched = Vec::new();
     for item in situational {
         let hit = item.triggers.iter().any(|t| {
-            input_lower.contains(t.as_str())
-                || paths_lower.iter().any(|p| p.contains(t.as_str()))
+            input_lower.contains(t.as_str()) || paths_lower.iter().any(|p| p.contains(t.as_str()))
         });
         if hit {
             matched.push(item.entry);
@@ -449,7 +449,10 @@ pub fn load_memory_inbox(workspace_root: &Path) -> Vec<MemoryInboxItem> {
                 .next()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .unwrap_or(1);
-            let date = parts.next().map(|s| s.trim().to_string()).unwrap_or_default();
+            let date = parts
+                .next()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
             (body.trim().to_string(), hits, date)
         } else {
             (after_scope.trim().to_string(), 1, String::new())
@@ -834,12 +837,12 @@ pub fn compute_workspace_model_stats(workspace_root: &Path) -> Result<Vec<ModelP
                     ..
                 } => {
                     if tool_name == "edit_file" {
-                        let st = by_model
-                            .entry(last_step_model.clone())
-                            .or_insert_with(|| ModelPerformanceStats {
+                        let st = by_model.entry(last_step_model.clone()).or_insert_with(|| {
+                            ModelPerformanceStats {
                                 model_id: last_step_model.clone(),
                                 ..Default::default()
-                            });
+                            }
+                        });
                         st.edit_calls += 1;
                         if is_error {
                             st.edit_errors += 1;
@@ -883,7 +886,8 @@ pub fn format_model_stats_report(stats: &[ModelPerformanceStats]) -> String {
     }
     let mut lines = vec![
         "### 分模型表现统计 (`/stats models`)".to_string(),
-        "| 模型 | Turn 数 | 均步/Turn | 编辑失败率 | Undo | 熔断/截断/验错 | 缓存命中率 |".to_string(),
+        "| 模型 | Turn 数 | 均步/Turn | 编辑失败率 | Undo | 熔断/截断/验错 | 缓存命中率 |"
+            .to_string(),
         "| :--- | ---: | ---: | ---: | ---: | :---: | ---: |".to_string(),
     ];
     for s in stats {
@@ -963,7 +967,9 @@ mod tests {
             parse_quick_memory_command("/stats models"),
             Some(QuickMemoryAction::ShowModelStats)
         );
-        assert!(detect_user_correction("不对，我说的是修改 desktop 不是 tui"));
+        assert!(detect_user_correction(
+            "不对，我说的是修改 desktop 不是 tui"
+        ));
         assert!(!detect_user_correction("帮我看看 main.rs 的结构"));
     }
 
@@ -973,7 +979,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let (id, path) = add_memory_entry(MemoryScope::Project, &dir, "编译用 cargo check").unwrap();
+        let (id, path) =
+            add_memory_entry(MemoryScope::Project, &dir, "编译用 cargo check").unwrap();
         assert!(path.exists());
         let content = load_workspace_memory(&dir).unwrap();
         assert!(content.contains(&id));

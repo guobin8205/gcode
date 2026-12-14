@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use regex::Regex;
 use serde::Serialize;
 
@@ -14,49 +12,10 @@ pub struct WebPreviewDto {
 const MAX_MARKDOWN_CHARS: usize = 120_000;
 
 pub async fn fetch_web_preview(raw_url: &str) -> Result<WebPreviewDto, String> {
-    let url = raw_url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("仅支持预览 http/https 网页链接".to_string());
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
-
-    let resp = client
-        .get(url)
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,text/markdown,text/plain;q=0.9,*/*;q=0.8",
-        )
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {e}"))?;
-
-    let final_url = resp.url().to_string();
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!(
-            "目标站点返回 HTTP {}（可能需要登录或存在反爬限制，可点击右上角在系统浏览器打开）",
-            status.as_u16()
-        ));
-    }
-
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取网页内容失败: {e}"))?;
+    let page = gcode_tools::web::fetch_public_web(raw_url).await?;
+    let final_url = page.final_url;
+    let body = page.body;
+    let content_type = page.content_type.unwrap_or_default().to_ascii_lowercase();
 
     let (title, md) = if content_type.contains("text/plain")
         || content_type.contains("text/markdown")
@@ -124,7 +83,10 @@ fn extract_title(html: &str) -> Option<String> {
     let re = Regex::new(r"(?is)<title[^>]*>(.*?)</title>").ok()?;
     let cap = re.captures(html)?;
     let raw = strip_tags(cap.get(1)?.as_str());
-    let cleaned = decode_entities(&raw).split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = decode_entities(&raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if cleaned.is_empty() {
         None
     } else {

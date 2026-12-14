@@ -79,7 +79,10 @@ impl Tool for SessionSearchTool {
         let hits = search_workspace_history(&ctx.workspace_root, &terms, limit);
         if hits.is_empty() {
             return ToolOutput {
-                content: format!("未在历史会话与子代理记录中找到与 `{}` 匹配的内容。", parsed.query),
+                content: format!(
+                    "未在历史会话与子代理记录中找到与 `{}` 匹配的内容。",
+                    parsed.query
+                ),
                 is_error: false,
                 images: Vec::new(),
             };
@@ -150,7 +153,11 @@ fn extract_snippet(text: &str, terms: &[String], max_chars: usize) -> String {
     }
 }
 
-fn search_workspace_history(workspace_root: &Path, terms: &[String], limit: usize) -> Vec<SearchHit> {
+fn search_workspace_history(
+    workspace_root: &Path,
+    terms: &[String],
+    limit: usize,
+) -> Vec<SearchHit> {
     let mut hits: Vec<SearchHit> = Vec::new();
     let gcode_dir = gcode_protocol::workspace_state_dir(workspace_root);
 
@@ -258,8 +265,10 @@ mod tests {
             step_id: Some(1),
             ignorable: false,
             kind: EventKind::AssistantMessage {
-                content: "修复了 DeepSeek V4.1 传入 reasoning_effort medium 报 HTTP 400 的问题。".into(),
+                content: "修复了 DeepSeek V4.1 传入 reasoning_effort medium 报 HTTP 400 的问题。"
+                    .into(),
                 reasoning_content: None,
+                anthropic_blocks: Vec::new(),
                 tool_calls: Vec::new(),
                 usage: Default::default(),
                 model_id: Some("deepseek-reasoner".into()),

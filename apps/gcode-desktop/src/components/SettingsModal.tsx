@@ -98,7 +98,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [fModelsText, setFModelsText] = useState("");
   const [fBaseUrl, setFBaseUrl] = useState("");
   const [fApiKey, setFApiKey] = useState("");
-  const [fProtocol, setFProtocol] = useState<"openai" | "responses" | "anthropic">("openai");
+  const [fProtocol, setFProtocol] = useState<
+    "openai" | "responses" | "anthropic" | "gemini"
+  >("openai");
   const [fSetDefault, setFSetDefault] = useState(true);
   const [fSaving, setFSaving] = useState(false);
   const [fError, setFError] = useState<string | null>(null);
@@ -134,7 +136,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ? "anthropic"
         : item.protocol === "responses"
           ? "responses"
-          : "openai"
+          : item.protocol === "gemini"
+            ? "gemini"
+            : "openai"
     );
     setFSetDefault(false);
     setFError(null);
@@ -619,7 +623,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                   ? "Anthropic Messages"
                                   : item.protocol === "responses"
                                     ? "Responses API"
-                                    : "Chat Completions"}
+                                    : item.protocol === "gemini"
+                                      ? "Google Gemini"
+                                      : "Chat Completions"}
                               </span>
                             </div>
                             {item.base_url && (
@@ -984,6 +990,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     { id: "openai", label: "Chat Completions" },
                     { id: "responses", label: "Responses API" },
                     { id: "anthropic", label: "Anthropic Messages" },
+                    { id: "gemini", label: "Google Gemini" },
                   ] as const
                 ).map((p) => (
                   <button

@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::adapter::ModelFamily;
 use crate::anthropic::AnthropicProvider;
+use crate::gemini::GeminiProvider;
 use crate::openai::OpenAiCompatibleProvider;
 use crate::provider::ModelProvider;
 use crate::responses::OpenAiResponsesProvider;
@@ -19,6 +20,8 @@ pub enum ApiProtocol {
     OpenAiResponses,
     /// Anthropic Messages (`/v1/messages`)
     Anthropic,
+    /// Google Gemini 原生协议 (`/v1beta/models/{model}:streamGenerateContent?alt=sse`)
+    Gemini,
 }
 
 #[derive(Debug, Clone)]
@@ -85,13 +88,20 @@ pub fn infer_model_family(model_id: &str, base_url: &str) -> ModelFamily {
     let u = base_url.to_lowercase();
     if m.contains("deepseek") || u.contains("deepseek") {
         ModelFamily::DeepSeek
-    } else if m.contains("glm") || u.contains("bigmodel") || u.contains("zhipu") || u.contains("dobest") {
+    } else if m.contains("glm")
+        || u.contains("bigmodel")
+        || u.contains("zhipu")
+        || u.contains("dobest")
+    {
         ModelFamily::Glm
     } else if m.contains("kimi") || u.contains("moonshot") {
         ModelFamily::Kimi
     } else if m.contains("claude") {
         ModelFamily::Anthropic
-    } else if m.contains("gpt") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+    } else if m.contains("gemini") || u.contains("generativelanguage.googleapis.com") {
+        ModelFamily::Gemini
+    } else if m.contains("gpt") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4")
+    {
         ModelFamily::OpenAi
     } else {
         ModelFamily::Generic
@@ -134,13 +144,22 @@ pub fn builtin_profile(profile: &str) -> Option<ProviderConfig> {
             family: ModelFamily::Glm,
             protocol: ApiProtocol::OpenAiCompatible,
         }),
+        "gemini" => Some(ProviderConfig {
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            api_key: env_key(&["GEMINI_API_KEY", "GOOGLE_API_KEY", "GCODE_API_KEY"]),
+            model_id: "gemini-2.5-pro".to_string(),
+            family: ModelFamily::Gemini,
+            protocol: ApiProtocol::Gemini,
+        }),
         _ => None,
     }
 }
 
 /// 从指定路径的 Claude Code `settings_*.json` 加载模型配置。
 /// 加载后自动将 Anthropic URL 映射为 OpenAI 兼容 URL，协议默认为 OpenAI 兼容。
-pub fn load_from_claude_settings_path(path: impl AsRef<Path>) -> Result<ProviderConfig, ConfigError> {
+pub fn load_from_claude_settings_path(
+    path: impl AsRef<Path>,
+) -> Result<ProviderConfig, ConfigError> {
     let path_ref = path.as_ref();
     let raw = std::fs::read_to_string(path_ref).map_err(|source| ConfigError::Io {
         path: path_ref.to_path_buf(),
@@ -392,6 +411,7 @@ impl GcodeConfig {
         let protocol = match p.protocol.as_deref().map(|s| s.to_lowercase()).as_deref() {
             Some("anthropic") | Some("anthropic_messages") => ApiProtocol::Anthropic,
             Some("responses") | Some("openai_responses") => ApiProtocol::OpenAiResponses,
+            Some("gemini") | Some("google") | Some("google_gemini") => ApiProtocol::Gemini,
             _ => ApiProtocol::OpenAiCompatible,
         };
         let base_url = if protocol == ApiProtocol::OpenAiCompatible {
@@ -437,8 +457,8 @@ pub fn save_global_gcode_config(cfg: &GcodeConfig) -> Result<PathBuf, ConfigErro
             source,
         })?;
     }
-    let text = toml::to_string_pretty(cfg)
-        .map_err(|_| ConfigError::MissingField("toml serialize"))?;
+    let text =
+        toml::to_string_pretty(cfg).map_err(|_| ConfigError::MissingField("toml serialize"))?;
     std::fs::write(&path, text).map_err(|source| ConfigError::Io {
         path: path.clone(),
         source,
@@ -460,7 +480,10 @@ pub fn upsert_global_profile(
         return Err(ConfigError::MissingField("profile name"));
     }
     let mut cfg = load_global_gcode_config();
-    let lookup_name = old_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(key);
+    let lookup_name = old_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(key);
 
     if profile
         .api_key
@@ -476,7 +499,10 @@ pub fn upsert_global_profile(
         }
     }
 
-    if let Some(old) = old_name.map(str::trim).filter(|s| !s.is_empty() && *s != key) {
+    if let Some(old) = old_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != key)
+    {
         cfg.profiles.remove(old);
         if !cfg.hidden_profiles.iter().any(|h| h == old) {
             cfg.hidden_profiles.push(old.to_string());
@@ -503,8 +529,8 @@ pub fn delete_global_profile(name: &str) -> Result<bool, ConfigError> {
     if cfg.default_profile.as_deref() == Some(name) {
         cfg.default_profile = None;
     }
-    let is_external = matches!(name, "deepseek" | "kimi" | "zhipu" | "glm")
-        || load_claude_profile(name).is_ok();
+    let is_external =
+        matches!(name, "deepseek" | "kimi" | "zhipu" | "glm") || load_claude_profile(name).is_ok();
     if is_external && !cfg.hidden_profiles.iter().any(|h| h == name) {
         cfg.hidden_profiles.push(name.to_string());
     }
@@ -529,7 +555,7 @@ pub fn resolve_provider_model(
 /// 按 `[roles]` 角色名（`main` / `planner` / `cheap` / `reader`）解析对应的模型配置。
 /// 支持 `"profile"` 或 `"profile/model_id"` 两种写法；未配置或解析失败时返回 `None`（由调用方回退主模型）。
 pub fn resolve_role_profile(workspace_root: &Path, role: &str) -> Option<ProviderConfig> {
-    let cfg = load_gcode_config(workspace_root);
+    let cfg = load_provider_settings(workspace_root);
     let raw = cfg.roles.get(role)?.trim();
     if raw.is_empty() {
         return None;
@@ -538,6 +564,16 @@ pub fn resolve_role_profile(workspace_root: &Path, role: &str) -> Option<Provide
         resolve_provider_model(workspace_root, provider.trim(), Some(model.trim())).ok()
     } else {
         resolve_profile(workspace_root, raw).ok()
+    }
+}
+
+/// Project-controlled provider URLs and credential references require the same
+/// explicit trust as project commands.
+pub fn load_provider_settings(workspace_root: &Path) -> GcodeConfig {
+    if gcode_protocol::paths::is_project_trusted(workspace_root) {
+        load_gcode_config(workspace_root)
+    } else {
+        load_global_gcode_config()
     }
 }
 
@@ -565,8 +601,11 @@ pub fn load_gcode_config(workspace_root: &Path) -> GcodeConfig {
 }
 
 /// 按优先级解析指定 profile：`config.toml` → `~/.claude/settings_<profile>.json` → 内置 profile。
-pub fn resolve_profile(workspace_root: &Path, profile: &str) -> Result<ProviderConfig, ConfigError> {
-    let cfg = load_gcode_config(workspace_root);
+pub fn resolve_profile(
+    workspace_root: &Path,
+    profile: &str,
+) -> Result<ProviderConfig, ConfigError> {
+    let cfg = load_provider_settings(workspace_root);
     if let Some(p) = cfg.get_profile(profile) {
         return Ok(p);
     }
@@ -579,7 +618,7 @@ pub fn list_available_profiles(workspace_root: &Path) -> Vec<String> {
     for builtin in ["deepseek", "kimi", "zhipu", "glm"] {
         names.insert(builtin.to_string());
     }
-    let cfg = load_gcode_config(workspace_root);
+    let cfg = load_provider_settings(workspace_root);
     for k in cfg.profiles.keys() {
         names.insert(k.clone());
     }
@@ -609,10 +648,12 @@ pub fn list_available_profiles(workspace_root: &Path) -> Vec<String> {
 pub fn build_provider(config: &ProviderConfig) -> Arc<dyn ModelProvider> {
     match config.protocol {
         ApiProtocol::OpenAiCompatible => Arc::new(OpenAiCompatibleProvider::new(config.clone())),
-        ApiProtocol::OpenAiResponses => {
-            Arc::new(OpenAiResponsesProvider::new(&config.base_url, &config.api_key))
-        }
+        ApiProtocol::OpenAiResponses => Arc::new(OpenAiResponsesProvider::new(
+            &config.base_url,
+            &config.api_key,
+        )),
         ApiProtocol::Anthropic => Arc::new(AnthropicProvider::new(config.clone())),
+        ApiProtocol::Gemini => Arc::new(GeminiProvider::new(&config.base_url, &config.api_key)),
     }
 }
 
@@ -737,10 +778,15 @@ model = "deepseek-reasoner"
         assert_eq!(cfg.default_mode.as_deref(), Some("yolo"));
         assert_eq!(cfg.context_window, Some(256_000));
 
-        let resolved = resolve_profile(&dir, "my-custom").unwrap();
+        let resolved = cfg.get_profile("my-custom").unwrap();
         assert_eq!(resolved.model_id, "deepseek-reasoner");
         assert_eq!(resolved.family, ModelFamily::DeepSeek);
         assert_eq!(resolved.protocol, ApiProtocol::OpenAiCompatible);
+        assert!(
+            !list_available_profiles(&dir)
+                .iter()
+                .any(|name| name == "my-custom")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

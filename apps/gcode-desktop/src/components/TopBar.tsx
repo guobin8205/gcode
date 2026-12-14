@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef } from "react";
 import {
   PanelLeftClose,
   PanelLeftOpen,
@@ -6,6 +6,7 @@ import {
   ChevronRight,
   FolderOpen,
   Radio,
+  Ellipsis,
 } from "lucide-react";
 
 interface TopBarProps {
@@ -18,6 +19,9 @@ interface TopBarProps {
   onToggleLive?: () => void;
   onRevealWorkspace: () => void;
   workspaceName: string;
+  projectTrusted?: boolean;
+  trustUpdating: boolean;
+  onToggleWorkspaceTrust: () => void;
   sessionTitle: string;
 }
 
@@ -32,8 +36,15 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleLive,
   onRevealWorkspace,
   workspaceName,
+  projectTrusted,
+  trustUpdating,
+  onToggleWorkspaceTrust,
   sessionTitle,
 }) => {
+  const projectMenu = useRef<HTMLDetailsElement>(null);
+  const closeProjectMenu = () => {
+    if (projectMenu.current) projectMenu.current.open = false;
+  };
   return (
     <header className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-primary)] px-3 select-none">
       {/* 左侧：侧边栏折叠按钮 + 项目 / 会话面包屑 */}
@@ -54,6 +65,38 @@ export const TopBar: React.FC<TopBarProps> = ({
           <span className="shrink-0 font-medium text-[var(--text-secondary)]">
             {workspaceName}
           </span>
+          {typeof projectTrusted === "boolean" && (
+            <details ref={projectMenu} key={workspaceName} className="relative shrink-0"
+              onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) closeProjectMenu();
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && event.currentTarget.open) {
+                  event.stopPropagation();
+                  closeProjectMenu();
+                  projectMenu.current?.querySelector("summary")?.focus();
+                }
+              }}>
+              <summary aria-label="项目操作" title="项目操作"
+                className="flex h-6 w-6 cursor-pointer list-none items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] [&::-webkit-details-marker]:hidden">
+                <Ellipsis className="h-4 w-4" />
+              </summary>
+              <div className="absolute left-0 top-full z-30 mt-1 w-40 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 shadow-lg">
+                <p className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
+                  {projectTrusted ? "项目已信任" : "项目未信任"}
+                </p>
+                <button type="button" disabled={trustUpdating}
+                  onClick={() => {
+                    closeProjectMenu();
+                    projectMenu.current?.querySelector("summary")?.focus();
+                    onToggleWorkspaceTrust();
+                  }}
+                  className="w-full rounded-md px-2 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50">
+                  {trustUpdating ? "保存中…" : projectTrusted ? "撤销信任" : "信任项目"}
+                </button>
+              </div>
+            </details>
+          )}
           <ChevronRight className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
           <span
             className="truncate font-medium text-[var(--text-primary)]"

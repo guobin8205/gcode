@@ -1,3 +1,4 @@
+pub use gcode_core::init_diagnostics;
 pub use gcode_tools::automation as automations;
 pub mod quota;
 pub mod web_preview;
@@ -36,7 +37,11 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tower_http::cors::{Any, CorsLayer};
+mod access;
+mod media;
+mod routes;
+pub use access::new_token;
+use media::attachment_dir;
 
 use crate::automations::{AutomationStore, UpsertAutomationReq};
 
@@ -141,6 +146,7 @@ pub struct AppStateSnapshot {
     /// 当前是否处于「不在项目中工作（无项目通用对话）」模式。
     pub is_no_project: bool,
     pub current_session_id: String,
+    pub project_trusted: bool,
     pub model_id: String,
     pub current_profile: Option<String>,
     pub available_profiles: Vec<String>,
@@ -156,6 +162,7 @@ pub struct AppStateSnapshot {
     pub running_sessions: Vec<RunningSessionDto>,
     pub last_usage: TokenUsage,
     pub events: Vec<SessionEvent>,
+    pub events_included: bool,
     pub sessions: Vec<SessionItemDto>,
     pub projects: Vec<ProjectThreadsDto>,
     pub recent_threads: Vec<RecentThreadDto>,
@@ -184,15 +191,19 @@ enum SessionTask {
         goal_hint: Option<String>,
         cancel: CancellationToken,
     },
-    Undo,
+    Undo {
+        cancel: CancellationToken,
+    },
     Fork {
         target_turn_id: u64,
+        cancel: CancellationToken,
     },
     SwitchModel {
         profile: String,
         model_id: Option<String>,
     },
     LoadMcp,
+    RefreshProjectTrust,
 }
 
 #[derive(Clone)]
@@ -224,12 +235,41 @@ struct SessionActor {
     turn_counter: Mutex<u64>,
     live: Arc<RwLock<SessionLiveState>>,
     last_active_ms: AtomicU64,
+    shutdown: CancellationToken,
+    follows_global_mode: bool,
 }
 
 impl SessionActor {
     fn touch(&self) {
         self.last_active_ms
             .store(automations::now_ms(), Ordering::Relaxed);
+    }
+
+    async fn enqueue(
+        &self,
+        cancel: CancellationToken,
+        interrupt: bool,
+        task: impl FnOnce(&mut u64) -> SessionTask,
+    ) -> Result<(), StatusCode> {
+        let mut live = self.live.write().await;
+        let mut queue = self.cancel_queue.lock().unwrap();
+        if queue.len() >= 32 {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        if self.shutdown.is_cancelled() {
+            return Err(StatusCode::CONFLICT);
+        }
+        if interrupt && let Some(current) = queue.front() {
+            current.cancel();
+        }
+        let mut turn = self.turn_counter.lock().unwrap();
+        self.task_tx
+            .send(task(&mut turn))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        queue.push_back(cancel);
+        live.is_running = true;
+        live.queued_count = queue.len().saturating_sub(1);
+        Ok(())
     }
 }
 
@@ -242,11 +282,13 @@ struct ActiveView {
 struct ServerState {
     active_view: RwLock<ActiveView>,
     sessions: RwLock<HashMap<(PathBuf, String), Arc<SessionActor>>>,
+    actor_creation: tokio::sync::Mutex<()>,
     global_mode: std::sync::RwLock<PermissionMode>,
     global_effort: Arc<std::sync::RwLock<ReasoningEffort>>,
     global_profile: std::sync::RwLock<Option<String>>,
     broadcast_tx: broadcast::Sender<String>,
     automations: Arc<AutomationStore>,
+    automation_lease: Option<std::fs::File>,
     quota_cache: Arc<quota::QuotaCache>,
 }
 
@@ -367,6 +409,12 @@ async fn spawn_session_actor(
 
     let mode = mode_override.unwrap_or_else(|| *state.global_mode.read().unwrap());
     runtime.policy.set_mode(mode);
+    if mode_override.is_some() {
+        runtime.max_steps_per_turn = match runtime.max_steps_per_turn {
+            0 => 32,
+            configured => configured.min(32),
+        };
+    }
     runtime.reasoning_effort = state.global_effort.clone();
 
     let events = runtime.store.active_events();
@@ -402,6 +450,8 @@ async fn spawn_session_actor(
         turn_counter: Mutex::new(initial_turn),
         live: live.clone(),
         last_active_ms: AtomicU64::new(automations::now_ms()),
+        shutdown: CancellationToken::new(),
+        follows_global_mode: mode_override.is_none(),
     });
 
     // 后台静默加载该会话工作区的 MCP Server
@@ -412,7 +462,11 @@ async fn spawn_session_actor(
     let fwd_state = state.clone();
     let fwd_broadcast = state.broadcast_tx.clone();
     tokio::spawn(async move {
-        while let Some(notif) = notif_rx.recv().await {
+        while let Some(notif) = tokio::select! {
+            biased;
+            _ = fwd_actor.shutdown.cancelled() => None,
+            notif = notif_rx.recv() => notif,
+        } {
             fwd_actor.touch();
             let mut automation_touched = false;
             {
@@ -470,6 +524,17 @@ async fn spawn_session_actor(
                         live.streaming_reasoning.clear();
                         live.active_tool = None;
                     }
+                    ServerNotification::TaskFinished => {
+                        live.streaming_text.clear();
+                        live.streaming_reasoning.clear();
+                        live.active_tool = None;
+                        live.pending_approval = None;
+                        live.pending_question = None;
+                        let mut queue = fwd_actor.cancel_queue.lock().unwrap();
+                        queue.pop_front();
+                        live.is_running = !queue.is_empty();
+                        live.queued_count = queue.len().saturating_sub(1);
+                    }
                     ServerNotification::EventAppended { event } => {
                         live.events.push(event.clone());
                         match &event.kind {
@@ -485,17 +550,6 @@ async fn spawn_session_actor(
                                 if tool_name == "automation" {
                                     automation_touched = true;
                                 }
-                            }
-                            EventKind::TurnFinished { .. } => {
-                                live.streaming_text.clear();
-                                live.streaming_reasoning.clear();
-                                live.active_tool = None;
-                                live.pending_approval = None;
-                                live.pending_question = None;
-                                let mut q = fwd_actor.cancel_queue.lock().unwrap();
-                                q.pop_front();
-                                live.is_running = !q.is_empty();
-                                live.queued_count = q.len().saturating_sub(1);
                             }
                             _ => {}
                         }
@@ -518,8 +572,37 @@ async fn spawn_session_actor(
     let worker_notif_tx = notif_tx.clone();
     tokio::spawn(async move {
         let mut runtime = runtime;
-        while let Some(task) = task_rx.recv().await {
+        let mut project_trusted = gcode_core::is_project_trusted(&worker_actor.workspace);
+        while let Some(task) = tokio::select! {
+            biased;
+            _ = worker_actor.shutdown.cancelled() => None,
+            task = task_rx.recv() => task,
+        } {
             worker_actor.touch();
+            let trusted_now = gcode_core::is_project_trusted(&worker_actor.workspace);
+            if trusted_now != project_trusted || matches!(task, SessionTask::RefreshProjectTrust) {
+                project_trusted = trusted_now;
+                runtime.refresh_project_trust().await;
+                let current_profile = worker_actor.live.read().await.current_profile.clone();
+                let settings = gcode_models::load_provider_settings(&runtime.workspace_root);
+                let resolved = current_profile
+                    .or(settings.default_profile)
+                    .and_then(|name| {
+                        resolve_profile(&runtime.workspace_root, &name)
+                            .ok()
+                            .map(|cfg| (name, cfg))
+                    });
+                let (profile, config) = resolved
+                    .map(|(name, config)| (Some(name), config))
+                    .unwrap_or_else(|| (None, default_fallback_config()));
+                runtime.switch_model(&config, &worker_notif_tx);
+                let tools = collect_tools_dto(&runtime);
+                let mcp_status = runtime.mcp_manager.format_status();
+                let mut live = worker_actor.live.write().await;
+                live.current_profile = profile;
+                live.tools = tools;
+                live.mcp_status = mcp_status;
+            }
             match task {
                 SessionTask::Prompt {
                     turn_id,
@@ -528,20 +611,69 @@ async fn spawn_session_actor(
                     cancel,
                     done_tx,
                 } => {
-                    let res = runtime
-                        .run_turn_with_images(turn_id, prompt, images, cancel, &worker_notif_tx)
-                        .await;
-                    let outcome = match res {
-                        Ok(_) => Ok(extract_last_assistant_summary(&runtime.store.active_events())),
-                        Err(e) => {
-                            let msg = format!("执行异常: {e}");
-                            let _ = worker_notif_tx
-                                .send(ServerNotification::StatusMessage { message: msg.clone() });
-                            emit_turn_finished(&worker_notif_tx);
-                            Err(msg)
-                        }
+                    let previous_mode = runtime.policy.mode();
+                    let mode = if done_tx.is_some() {
+                        automation_permission(
+                            &runtime.workspace_root,
+                            gcode_core::is_project_trusted,
+                        )
+                        .map(Some)
+                    } else {
+                        Ok(None)
                     };
+                    let res = match mode {
+                        Ok(mode) => {
+                            if let Some(mode) = mode {
+                                runtime.policy.set_mode(mode);
+                            }
+                            let result = runtime
+                                .run_turn_with_images(
+                                    turn_id,
+                                    prompt,
+                                    images,
+                                    cancel,
+                                    &worker_notif_tx,
+                                )
+                                .await;
+                            if mode.is_some() {
+                                runtime.policy.set_mode(previous_mode);
+                            }
+                            result
+                        }
+                        Err(error) => Err(anyhow::Error::msg(error)),
+                    };
+                    let _ = worker_notif_tx.send(ServerNotification::TaskFinished);
+                    if let Err(err) = &res {
+                        let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
+                            message: format!("执行异常: {err}"),
+                        });
+                    }
                     if let Some(tx) = done_tx {
+                        let outcome = res.map_err(|e| e.to_string()).and_then(|_| {
+                            let events = runtime.store.events();
+                            let current = events
+                                .iter()
+                                .rposition(|ev| {
+                                    matches!(ev.kind, EventKind::TurnStarted { .. })
+                                        && ev.turn_id == turn_id
+                                })
+                                .map(|start| &events[start..])
+                                .unwrap_or_default();
+                            if let Some(error) =
+                                current.iter().rev().find_map(|ev| match &ev.kind {
+                                    EventKind::Error { message } => Some(message.clone()),
+                                    EventKind::TurnFinished { aborted: true } => {
+                                        Some("任务已取消".into())
+                                    }
+                                    _ => None,
+                                })
+                            {
+                                return Err(error);
+                            }
+                            extract_last_assistant_summary(current)
+                                .map(Some)
+                                .ok_or_else(|| "任务未生成最终回复".into())
+                        });
                         let _ = tx.send(outcome);
                     }
                 }
@@ -576,22 +708,28 @@ async fn spawn_session_actor(
                             let old_sid = worker_actor.session_id.read().await.clone();
                             let new_sid = report.new_session_id.clone();
                             *worker_actor.session_id.write().await = new_sid.clone();
-                            *worker_actor.turn_counter.lock().unwrap() = 0;
                             {
                                 let mut map = worker_state.sessions.write().await;
-                                if let Some(a) = map.remove(&(worker_actor.workspace.clone(), old_sid.clone())) {
-                                    map.insert((worker_actor.workspace.clone(), new_sid.clone()), a);
+                                if let Some(a) =
+                                    map.remove(&(worker_actor.workspace.clone(), old_sid.clone()))
+                                {
+                                    map.insert(
+                                        (worker_actor.workspace.clone(), new_sid.clone()),
+                                        a,
+                                    );
                                 }
                             }
                             {
                                 let mut av = worker_state.active_view.write().await;
-                                if av.workspace == worker_actor.workspace && av.session_id == old_sid {
+                                if av.workspace == worker_actor.workspace
+                                    && av.session_id == old_sid
+                                {
                                     av.session_id = new_sid.clone();
                                 }
                             }
                             let events = runtime.store.active_events();
-                            let _ = worker_notif_tx
-                                .send(ServerNotification::SessionRebuilt { events });
+                            let _ =
+                                worker_notif_tx.send(ServerNotification::SessionRebuilt { events });
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
                                 message: format!(
                                     "已完成交接并切换至干净新会话 `{}`",
@@ -607,7 +745,11 @@ async fn spawn_session_actor(
                     }
                     emit_turn_finished(&worker_notif_tx);
                 }
-                SessionTask::Undo => {
+                SessionTask::Undo { cancel } => {
+                    if cancel.is_cancelled() {
+                        emit_turn_finished(&worker_notif_tx);
+                        continue;
+                    }
                     match runtime.undo_last_turn(&worker_notif_tx) {
                         Ok(rep) => {
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
@@ -620,10 +762,16 @@ async fn spawn_session_actor(
                             });
                         }
                     }
-                    *worker_actor.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
                     emit_turn_finished(&worker_notif_tx);
                 }
-                SessionTask::Fork { target_turn_id } => {
+                SessionTask::Fork {
+                    target_turn_id,
+                    cancel,
+                } => {
+                    if cancel.is_cancelled() {
+                        emit_turn_finished(&worker_notif_tx);
+                        continue;
+                    }
                     match runtime.rollback_to_turn(target_turn_id, &worker_notif_tx) {
                         Ok(rep) => {
                             let _ = worker_notif_tx.send(ServerNotification::StatusMessage {
@@ -636,7 +784,6 @@ async fn spawn_session_actor(
                             });
                         }
                     }
-                    *worker_actor.turn_counter.lock().unwrap() = runtime.store.last_turn_id();
                     emit_turn_finished(&worker_notif_tx);
                 }
                 SessionTask::SwitchModel { profile, model_id } => {
@@ -679,6 +826,7 @@ async fn spawn_session_actor(
                     live.tools = tools;
                     live.mcp_status = mcp_status;
                 }
+                SessionTask::RefreshProjectTrust => {}
             }
         }
     });
@@ -695,6 +843,11 @@ async fn get_or_create_actor(
 ) -> Result<Arc<SessionActor>> {
     let clean = clean_canonical_path(workspace);
     let key = (clean.clone(), session_id.to_string());
+    if let Some(existing) = state.sessions.read().await.get(&key).cloned() {
+        existing.touch();
+        return Ok(existing);
+    }
+    let _creation = state.actor_creation.lock().await;
     if let Some(existing) = state.sessions.read().await.get(&key).cloned() {
         existing.touch();
         return Ok(existing);
@@ -754,7 +907,13 @@ async fn evict_idle_actors(state: &Arc<ServerState>) {
         if map.len() <= MAX_CACHED_ACTORS {
             break;
         }
-        map.remove(&k);
+        if let Some(actor) = map.get(&k)
+            && Arc::strong_count(actor) == 3
+            && actor.live.try_read().is_ok_and(|live| !live.is_running)
+            && let Some(actor) = map.remove(&k)
+        {
+            actor.shutdown.cancel();
+        }
     }
 }
 
@@ -763,10 +922,27 @@ async fn get_active_actor(state: &Arc<ServerState>) -> Result<Arc<SessionActor>>
     get_or_create_actor(state, &av.workspace, &av.session_id, None, None).await
 }
 
+fn automation_permission(
+    workspace: &Path,
+    is_trusted: impl FnOnce(&Path) -> bool,
+) -> Result<PermissionMode, String> {
+    if is_trusted(workspace) {
+        Ok(PermissionMode::Yolo)
+    } else {
+        Err(format!(
+            "自动化任务需要先信任工作区：{}",
+            workspace.display()
+        ))
+    }
+}
+
 async fn trigger_automation_run(
     state: Arc<ServerState>,
     task_id: String,
 ) -> std::result::Result<String, String> {
+    if state.automation_lease.is_none() {
+        return Err("另一个 gcode 实例正在管理自动化任务".into());
+    }
     let Some(task) = state.automations.get(&task_id) else {
         return Err("未找到指定定时任务".to_string());
     };
@@ -774,26 +950,22 @@ async fn trigger_automation_run(
     if !ws.is_dir() {
         return Err(format!("任务工作区目录不存在: {}", ws.display()));
     }
+    let mode = automation_permission(&ws, gcode_core::is_project_trusted)?;
     if !is_no_project_path(&ws) {
         register_known_workspace(&ws);
     }
 
     let now = Utc::now();
-    let session_id = format!(
-        "auto_{}_{:03}",
-        now.format("%Y%m%d_%H%M%S"),
-        now.timestamp_subsec_millis()
-    );
-    let run_id = format!(
-        "run_{}_{:03}",
-        now.format("%Y%m%d_%H%M%S"),
-        now.timestamp_subsec_millis()
-    );
+    let unique_suffix = uuid::Uuid::new_v4().simple();
+    let session_id = format!("auto_{}_{}", now.format("%Y%m%d_%H%M%S"), unique_suffix);
+    let run_id = format!("run_{unique_suffix}");
 
-    if !state
-        .automations
-        .mark_run_started(&task.id, &run_id, &session_id, &ws.display().to_string())
-    {
+    if !state.automations.mark_run_started(
+        &task.id,
+        &run_id,
+        &session_id,
+        &ws.display().to_string(),
+    ) {
         return Err("该任务正在运行中，请稍候".to_string());
     }
 
@@ -818,39 +990,35 @@ async fn trigger_automation_run(
     let bg_sid = session_id.clone();
     let bg_run_id = run_id.clone();
     tokio::spawn(async move {
-        let actor_res = get_or_create_actor(
-            &bg_state,
-            &ws,
-            &bg_sid,
-            bg_task.profile.clone(),
-            Some(PermissionMode::Yolo),
-        )
-        .await;
+        let actor_res =
+            get_or_create_actor(&bg_state, &ws, &bg_sid, bg_task.profile.clone(), Some(mode)).await;
         match actor_res {
             Ok(actor) => {
-                let turn_id = {
-                    let mut tc = actor.turn_counter.lock().unwrap();
-                    *tc += 1;
-                    *tc
-                };
                 let cancel = CancellationToken::new();
-                {
-                    let mut q = actor.cancel_queue.lock().unwrap();
-                    q.push_back(cancel.clone());
-                }
-                {
-                    let mut live = actor.live.write().await;
-                    live.is_running = true;
-                }
                 let (done_tx, done_rx) = oneshot::channel();
-                let _ = actor.task_tx.send(SessionTask::Prompt {
-                    turn_id,
-                    prompt: bg_task.prompt.clone(),
-                    images: Vec::new(),
-                    cancel,
-                    done_tx: Some(done_tx),
-                });
-                match done_rx.await {
+                let _ = actor
+                    .enqueue(cancel.clone(), false, |turn| {
+                        *turn += 1;
+                        SessionTask::Prompt {
+                            turn_id: *turn,
+                            prompt: bg_task.prompt.clone(),
+                            images: Vec::new(),
+                            cancel: cancel.clone(),
+                            done_tx: Some(done_tx),
+                        }
+                    })
+                    .await;
+                let run_timeout = tokio::time::sleep(std::time::Duration::from_secs(15 * 60));
+                tokio::pin!(run_timeout);
+                tokio::pin!(done_rx);
+                let run_result = tokio::select! {
+                    result = &mut done_rx => result,
+                    _ = &mut run_timeout => {
+                        cancel.cancel();
+                        Ok(Err("定时任务超时，已请求取消".into()))
+                    }
+                };
+                match run_result {
                     Ok(Ok(summary)) => {
                         bg_state.automations.mark_run_finished(
                             &bg_task.id,
@@ -904,20 +1072,48 @@ async fn trigger_automation_run(
     Ok(session_id)
 }
 
+fn claim_automation_scheduler() -> Result<Option<std::fs::File>> {
+    let path = AutomationStore::default_path().with_extension("scheduler.lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 /// 启动内嵌或独立的 `gcode-server`（HTTP REST + WebSocket），返回实际监听地址与后台句柄。
 pub async fn start_server(
     workspace: PathBuf,
     profile_opt: Option<String>,
     bind_addr: SocketAddr,
+    access_token: String,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    anyhow::ensure!(
+        bind_addr.ip().is_loopback(),
+        "gcode-server requires a loopback address"
+    );
+    anyhow::ensure!(
+        access_token.len() >= 32 && access_token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "access token must contain at least 32 hexadecimal characters"
+    );
     let workspace = clean_canonical_path(&workspace);
     register_known_workspace(&workspace);
 
-    let gcode_cfg = load_gcode_config(&workspace);
+    let gcode_cfg = load_global_gcode_config();
     let initial_mode = gcode_cfg
         .default_mode
         .as_deref()
         .and_then(PermissionMode::parse)
+        .filter(|mode| *mode != PermissionMode::Yolo)
         .unwrap_or_default();
     let initial_effort = gcode_cfg
         .default_reasoning_effort
@@ -927,6 +1123,10 @@ pub async fn start_server(
 
     let (broadcast_tx, _) = broadcast::channel::<String>(512);
     let automations = Arc::new(AutomationStore::load_default());
+    let automation_lease = claim_automation_scheduler()?;
+    if automation_lease.is_some() {
+        automations.recover_stale_running(automations::now_ms().saturating_add(1))?;
+    }
 
     let state = Arc::new(ServerState {
         active_view: RwLock::new(ActiveView {
@@ -934,11 +1134,13 @@ pub async fn start_server(
             session_id: String::new(),
         }),
         sessions: RwLock::new(HashMap::new()),
+        actor_creation: tokio::sync::Mutex::new(()),
         global_mode: std::sync::RwLock::new(initial_mode),
         global_effort: Arc::new(std::sync::RwLock::new(initial_effort)),
         global_profile: std::sync::RwLock::new(profile_opt.clone()),
         broadcast_tx: broadcast_tx.clone(),
         automations,
+        automation_lease,
         quota_cache: Arc::new(quota::QuotaCache::new()),
     });
 
@@ -962,7 +1164,10 @@ pub async fn start_server(
 
     // 后台定时任务调度循环：每 15 秒扫描一次到点任务
     let sched_state = state.clone();
-    tokio::spawn(async move {
+    let scheduler = async move {
+        if sched_state.automation_lease.is_none() {
+            return std::future::pending::<()>().await;
+        }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         loop {
             interval.tick().await;
@@ -972,73 +1177,32 @@ pub async fn start_server(
                 let _ = trigger_automation_run(sched_state.clone(), id).await;
             }
         }
-    });
+    };
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
-    let app = Router::new()
-        .route("/api/health", get(|| async { Json(serde_json::json!({ "ok": true })) }))
-        .route("/api/state", get(get_state))
-        .route("/api/quota", get(get_quota))
-        .route("/api/prompt", post(post_prompt))
-        .route("/api/abort", post(post_abort))
-        .route("/api/approval", post(post_approval))
-        .route("/api/question", post(post_question))
-        .route("/api/settings/model", post(post_model))
-        .route("/api/settings/mode", post(post_mode))
-        .route("/api/settings/reasoning", post(post_reasoning))
-        .route("/api/settings/profiles", post(post_upsert_profile))
-        .route("/api/settings/profiles/delete", post(post_delete_profile))
-        .route("/api/extensions/toggle", post(post_toggle_extension))
-        .route("/api/workspace", post(post_workspace))
-        .route("/api/workspace/no_project", post(post_no_project))
-        .route("/api/projects/create", post(post_create_project))
-        .route("/api/projects/remove", post(post_remove_project))
-        .route("/api/sessions/new", post(post_new_session))
-        .route("/api/sessions/switch", post(post_switch_session))
-        .route("/api/sessions/open", post(post_open_session))
-        .route("/api/sessions/rename", post(post_rename_session))
-        .route("/api/sessions/pin", post(post_pin_session))
-        .route("/api/sessions/duplicate", post(post_duplicate_session))
-        .route("/api/sessions/delete", post(post_delete_session))
-        .route("/api/sessions/export", post(post_export_session))
-        .route("/api/automations", get(get_automations).post(post_upsert_automation))
-        .route("/api/automations/toggle", post(post_toggle_automation))
-        .route("/api/automations/delete", post(post_delete_automation))
-        .route("/api/automations/run", post(post_run_automation))
-        .route("/api/reveal", post(post_reveal_path))
-        .route("/api/open_url", post(post_open_url))
-        .route("/api/web_preview", get(get_web_preview))
-        .route("/api/media", get(get_media))
-        .route("/api/file", get(get_file_preview))
-        .route(
-            "/api/attachments",
-            post(post_attachment).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
-        )
-        .route("/api/turns/undo", post(post_undo))
-        .route("/api/turns/fork", post(post_fork))
-        .route("/api/compact", post(post_compact))
-        .route("/api/handoff", post(post_handoff))
-        .route("/api/memory/inbox", get(get_memory_inbox))
-        .route("/api/memory/inbox/action", post(post_memory_inbox_action))
-        .route("/api/git/changes", get(get_git_changes))
-        .route("/ws", get(ws_handler))
-        .layer(cors)
-        .with_state(state);
+    let app = routes::router(state, access_token);
 
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        tokio::select! {
+            _ = axum::serve(listener, app) => {}
+            _ = scheduler => {}
+        }
     });
 
     Ok((local_addr, handle))
 }
 
-async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct SnapshotQuery {
+    known_workspace: Option<String>,
+    known_session: Option<String>,
+}
+
+async fn get_state(
+    State(state): State<Arc<ServerState>>,
+    Query(query): Query<SnapshotQuery>,
+) -> impl IntoResponse {
     let av = state.active_view.read().await.clone();
     let actor = match get_or_create_actor(&state, &av.workspace, &av.session_id, None, None).await {
         Ok(a) => a,
@@ -1070,17 +1234,46 @@ async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
         }
     }
 
-    let live = actor.live.read().await.clone();
+    let workspace = av.workspace.clone();
+    let metadata = tokio::task::spawn_blocking(move || {
+        let ws_path = workspace.as_path();
+        let cfg = load_gcode_config(ws_path);
+        let skills = collect_skill_items(ws_path, &cfg.disabled_skills);
+        let (projects, recent) = collect_projects_and_recent(ws_path);
+        let sessions = projects
+            .iter()
+            .find(|p| p.path == ws_path.to_string_lossy())
+            .map(|p| p.sessions.clone())
+            .unwrap_or_default();
+        let (profiles, items) = collect_profile_items(ws_path);
+        let reminder = gcode_core::compute_reflect_reminder(ws_path);
+        (
+            cfg, skills, sessions, projects, recent, profiles, items, reminder,
+        )
+    })
+    .await;
+    let Ok((
+        cfg,
+        skills,
+        sessions,
+        projects,
+        recent_threads,
+        available_profiles,
+        profile_items,
+        reminder,
+    )) = metadata
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     let ws_path = av.workspace.as_path();
-    let cfg = load_gcode_config(ws_path);
-    let mut tools = live.tools;
+    let live = actor.live.read().await;
+    let workspace = ws_path.display().to_string();
+    let events_included = query.known_workspace.as_deref() != Some(workspace.as_str())
+        || query.known_session.as_deref() != Some(av.session_id.as_str());
+    let mut tools = live.tools.clone();
     for t in &mut tools {
         t.enabled = !cfg.disabled_tools.iter().any(|d| d == &t.name);
     }
-    let skills = collect_skill_items(ws_path, &cfg.disabled_skills);
-    let sessions = collect_workspace_sessions(ws_path);
-    let (projects, recent_threads) = collect_projects_and_recent(ws_path);
-    let (available_profiles, profile_items) = collect_profile_items(ws_path);
     let is_no_project = is_no_project_path(ws_path);
     let workspace_name = if is_no_project {
         "无项目".to_string()
@@ -1090,15 +1283,15 @@ async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| ws_path.display().to_string())
     };
-    let reminder = gcode_core::compute_reflect_reminder(ws_path);
 
     let snap = AppStateSnapshot {
-        workspace: ws_path.display().to_string(),
+        workspace,
         workspace_name,
         is_no_project,
         current_session_id: av.session_id,
-        model_id: live.model_id,
-        current_profile: live.current_profile,
+        project_trusted: gcode_core::is_project_trusted(ws_path),
+        model_id: live.model_id.clone(),
+        current_profile: live.current_profile.clone(),
         available_profiles,
         profile_items,
         permission_mode: actor.policy.mode().label().to_string(),
@@ -1106,20 +1299,25 @@ async fn get_state(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
         context_window: live.context_window,
         is_running: live.is_running,
         queued_count: live.queued_count,
-        streaming_text: live.streaming_text,
-        streaming_reasoning: live.streaming_reasoning,
-        active_tool: live.active_tool,
+        streaming_text: live.streaming_text.clone(),
+        streaming_reasoning: live.streaming_reasoning.clone(),
+        active_tool: live.active_tool.clone(),
         running_sessions,
-        last_usage: live.last_usage,
-        events: live.events,
+        last_usage: live.last_usage.clone(),
+        events: if events_included {
+            live.events.clone()
+        } else {
+            Vec::new()
+        },
+        events_included,
         sessions,
         projects,
         recent_threads,
         tools,
         skills,
-        mcp_status: live.mcp_status,
-        pending_approval: live.pending_approval,
-        pending_question: live.pending_question,
+        mcp_status: live.mcp_status.clone(),
+        pending_approval: live.pending_approval.clone(),
+        pending_question: live.pending_question.clone(),
         inbox_count: reminder.inbox_count,
         reflect_due_count: if reminder.due {
             reminder.new_feedback_count
@@ -1146,7 +1344,25 @@ async fn get_quota(
 }
 
 async fn get_automations(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    Json(serde_json::json!({ "tasks": state.automations.list() }))
+    #[derive(Serialize)]
+    struct TaskWithTrust {
+        #[serde(flatten)]
+        task: automations::AutomationTask,
+        workspace_trusted: bool,
+    }
+    let tasks: Vec<_> = state
+        .automations
+        .list()
+        .into_iter()
+        .map(|task| {
+            let workspace_trusted = gcode_core::is_project_trusted(Path::new(&task.workspace));
+            TaskWithTrust {
+                task,
+                workspace_trusted,
+            }
+        })
+        .collect();
+    Json(serde_json::json!({ "tasks": tasks }))
 }
 
 async fn post_upsert_automation(
@@ -1171,7 +1387,10 @@ async fn post_upsert_automation(
     }
     let task = state.automations.upsert(req);
     broadcast_automations_updated(&state.broadcast_tx);
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "task": task })))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "task": task })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1187,7 +1406,10 @@ async fn post_toggle_automation(
     match state.automations.toggle(&req.id, req.enabled) {
         Some(task) => {
             broadcast_automations_updated(&state.broadcast_tx);
-            (StatusCode::OK, Json(serde_json::json!({ "ok": true, "task": task })))
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "task": task })),
+            )
         }
         None => (
             StatusCode::NOT_FOUND,
@@ -1287,7 +1509,7 @@ struct PromptReq {
 
 async fn post_prompt(
     State(state): State<Arc<ServerState>>,
-    Json(req): Json<PromptReq>,
+    Json(mut req): Json<PromptReq>,
 ) -> impl IntoResponse {
     let mut trimmed = req.prompt.trim().to_string();
     if trimmed.is_empty() && req.images.is_empty() {
@@ -1310,13 +1532,37 @@ async fn post_prompt(
         }
     };
 
-    if req.interrupt {
-        let q = actor.cancel_queue.lock().unwrap();
-        if let Some(c) = q.front() {
-            c.cancel();
-        }
+    if req.images.len() > 8 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "单轮最多附加 8 张图片" })),
+        );
     }
-
+    for image in &mut req.images {
+        use gcode_protocol::{image_mime_from_path, paths::resolve_path_under_root};
+        let path = Path::new(&image.path);
+        let resolved = resolve_path_under_root(&actor.workspace, path).or_else(|err| {
+            if path.is_absolute() {
+                resolve_path_under_root(&attachment_dir(), path)
+            } else {
+                Err(err)
+            }
+        });
+        let Ok(path) = resolved else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "附件路径不在授权范围内" })),
+            );
+        };
+        let Some(mime) = image_mime_from_path(&path) else {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Json(serde_json::json!({ "error": "不支持的附件格式" })),
+            );
+        };
+        image.mime_type = mime.to_owned();
+        image.path = path.to_string_lossy().into_owned();
+    }
     if trimmed == "/handoff" || trimmed.starts_with("/handoff ") {
         let hint = trimmed
             .strip_prefix("/handoff")
@@ -1324,352 +1570,45 @@ async fn post_prompt(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let cancel = CancellationToken::new();
-        let (is_running, queued_count) = {
-            let mut q = actor.cancel_queue.lock().unwrap();
-            q.push_back(cancel.clone());
-            (true, q.len().saturating_sub(1))
-        };
+        if let Err(status) = actor
+            .enqueue(cancel.clone(), req.interrupt, |_| SessionTask::Handoff {
+                goal_hint: hint,
+                cancel,
+            })
+            .await
         {
-            let mut live = actor.live.write().await;
-            live.is_running = is_running;
-            live.queued_count = queued_count;
+            return (
+                status,
+                Json(serde_json::json!({ "error": "无法将任务加入会话队列" })),
+            );
         }
-        let _ = actor.task_tx.send(SessionTask::Handoff {
-            goal_hint: hint,
-            cancel,
-        });
         return (StatusCode::OK, Json(serde_json::json!({ "handoff": true })));
     }
 
-    let turn_id = {
-        let mut tc = actor.turn_counter.lock().unwrap();
-        *tc += 1;
-        *tc
-    };
+    let mut turn_id = 0;
     let cancel = CancellationToken::new();
-    let (is_running, queued_count) = {
-        let mut q = actor.cancel_queue.lock().unwrap();
-        q.push_back(cancel.clone());
-        (true, q.len().saturating_sub(1))
-    };
+    if let Err(status) = actor
+        .enqueue(cancel.clone(), req.interrupt, |turn| {
+            *turn += 1;
+            turn_id = *turn;
+            SessionTask::Prompt {
+                turn_id,
+                prompt: trimmed,
+                images: req.images,
+                cancel,
+                done_tx: None,
+            }
+        })
+        .await
     {
-        let mut live = actor.live.write().await;
-        live.is_running = is_running;
-        live.queued_count = queued_count;
-    }
-
-    let _ = actor.task_tx.send(SessionTask::Prompt {
-        turn_id,
-        prompt: trimmed,
-        images: req.images,
-        cancel,
-        done_tx: None,
-    });
-    (StatusCode::OK, Json(serde_json::json!({ "turn_id": turn_id })))
-}
-
-#[derive(Deserialize)]
-struct MediaQuery {
-    path: String,
-    #[serde(default)]
-    workspace: Option<String>,
-}
-
-/// 只读文本/文档文件预览接口（供桌面端右侧预览栏查看代码与 Markdown，单次上限 512 KB）。
-async fn get_file_preview(
-    State(state): State<Arc<ServerState>>,
-    Query(q): Query<MediaQuery>,
-) -> impl IntoResponse {
-    let raw = q.path.trim();
-    if raw.is_empty() {
         return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "empty file path" })),
+            status,
+            Json(serde_json::json!({ "error": "无法将任务加入会话队列" })),
         );
     }
-    // 去掉 #L10-L20 等行号锚点与 file:/// 前缀
-    let no_hash = raw.split('#').next().unwrap_or(raw).trim();
-    let cleaned = if let Some(rest) = no_hash.strip_prefix("file:///") {
-        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
-            rest.to_string()
-        } else {
-            format!("/{rest}")
-        }
-    } else if let Some(rest) = no_hash.strip_prefix("file://") {
-        rest.to_string()
-    } else {
-        no_hash.to_string()
-    };
-
-    let candidate = PathBuf::from(&cleaned);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        let ws = match q.workspace.filter(|s| !s.trim().is_empty()) {
-            Some(w) => PathBuf::from(w),
-            None => state.active_view.read().await.workspace.clone(),
-        };
-        ws.join(candidate)
-    };
-
-    let meta = match tokio::fs::metadata(&resolved).await {
-        Ok(m) if m.is_file() => m,
-        Ok(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "路径不是普通文件" })),
-            );
-        }
-        Err(_) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": format!("文件不存在: {}", resolved.display()) })),
-            );
-        }
-    };
-
-    const MAX_PREVIEW_BYTES: usize = 512 * 1024;
-    let total_bytes = meta.len() as usize;
-    let bytes = match tokio::fs::read(&resolved).await {
-        Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("读取文件失败: {e}") })),
-            );
-        }
-    };
-    let slice = if bytes.len() > MAX_PREVIEW_BYTES {
-        &bytes[..MAX_PREVIEW_BYTES]
-    } else {
-        &bytes[..]
-    };
-    // 简单检测二进制文件（前 8KB 内含 NUL 字节）
-    let probe_len = slice.len().min(8192);
-    if slice[..probe_len].contains(&0) {
-        return (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Json(serde_json::json!({ "error": "该文件为二进制文件，无法以文本预览" })),
-        );
-    }
-
-    let content = String::from_utf8_lossy(slice).to_string();
-    let line_count = content.lines().count();
-    let name = resolved
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    let ext = resolved
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
     (
         StatusCode::OK,
-        Json(serde_json::json!({
-            "path": resolved.to_string_lossy().to_string(),
-            "name": name,
-            "ext": ext,
-            "content": content,
-            "truncated": total_bytes > MAX_PREVIEW_BYTES,
-            "line_count": line_count,
-        })),
-    )
-}
-
-/// 只读本地媒体文件服务（图片 + 视频），支持 HTTP `Range`（206）以供 `<video>` 自由拖动进度条。
-async fn get_media(
-    State(state): State<Arc<ServerState>>,
-    Query(q): Query<MediaQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let raw = q.path.trim();
-    if raw.is_empty() {
-        return (StatusCode::BAD_REQUEST, "empty media path").into_response();
-    }
-    // 兼容 file:///C:/... 或 file:///path 格式
-    let cleaned = if let Some(rest) = raw.strip_prefix("file:///") {
-        // Windows 盘符路径 file:///C:/... 去掉前导斜杠；Unix 保留 /
-        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
-            rest.to_string()
-        } else {
-            format!("/{rest}")
-        }
-    } else if let Some(rest) = raw.strip_prefix("file://") {
-        rest.to_string()
-    } else {
-        raw.to_string()
-    };
-
-    let candidate = PathBuf::from(&cleaned);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        let ws = match q.workspace.filter(|s| !s.trim().is_empty()) {
-            Some(w) => PathBuf::from(w),
-            None => state.active_view.read().await.workspace.clone(),
-        };
-        ws.join(candidate)
-    };
-
-    let Some(mime) = media_mime_from_path(&resolved) else {
-        return (
-            StatusCode::FORBIDDEN,
-            "unsupported media extension (only image/video files are served)",
-        )
-            .into_response();
-    };
-
-    let meta = match tokio::fs::metadata(&resolved).await {
-        Ok(m) if m.is_file() => m,
-        _ => return (StatusCode::NOT_FOUND, "media file not found").into_response(),
-    };
-    let total_len = meta.len();
-
-    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
-        && let Some((start, end)) = parse_http_byte_range(range_val, total_len)
-    {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let chunk_len = (end - start + 1).min(4 * 1024 * 1024);
-        let actual_end = start + chunk_len - 1;
-        let Ok(mut file) = tokio::fs::File::open(&resolved).await else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to open media").into_response();
-        };
-        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-            return (StatusCode::RANGE_NOT_SATISFIABLE, "seek failed").into_response();
-        }
-        let mut buf = vec![0u8; chunk_len as usize];
-        if file.read_exact(&mut buf).await.is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
-        }
-        return Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, chunk_len.to_string())
-            .header(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{actual_end}/{total_len}"),
-            )
-            .header(header::CACHE_CONTROL, "private, max-age=3600")
-            .body(Body::from(buf))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    }
-
-    match tokio::fs::read(&resolved).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, bytes.len().to_string())
-            .header(header::CACHE_CONTROL, "private, max-age=3600")
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed to read media").into_response(),
-    }
-}
-
-fn parse_http_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
-    if total == 0 {
-        return None;
-    }
-    let spec = header_val.trim().strip_prefix("bytes=")?;
-    let first = spec.split(',').next()?.trim();
-    let (s_part, e_part) = first.split_once('-')?;
-    if s_part.is_empty() {
-        let suffix: u64 = e_part.parse().ok()?;
-        let start = total.saturating_sub(suffix);
-        return Some((start, total - 1));
-    }
-    let start: u64 = s_part.parse().ok()?;
-    if start >= total {
-        return None;
-    }
-    let end = if e_part.is_empty() {
-        total - 1
-    } else {
-        e_part.parse::<u64>().ok()?.min(total - 1)
-    };
-    if start > end {
-        return None;
-    }
-    Some((start, end))
-}
-
-#[derive(Deserialize)]
-struct UploadAttachmentReq {
-    data_base64: String,
-    mime_type: String,
-}
-
-/// 接收前端粘贴或拖入的截图，落盘至 `~/.gcode/attachments/` 并返回本地路径引用。
-async fn post_attachment(Json(req): Json<UploadAttachmentReq>) -> impl IntoResponse {
-    let ext = match req.mime_type.trim().to_ascii_lowercase().as_str() {
-        "image/png" => "png",
-        "image/jpeg" | "image/jpg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        other => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("不支持的图片 MIME: {other}") })),
-            );
-        }
-    };
-    let raw_b64 = req
-        .data_base64
-        .split_once(",")
-        .map(|(_, rhs)| rhs)
-        .unwrap_or(&req.data_base64);
-    let Some(bytes) = decode_base64(raw_b64) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "无效的 base64 图片数据" })),
-        );
-    };
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({ "error": format!("图片大小超限（上限 {} MB）", MAX_IMAGE_BYTES / 1024 / 1024) })),
-        );
-    }
-
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = home.join(".gcode").join("attachments");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("创建附件目录失败: {e}") })),
-        );
-    }
-    static ATT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = ATT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let ts = Utc::now().timestamp_millis();
-    let filename = format!("att_{ts}_{seq}.{ext}");
-    let dest = dir.join(filename);
-    if let Err(e) = tokio::fs::write(&dest, &bytes).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("写入附件失败: {e}") })),
-        );
-    }
-    let normalized_mime = match ext {
-        "jpg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        _ => "image/png",
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "path": dest.to_string_lossy().to_string(),
-            "mime_type": normalized_mime,
-        })),
+        Json(serde_json::json!({ "turn_id": turn_id })),
     )
 }
 
@@ -1785,18 +1724,18 @@ async fn post_mode(
 ) -> impl IntoResponse {
     if let Some(m) = PermissionMode::parse(&req.mode) {
         *state.global_mode.write().unwrap() = m;
-        persist_global_preferences(None, None, Some(m.label().to_string()), None);
-        if let Ok(actor) = get_active_actor(&state).await {
-            actor.policy.set_mode(m);
-            if m == PermissionMode::Yolo
-                && let Some(pending) = actor.live.write().await.pending_approval.take()
-            {
-                actor
-                    .approval_broker
-                    .resolve(&pending.call_id, ApprovalOutcome::AllowOnce);
+        if m != PermissionMode::Yolo {
+            persist_global_preferences(None, None, Some(m.label().to_string()), None);
+        }
+        for actor in state.sessions.read().await.values() {
+            if actor.follows_global_mode {
+                actor.policy.set_mode(m);
             }
         }
-        (StatusCode::OK, Json(serde_json::json!({ "mode": m.label() })))
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "mode": m.label() })),
+        )
     } else {
         (
             StatusCode::BAD_REQUEST,
@@ -1817,7 +1756,10 @@ async fn post_reasoning(
     if let Some(e) = ReasoningEffort::parse(&req.effort) {
         *state.global_effort.write().unwrap() = e;
         persist_global_preferences(None, None, None, Some(e.label().to_string()));
-        (StatusCode::OK, Json(serde_json::json!({ "effort": e.label() })))
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "effort": e.label() })),
+        )
     } else {
         (
             StatusCode::BAD_REQUEST,
@@ -1878,7 +1820,9 @@ async fn post_upsert_profile(
     if name.is_empty() || primary_model.is_empty() || base_url.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "提供商名称、至少一个模型 ID 和 Base URL 均不能为空" })),
+            Json(
+                serde_json::json!({ "error": "提供商名称、至少一个模型 ID 和 Base URL 均不能为空" }),
+            ),
         );
     }
 
@@ -1909,7 +1853,10 @@ async fn post_upsert_profile(
         }
     }
 
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "name": name })))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "name": name })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1958,6 +1905,55 @@ async fn switch_active_view_to_session(
 #[derive(Deserialize)]
 struct WorkspaceReq {
     path: String,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceTrustReq {
+    workspace: String,
+    trusted: bool,
+    automation_id: Option<String>,
+}
+
+async fn post_workspace_trust(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<WorkspaceTrustReq>,
+) -> impl IntoResponse {
+    let workspace = clean_canonical_path(Path::new(&req.workspace));
+    let allowed = if let Some(id) = req.automation_id {
+        req.trusted
+            && state
+                .automations
+                .get(&id)
+                .is_some_and(|task| clean_canonical_path(Path::new(&task.workspace)) == workspace)
+    } else {
+        workspace == state.active_view.read().await.workspace
+    };
+    if !allowed || !workspace.is_dir() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "工作区已切换或任务配置已变更" })),
+        );
+    }
+    match gcode_core::set_project_trusted(&workspace, req.trusted) {
+        Ok(()) => {
+            for ((root, _), actor) in state.sessions.read().await.iter() {
+                if *root == workspace {
+                    if !req.trusted
+                        && let Some(active) = actor.cancel_queue.lock().unwrap().front()
+                    {
+                        active.cancel();
+                    }
+                    let _ = actor.task_tx.send(SessionTask::RefreshProjectTrust);
+                }
+            }
+            broadcast_automations_updated(&state.broadcast_tx);
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
 }
 
 async fn post_workspace(
@@ -2113,6 +2109,7 @@ async fn post_new_session(
 #[derive(Deserialize)]
 struct OpenSessionReq {
     workspace: String,
+    #[serde(deserialize_with = "deserialize_session_id")]
     session_id: String,
 }
 
@@ -2128,6 +2125,12 @@ async fn post_open_session(
         );
         return Json(serde_json::json!({ "ok": false, "error": "目录不存在" }));
     }
+    if !gcode_protocol::workspace_sessions_dir(&clean)
+        .join(format!("{}.jsonl", req.session_id))
+        .is_file()
+    {
+        return Json(serde_json::json!({ "ok": false, "error": "会话不存在" }));
+    }
     if !is_no_project_path(&clean) {
         register_known_workspace(&clean);
     }
@@ -2141,6 +2144,7 @@ async fn post_open_session(
 #[derive(Deserialize)]
 struct RenameSessionReq {
     workspace: String,
+    #[serde(deserialize_with = "deserialize_session_id")]
     session_id: String,
     title: String,
 }
@@ -2153,7 +2157,11 @@ async fn post_rename_session(
     let mut meta = load_session_meta(&ws);
     let entry = meta.entry(req.session_id).or_default();
     let trimmed = req.title.trim().to_string();
-    entry.title = if trimmed.is_empty() { None } else { Some(trimmed) };
+    entry.title = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    };
     save_session_meta(&ws, &meta);
     Json(serde_json::json!({ "ok": true }))
 }
@@ -2161,6 +2169,7 @@ async fn post_rename_session(
 #[derive(Deserialize)]
 struct PinSessionReq {
     workspace: String,
+    #[serde(deserialize_with = "deserialize_session_id")]
     session_id: String,
     pinned: bool,
 }
@@ -2182,8 +2191,8 @@ async fn post_duplicate_session(
     Json(req): Json<OpenSessionReq>,
 ) -> impl IntoResponse {
     let clean = clean_canonical_path(Path::new(&req.workspace));
-    let src_path = gcode_protocol::workspace_sessions_dir(&clean)
-        .join(format!("{}.jsonl", req.session_id));
+    let src_path =
+        gcode_protocol::workspace_sessions_dir(&clean).join(format!("{}.jsonl", req.session_id));
     if !src_path.exists() {
         broadcast_global_status(
             &state.broadcast_tx,
@@ -2234,22 +2243,34 @@ async fn post_delete_session(
     Json(req): Json<OpenSessionReq>,
 ) -> impl IntoResponse {
     let clean = clean_canonical_path(Path::new(&req.workspace));
-    // 如果该会话正在运行，先取消并移出缓存
-    if let Some(actor) = state
-        .sessions
-        .write()
-        .await
-        .remove(&(clean.clone(), req.session_id.clone()))
+    let _creation = state.actor_creation.lock().await;
     {
-        let q = actor.cancel_queue.lock().unwrap();
-        for c in q.iter() {
-            c.cancel();
+        let mut sessions = state.sessions.write().await;
+        let key = (clean.clone(), req.session_id.clone());
+        if let Some(actor) = sessions.get(&key) {
+            let live = actor.live.write().await;
+            if live.is_running {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "error": "请先停止会话中的任务" })),
+                );
+            }
+            actor.shutdown.cancel();
         }
+        sessions.remove(&key);
     }
-    let file_path = gcode_protocol::workspace_sessions_dir(&clean)
-        .join(format!("{}.jsonl", req.session_id));
-    let _ = std::fs::remove_file(&file_path);
+    let file_path =
+        gcode_protocol::workspace_sessions_dir(&clean).join(format!("{}.jsonl", req.session_id));
+    if let Err(err) = std::fs::remove_file(&file_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        );
+    }
     remove_session_meta(&clean, &req.session_id);
+    drop(_creation);
 
     let av = state.active_view.read().await.clone();
     if clean == av.workspace && req.session_id == av.session_id {
@@ -2266,14 +2287,20 @@ async fn post_delete_session(
             });
         let _ = switch_active_view_to_session(&state, clean, next_sid).await;
     }
-    Json(serde_json::json!({ "ok": true }))
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
 
 async fn post_export_session(Json(req): Json<OpenSessionReq>) -> impl IntoResponse {
     let ws = clean_canonical_path(Path::new(&req.workspace));
-    let file_path = gcode_protocol::workspace_sessions_dir(&ws)
-        .join(format!("{}.jsonl", req.session_id));
-    match EventStore::open_or_create(&file_path) {
+    let file_path =
+        gcode_protocol::workspace_sessions_dir(&ws).join(format!("{}.jsonl", req.session_id));
+    if !file_path.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "会话不存在" })),
+        );
+    }
+    match EventStore::open_readonly(&file_path) {
         Ok(store) => {
             let md = render_events_to_markdown(&store.active_events());
             (StatusCode::OK, Json(serde_json::json!({ "markdown": md })))
@@ -2364,7 +2391,10 @@ struct WebPreviewQuery {
 
 async fn get_web_preview(Query(q): Query<WebPreviewQuery>) -> impl IntoResponse {
     match web_preview::fetch_web_preview(&q.url).await {
-        Ok(dto) => (StatusCode::OK, Json(serde_json::to_value(dto).unwrap_or_default())),
+        Ok(dto) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(dto).unwrap_or_default()),
+        ),
         Err(msg) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "error": msg })),
@@ -2374,7 +2404,26 @@ async fn get_web_preview(Query(q): Query<WebPreviewQuery>) -> impl IntoResponse 
 
 #[derive(Deserialize)]
 struct SwitchSessionReq {
+    #[serde(deserialize_with = "deserialize_session_id")]
     session_id: String,
+}
+
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn deserialize_session_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let id = String::deserialize(deserializer)?;
+    if !valid_session_id(&id) {
+        return Err(serde::de::Error::custom("无效的会话 ID"));
+    }
+    Ok(id)
 }
 
 async fn post_switch_session(
@@ -2389,13 +2438,7 @@ async fn post_switch_session(
 }
 
 async fn post_undo(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    if let Ok(actor) = get_active_actor(&state).await {
-        let cancel = CancellationToken::new();
-        actor.cancel_queue.lock().unwrap().push_back(cancel);
-        actor.live.write().await.is_running = true;
-        let _ = actor.task_tx.send(SessionTask::Undo);
-    }
-    Json(serde_json::json!({ "ok": true }))
+    enqueue_control(&state, |_, cancel| SessionTask::Undo { cancel }).await
 }
 
 #[derive(Deserialize)]
@@ -2407,26 +2450,19 @@ async fn post_fork(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<ForkReq>,
 ) -> impl IntoResponse {
-    if let Ok(actor) = get_active_actor(&state).await {
-        let cancel = CancellationToken::new();
-        actor.cancel_queue.lock().unwrap().push_back(cancel);
-        actor.live.write().await.is_running = true;
-        let _ = actor.task_tx.send(SessionTask::Fork {
-            target_turn_id: req.target_turn_id,
-        });
-    }
-    Json(serde_json::json!({ "ok": true }))
+    enqueue_control(&state, |_, cancel| SessionTask::Fork {
+        target_turn_id: req.target_turn_id,
+        cancel,
+    })
+    .await
 }
 
 async fn post_compact(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
-    if let Ok(actor) = get_active_actor(&state).await {
-        let turn_id = *actor.turn_counter.lock().unwrap();
-        let cancel = CancellationToken::new();
-        actor.cancel_queue.lock().unwrap().push_back(cancel.clone());
-        actor.live.write().await.is_running = true;
-        let _ = actor.task_tx.send(SessionTask::Compact { turn_id, cancel });
-    }
-    Json(serde_json::json!({ "ok": true }))
+    enqueue_control(&state, |turn_id, cancel| SessionTask::Compact {
+        turn_id,
+        cancel,
+    })
+    .await
 }
 
 #[derive(Deserialize, Default)]
@@ -2443,15 +2479,28 @@ async fn post_handoff(
         .and_then(|Json(r)| r.goal)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    if let Ok(actor) = get_active_actor(&state).await {
-        let cancel = CancellationToken::new();
-        actor.cancel_queue.lock().unwrap().push_back(cancel.clone());
-        actor.live.write().await.is_running = true;
-        let _ = actor
-            .task_tx
-            .send(SessionTask::Handoff { goal_hint, cancel });
+    enqueue_control(&state, |_, cancel| SessionTask::Handoff {
+        goal_hint,
+        cancel,
+    })
+    .await
+}
+
+async fn enqueue_control(
+    state: &Arc<ServerState>,
+    task: impl FnOnce(u64, CancellationToken) -> SessionTask,
+) -> Response {
+    let Ok(actor) = get_active_actor(state).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let cancel = CancellationToken::new();
+    match actor
+        .enqueue(cancel.clone(), false, |turn| task(*turn, cancel))
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(status) => status.into_response(),
     }
-    Json(serde_json::json!({ "ok": true }))
 }
 
 #[derive(Serialize)]
@@ -2606,7 +2655,7 @@ async fn get_git_changes(State(state): State<Arc<ServerState>>) -> impl IntoResp
         let diff_raw = hidden_git_cmd()
             .arg("-C")
             .arg(&ws)
-            .args(["diff", "--no-color"])
+            .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv"])
             .output()
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -2642,16 +2691,18 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.broadcast_tx.subscribe();
 
-    let send_task = tokio::spawn(async move {
+    let send_events = async move {
         while let Ok(msg) = rx.recv().await {
             if sender.send(WsMessage::Text(msg.into())).await.is_err() {
                 break;
             }
         }
-    });
-
-    while let Some(Ok(_)) = receiver.next().await {}
-    send_task.abort();
+        let _ = sender.send(WsMessage::Close(None)).await;
+    };
+    tokio::select! {
+        _ = send_events => {}
+        _ = async { while let Some(Ok(_)) = receiver.next().await {} } => {}
+    }
 }
 
 async fn build_runtime_for_workspace(
@@ -2664,10 +2715,11 @@ async fn build_runtime_for_workspace(
     load_mcp_now: bool,
 ) -> Result<(AgentRuntime, String, Option<String>)> {
     let gcode_cfg = load_gcode_config(workspace);
-    let effective_profile = profile_opt.or_else(|| gcode_cfg.default_profile.clone());
+    let provider_settings = gcode_models::load_provider_settings(workspace);
+    let effective_profile = profile_opt.or(provider_settings.default_profile);
 
     let (config, resolved_profile_name) = if let Some(p) = &effective_profile {
-        match resolve_provider_model(workspace, p, gcode_cfg.default_model.as_deref()) {
+        match resolve_provider_model(workspace, p, provider_settings.default_model.as_deref()) {
             Ok(cfg) => (cfg, Some(p.clone())),
             Err(_) => (default_fallback_config(), None),
         }
@@ -2685,9 +2737,14 @@ async fn build_runtime_for_workspace(
 
     let sessions_dir = gcode_protocol::workspace_sessions_dir(workspace);
     let (mut store, session_id, resumed) = if let Some(explicit_id) = target_session_id {
+        anyhow::ensure!(valid_session_id(explicit_id), "无效的会话 ID");
         let path = sessions_dir.join(format!("{explicit_id}.jsonl"));
         let existed = path.exists();
-        (EventStore::open_or_create(&path)?, explicit_id.to_string(), existed)
+        (
+            EventStore::open_or_create(&path)?,
+            explicit_id.to_string(),
+            existed,
+        )
     } else if continue_latest
         && let Ok(Some((id, path))) = EventStore::find_latest_session_path(workspace)
     {
@@ -2820,7 +2877,7 @@ fn collect_skill_items(workspace_root: &Path, disabled_skills: &[String]) -> Vec
 
 fn collect_profile_items(workspace: &Path) -> (Vec<String>, Vec<ProfileItemDto>) {
     let global_cfg = load_global_gcode_config();
-    let merged_cfg = load_gcode_config(workspace);
+    let merged_cfg = gcode_models::load_provider_settings(workspace);
     let available = list_available_profiles(workspace);
     let items = available
         .iter()
@@ -2857,6 +2914,7 @@ fn collect_profile_items(workspace: &Path) -> (Vec<String>, Vec<ProfileItemDto>)
                         protocol: match c.protocol {
                             ApiProtocol::Anthropic => "anthropic".to_string(),
                             ApiProtocol::OpenAiResponses => "responses".to_string(),
+                            ApiProtocol::Gemini => "gemini".to_string(),
                             ApiProtocol::OpenAiCompatible => "openai".to_string(),
                         },
                         has_api_key: !c.api_key.trim().is_empty(),
@@ -3016,7 +3074,10 @@ fn render_events_to_markdown(events: &[SessionEvent]) -> String {
             } => {
                 let status = if *is_error { "FAILED" } else { "OK" };
                 let snippet: String = output.chars().take(400).collect();
-                out.push(format!("> Tool `{tool_name}` ({status}): `{}`", snippet.replace('\n', " ")));
+                out.push(format!(
+                    "> Tool `{tool_name}` ({status}): `{}`",
+                    snippet.replace('\n', " ")
+                ));
             }
             _ => {}
         }
@@ -3056,7 +3117,10 @@ fn collect_projects_and_recent(
     let scratch_dir = no_project_workspace_dir();
     let mut workspaces = load_known_workspaces();
     workspaces.retain(|p| clean_canonical_path(p) != scratch_dir);
-    if clean_cur != scratch_dir && !workspaces.iter().any(|p| clean_canonical_path(p) == clean_cur)
+    if clean_cur != scratch_dir
+        && !workspaces
+            .iter()
+            .any(|p| clean_canonical_path(p) == clean_cur)
     {
         workspaces.insert(0, clean_cur.clone());
     }
@@ -3140,16 +3204,7 @@ fn extract_last_usage(events: &[SessionEvent]) -> TokenUsage {
 }
 
 fn emit_turn_finished(tx: &mpsc::UnboundedSender<ServerNotification>) {
-    let _ = tx.send(ServerNotification::EventAppended {
-        event: SessionEvent {
-            seq: 0,
-            timestamp: Utc::now(),
-            turn_id: 0,
-            step_id: None,
-            ignorable: true,
-            kind: EventKind::TurnFinished { aborted: false },
-        },
-    });
+    let _ = tx.send(ServerNotification::TaskFinished);
 }
 
 fn clean_canonical_path(path: &Path) -> PathBuf {
@@ -3165,4 +3220,21 @@ fn clean_canonical_path(path: &Path) -> PathBuf {
         }
     }
     resolved
+}
+
+#[cfg(test)]
+mod automation_permission_tests {
+    use super::*;
+    use gcode_core::PermissionDecision;
+
+    #[test]
+    fn trusted_automation_can_run_shell_and_write_reports() {
+        let project = Path::new("daily-digest");
+        assert!(automation_permission(project, |_| false).is_err());
+        let mode = automation_permission(project, |checked| checked == project).unwrap();
+        let policy = PermissionPolicy::load_for_workspace(project);
+        policy.set_mode(mode);
+        assert_eq!(policy.evaluate("shell"), PermissionDecision::Allow);
+        assert_eq!(policy.evaluate("write_file"), PermissionDecision::Allow);
+    }
 }

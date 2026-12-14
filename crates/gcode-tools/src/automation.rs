@@ -211,37 +211,63 @@ impl AutomationStore {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         let now = now_ms();
-        let mut dirty = false;
         for t in &mut tasks {
-            if t.last_status.as_deref() == Some("running") {
-                t.last_status = Some("failed".to_string());
-                dirty = true;
-            }
-            for r in &mut t.recent_runs {
-                if r.status == "running" {
-                    r.status = "failed".to_string();
-                    r.finished_at_ms = Some(now);
-                    r.error = Some("服务重启导致任务中断".to_string());
-                    dirty = true;
-                }
-            }
             if t.next_run_at_ms.is_none() && t.enabled {
                 t.next_run_at_ms = compute_next_run_ms(t, now);
             }
         }
-        let store = Self {
+        Self {
             path,
             tasks: RwLock::new(tasks),
             last_mtime_ms: AtomicU64::new(mtime),
-        };
-        if dirty {
-            store.persist();
         }
-        store
+    }
+
+    /// 由调度器在确认旧执行器已退出后调用。仅恢复早于截止时间的运行，
+    /// 返回已恢复的任务数。无启动时间的旧记录按时间戳 0 处理。
+    pub fn recover_stale_running(&self, started_before_ms: u64) -> std::io::Result<usize> {
+        self.reload_if_changed();
+        let now = now_ms();
+        let mut guard = self.tasks.write().unwrap();
+        let mut tasks = guard.clone();
+        let mut recovered = 0;
+        for task in &mut tasks {
+            let latest_started = task
+                .recent_runs
+                .iter()
+                .filter(|run| run.status == "running")
+                .map(|run| run.started_at_ms)
+                .chain(task.last_run_at_ms)
+                .max()
+                .unwrap_or(0);
+            let mut changed = false;
+            for run in &mut task.recent_runs {
+                if run.status == "running" && run.started_at_ms < started_before_ms {
+                    run.status = "failed".into();
+                    run.finished_at_ms = Some(now);
+                    run.error = Some("服务重启导致任务中断".into());
+                    changed = true;
+                }
+            }
+            if task.last_status.as_deref() == Some("running") && latest_started < started_before_ms
+            {
+                task.last_status = Some("failed".into());
+                task.last_run_at_ms = Some(now);
+                task.next_run_at_ms = compute_next_run_ms(task, now);
+                changed = true;
+            }
+            recovered += usize::from(changed);
+        }
+        if recovered > 0 {
+            self.write_tasks(&tasks)?;
+            *guard = tasks;
+        }
+        Ok(recovered)
     }
 
     /// 如果磁盘上的 `automations.json` 被其他工具（例如 AI 调用 `automation` 工具）修改，则热重载。
     pub fn reload_if_changed(&self) -> bool {
+        let mut guard = self.tasks.write().unwrap();
         let disk_mtime = file_mtime_ms(&self.path);
         let prev = self.last_mtime_ms.load(Ordering::Relaxed);
         if disk_mtime == 0 || disk_mtime == prev {
@@ -251,7 +277,6 @@ impl AutomationStore {
             && let Ok(mut disk_tasks) = serde_json::from_str::<Vec<AutomationTask>>(&raw)
         {
             let now = now_ms();
-            let mut guard = self.tasks.write().unwrap();
             // 保留内存中正在运行中的状态，避免外部写入覆盖正在进行的 run
             for dt in &mut disk_tasks {
                 if let Some(mem) = guard.iter().find(|m| m.id == dt.id)
@@ -273,16 +298,25 @@ impl AutomationStore {
     }
 
     fn persist(&self) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let guard = self.tasks.read().unwrap();
-        if let Ok(json) = serde_json::to_string_pretty(&*guard)
-            && std::fs::write(&self.path, json).is_ok()
-        {
+        let _ = self.write_tasks(&guard);
+    }
+
+    fn write_tasks(&self, tasks: &[AutomationTask]) -> std::io::Result<()> {
+        let (mut file, temp_path) = open_store_temp_file(&self.path)?;
+        let result = (|| {
+            serde_json::to_writer_pretty(&mut file, tasks)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp_path, &self.path)?;
             self.last_mtime_ms
                 .store(file_mtime_ms(&self.path), Ordering::Relaxed);
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
         }
+        result
     }
 
     pub fn list(&self) -> Vec<AutomationTask> {
@@ -432,17 +466,23 @@ impl AutomationStore {
         let now = now_ms();
         let status = if success { "success" } else { "failed" }.to_string();
         let mut guard = self.tasks.write().unwrap();
-        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
-            task.last_status = Some(status.clone());
-            task.last_run_at_ms = Some(now);
-            task.next_run_at_ms = compute_next_run_ms(task, now);
-            if let Some(rec) = task.recent_runs.iter_mut().find(|r| r.run_id == run_id) {
-                rec.status = status;
-                rec.finished_at_ms = Some(now);
-                rec.summary = summary;
-                rec.error = error;
-            }
-        }
+        let Some(task) = guard.iter_mut().find(|t| t.id == task_id) else {
+            return;
+        };
+        let Some(rec) = task
+            .recent_runs
+            .first_mut()
+            .filter(|r| r.run_id == run_id && r.status == "running")
+        else {
+            return;
+        };
+        rec.status = status.clone();
+        rec.finished_at_ms = Some(now);
+        rec.summary = summary;
+        rec.error = error;
+        task.last_status = Some(status);
+        task.last_run_at_ms = Some(now);
+        task.next_run_at_ms = compute_next_run_ms(task, now);
         drop(guard);
         self.persist();
     }
@@ -461,6 +501,22 @@ impl AutomationStore {
             .map(|t| t.id.clone())
             .collect()
     }
+}
+
+fn open_store_temp_file(path: &std::path::Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = format!("tmp-{}-{}", std::process::id(), next_automation_id());
+    let temp = path.with_extension(name);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    Ok((file, temp))
 }
 
 #[derive(Deserialize)]
@@ -707,6 +763,41 @@ impl Tool for AutomationTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_load_is_passive_and_stale_recovery_is_explicit() {
+        let path = std::env::temp_dir().join(format!("gcode_recover_{}.json", std::process::id()));
+        let store = AutomationStore::load_from_path(path.clone());
+        let task = store.upsert(
+            serde_json::from_value(json!({
+                "name": "recover", "workspace": ".", "prompt": "test", "schedule_kind": "interval"
+            }))
+            .unwrap(),
+        );
+        assert!(store.mark_run_started(&task.id, "old", "session", "."));
+        let original = std::fs::read(&path).unwrap();
+        let reopened = AutomationStore::load_from_path(path.clone());
+        let running = reopened.get(&task.id).unwrap();
+        assert_eq!(running.last_status.as_deref(), Some("running"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let started = running.last_run_at_ms.unwrap();
+        assert_eq!(reopened.recover_stale_running(started).unwrap(), 0);
+        assert_eq!(reopened.recover_stale_running(started + 1).unwrap(), 1);
+        assert_eq!(reopened.recover_stale_running(started + 1).unwrap(), 0);
+        let recovered = AutomationStore::load_from_path(path.clone())
+            .get(&task.id)
+            .unwrap();
+        assert_eq!(recovered.last_status.as_deref(), Some("failed"));
+        assert!(recovered.recent_runs[0].finished_at_ms.is_some());
+        assert!(recovered.next_run_at_ms.is_some());
+        assert!(reopened.mark_run_started(&task.id, "new", "session", "."));
+        reopened.mark_run_finished(&task.id, "old", true, None, None);
+        assert_eq!(
+            reopened.get(&task.id).unwrap().last_status.as_deref(),
+            Some("running")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn interval_schedule_computes_next_run() {

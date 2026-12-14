@@ -89,21 +89,52 @@ impl Tool for GrepTool {
             None => None,
         };
 
-        let workspace_root = ctx.workspace_root.clone();
+        let workspace_root = match ctx.workspace_root.canonicalize() {
+            Ok(root) => root,
+            Err(e) => {
+                return ToolOutput {
+                    content: e.to_string(),
+                    is_error: true,
+                    images: Vec::new(),
+                };
+            }
+        };
         let res = tokio::task::spawn_blocking(move || {
             let mut hits = Vec::new();
-            for entry in WalkBuilder::new(&root).build().flatten() {
+            for entry in WalkBuilder::new(&root)
+                .follow_links(false)
+                .filter_entry({
+                    let workspace_root = workspace_root.clone();
+                    move |entry| {
+                        gcode_protocol::paths::resolve_path_under_root(
+                            &workspace_root,
+                            entry.path(),
+                        )
+                        .is_ok()
+                    }
+                })
+                .build()
+                .flatten()
+            {
                 if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                     continue;
                 }
                 let path = entry.path();
                 if let Some(matcher) = &glob_matcher {
-                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
                     if !matcher.is_match(name) && !matcher.is_match(path) {
                         continue;
                     }
                 }
-                let Ok(text) = std::fs::read_to_string(path) else {
+                let Ok(checked) =
+                    gcode_protocol::paths::resolve_path_under_root(&workspace_root, path)
+                else {
+                    continue;
+                };
+                let Ok(text) = std::fs::read_to_string(checked) else {
                     continue;
                 };
                 let rel = path
@@ -164,8 +195,14 @@ impl Tool for GlobTool {
             description: "按通配符查找工作区内的文件路径（自动尊重 .gitignore）。".to_string(),
             parameters: build_object_schema(
                 vec![
-                    ("pattern", json!({ "type": "string", "description": "路径通配符，例如 `**/*.rs`" })),
-                    ("path", json!({ "type": "string", "description": "可选起始子目录，默认工作区根目录" })),
+                    (
+                        "pattern",
+                        json!({ "type": "string", "description": "路径通配符，例如 `**/*.rs`" }),
+                    ),
+                    (
+                        "path",
+                        json!({ "type": "string", "description": "可选起始子目录，默认工作区根目录" }),
+                    ),
                 ],
                 vec!["pattern"],
             ),
@@ -206,10 +243,33 @@ impl Tool for GlobTool {
             }
         };
 
-        let workspace_root = ctx.workspace_root.clone();
+        let workspace_root = match ctx.workspace_root.canonicalize() {
+            Ok(root) => root,
+            Err(e) => {
+                return ToolOutput {
+                    content: e.to_string(),
+                    is_error: true,
+                    images: Vec::new(),
+                };
+            }
+        };
         let res = tokio::task::spawn_blocking(move || {
             let mut files = Vec::new();
-            for entry in WalkBuilder::new(&root).build().flatten() {
+            for entry in WalkBuilder::new(&root)
+                .follow_links(false)
+                .filter_entry({
+                    let workspace_root = workspace_root.clone();
+                    move |entry| {
+                        gcode_protocol::paths::resolve_path_under_root(
+                            &workspace_root,
+                            entry.path(),
+                        )
+                        .is_ok()
+                    }
+                })
+                .build()
+                .flatten()
+            {
                 if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                     continue;
                 }

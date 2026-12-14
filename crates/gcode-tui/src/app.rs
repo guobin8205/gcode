@@ -8,7 +8,9 @@ use crossterm::event::{
     Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use gcode_core::compaction::estimate_text_tokens;
 use gcode_core::{
     AgentRuntime, ApprovalOutcome, ChannelApprovalHandler, ChannelQuestionHandler, EventStore,
@@ -72,26 +74,126 @@ struct SlashCommandDef {
 }
 
 const SLASH_COMMANDS: &[SlashCommandDef] = &[
-    SlashCommandDef { cmd: "/compact", args_hint: "", desc: "静默记忆落盘并压缩上下文", needs_arg: false },
-    SlashCommandDef { cmd: "/undo", args_hint: "", desc: "撤销上一轮对话并还原 Git 快照", needs_arg: false },
-    SlashCommandDef { cmd: "/turns", args_hint: "", desc: "查看活跃历史轮次与快照状态", needs_arg: false },
-    SlashCommandDef { cmd: "/fork", args_hint: "<轮次号>", desc: "回滚至指定轮次执行前", needs_arg: true },
-    SlashCommandDef { cmd: "/yolo", args_hint: "", desc: "切换为全自动免确认模式", needs_arg: false },
-    SlashCommandDef { cmd: "/plan", args_hint: "", desc: "切换为只读规划模式（禁止改文件/跑命令）", needs_arg: false },
-    SlashCommandDef { cmd: "/mode", args_hint: "<auto|yolo|plan|ask>", desc: "切换权限模式", needs_arg: true },
-    SlashCommandDef { cmd: "/model", args_hint: "[profile]", desc: "查看可用模型配置或热切换模型", needs_arg: false },
-    SlashCommandDef { cmd: "/sessions", args_hint: "[id]", desc: "查看历史会话列表或热切换会话", needs_arg: false },
-    SlashCommandDef { cmd: "/resume", args_hint: "<id>", desc: "按 ID 热切换到历史会话", needs_arg: true },
-    SlashCommandDef { cmd: "/mcp", args_hint: "", desc: "查看已挂载的 MCP Server 与工具列表", needs_arg: false },
-    SlashCommandDef { cmd: "/stats", args_hint: "", desc: "查看当前会话 Token、缓存与工具统计", needs_arg: false },
-    SlashCommandDef { cmd: "/copy", args_hint: "[all]", desc: "复制最后回复（或全部记录）到剪贴板", needs_arg: false },
-    SlashCommandDef { cmd: "/tools", args_hint: "", desc: "列出当前已加载的所有可用工具", needs_arg: false },
-    SlashCommandDef { cmd: "/expand", args_hint: "", desc: "展开/折叠历史工具调用与输出明细 (Ctrl+O / F3)", needs_arg: false },
-    SlashCommandDef { cmd: "/thinking", args_hint: "", desc: "展开/折叠思考过程 (Tab)", needs_arg: false },
-    SlashCommandDef { cmd: "/mouse", args_hint: "", desc: "开关鼠标捕获 (F2)", needs_arg: false },
-    SlashCommandDef { cmd: "/clear", args_hint: "", desc: "清空当前屏幕显示", needs_arg: false },
-    SlashCommandDef { cmd: "/help", args_hint: "", desc: "查看全部命令与快捷键", needs_arg: false },
-    SlashCommandDef { cmd: "/quit", args_hint: "", desc: "退出 gcode", needs_arg: false },
+    SlashCommandDef {
+        cmd: "/compact",
+        args_hint: "",
+        desc: "静默记忆落盘并压缩上下文",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/undo",
+        args_hint: "",
+        desc: "撤销上一轮对话并还原 Git 快照",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/turns",
+        args_hint: "",
+        desc: "查看活跃历史轮次与快照状态",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/fork",
+        args_hint: "<轮次号>",
+        desc: "回滚至指定轮次执行前",
+        needs_arg: true,
+    },
+    SlashCommandDef {
+        cmd: "/yolo",
+        args_hint: "",
+        desc: "切换为全自动免确认模式",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/plan",
+        args_hint: "",
+        desc: "切换为只读规划模式（禁止改文件/跑命令）",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/mode",
+        args_hint: "<auto|yolo|plan|ask>",
+        desc: "切换权限模式",
+        needs_arg: true,
+    },
+    SlashCommandDef {
+        cmd: "/model",
+        args_hint: "[profile]",
+        desc: "查看可用模型配置或热切换模型",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/sessions",
+        args_hint: "[id]",
+        desc: "查看历史会话列表或热切换会话",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/resume",
+        args_hint: "<id>",
+        desc: "按 ID 热切换到历史会话",
+        needs_arg: true,
+    },
+    SlashCommandDef {
+        cmd: "/mcp",
+        args_hint: "",
+        desc: "查看已挂载的 MCP Server 与工具列表",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/stats",
+        args_hint: "",
+        desc: "查看当前会话 Token、缓存与工具统计",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/copy",
+        args_hint: "[all]",
+        desc: "复制最后回复（或全部记录）到剪贴板",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/tools",
+        args_hint: "",
+        desc: "列出当前已加载的所有可用工具",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/expand",
+        args_hint: "",
+        desc: "展开/折叠历史工具调用与输出明细 (Ctrl+O / F3)",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/thinking",
+        args_hint: "",
+        desc: "展开/折叠思考过程 (Tab)",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/mouse",
+        args_hint: "",
+        desc: "开关鼠标捕获 (F2)",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/clear",
+        args_hint: "",
+        desc: "清空当前屏幕显示",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/help",
+        args_hint: "",
+        desc: "查看全部命令与快捷键",
+        needs_arg: false,
+    },
+    SlashCommandDef {
+        cmd: "/quit",
+        args_hint: "",
+        desc: "退出 gcode",
+        needs_arg: false,
+    },
 ];
 
 /// 根据当前输入框文本筛选匹配的斜杠命令列表（仅当以 `/` 开头且为单行命令前缀时激活）。
@@ -246,7 +348,8 @@ impl TuiState {
         if let Some(TranscriptEntry::Thinking(buf)) = self.entries.last_mut() {
             buf.push_str(delta);
         } else {
-            self.entries.push(TranscriptEntry::Thinking(delta.to_string()));
+            self.entries
+                .push(TranscriptEntry::Thinking(delta.to_string()));
         }
     }
 
@@ -254,7 +357,8 @@ impl TuiState {
         if let Some(TranscriptEntry::Assistant(buf)) = self.entries.last_mut() {
             buf.push_str(delta);
         } else {
-            self.entries.push(TranscriptEntry::Assistant(delta.to_string()));
+            self.entries
+                .push(TranscriptEntry::Assistant(delta.to_string()));
         }
     }
 }
@@ -319,7 +423,9 @@ fn build_entries_from_events(
                 });
             }
             EventKind::TurnFinished { aborted: true } => {
-                entries.push(TranscriptEntry::SystemInfo("（该轮次曾被中断）".to_string()));
+                entries.push(TranscriptEntry::SystemInfo(
+                    "（该轮次曾被中断）".to_string(),
+                ));
             }
             EventKind::CompactionPerformed { .. } => {
                 entries.push(TranscriptEntry::SystemInfo(
@@ -390,7 +496,10 @@ pub async fn run_tui_with_runtime(
                     prompt,
                     cancel,
                 } => {
-                    if let Err(e) = runtime.run_turn(turn_id, prompt, cancel, &runtime_notif_tx).await {
+                    if let Err(e) = runtime
+                        .run_turn(turn_id, prompt, cancel, &runtime_notif_tx)
+                        .await
+                    {
                         let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
                             event: gcode_protocol::SessionEvent {
                                 seq: 0,
@@ -504,15 +613,22 @@ pub async fn run_tui_with_runtime(
                     let msg = if turns.is_empty() {
                         "当前没有活跃的历史轮次。".to_string()
                     } else {
-                        let mut lines = vec!["当前活跃轮次（可用 `/fork <轮次号>` 回滚至该轮之前）：".to_string()];
+                        let mut lines = vec![
+                            "当前活跃轮次（可用 `/fork <轮次号>` 回滚至该轮之前）：".to_string(),
+                        ];
                         for (tid, input, has_snap) in turns {
-                            let snap_tag = if has_snap { "[含快照]" } else { "[无快照]" };
+                            let snap_tag = if has_snap {
+                                "[含快照]"
+                            } else {
+                                "[无快照]"
+                            };
                             let preview: String = input.chars().take(48).collect();
                             lines.push(format!("  #{tid} {snap_tag} {preview}"));
                         }
                         lines.join("\n")
                     };
-                    let _ = runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
+                    let _ =
+                        runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
                     let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
                         event: gcode_protocol::SessionEvent {
                             seq: 0,
@@ -541,7 +657,9 @@ pub async fn run_tui_with_runtime(
                         ),
                         format!(
                             "  累计输入: {} tokens | 累计输出: {} tokens | 缓存命中: {} ({hit_pct}%)",
-                            s.total_prompt_tokens, s.total_completion_tokens, s.total_cache_hit_tokens
+                            s.total_prompt_tokens,
+                            s.total_completion_tokens,
+                            s.total_cache_hit_tokens
                         ),
                     ];
                     if total_tools > 0 {
@@ -595,7 +713,8 @@ pub async fn run_tui_with_runtime(
                             Err(e) => format!("切换模型失败: {e}"),
                         },
                     };
-                    let _ = runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
+                    let _ =
+                        runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
                     let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
                         event: gcode_protocol::SessionEvent {
                             seq: 0,
@@ -610,7 +729,9 @@ pub async fn run_tui_with_runtime(
                 WorkerTask::SessionsCmd(target) => {
                     let msg = match target {
                         None => match EventStore::list_sessions(&runtime.workspace_root) {
-                            Ok(list) if list.is_empty() => "当前工作区暂无历史会话记录。".to_string(),
+                            Ok(list) if list.is_empty() => {
+                                "当前工作区暂无历史会话记录。".to_string()
+                            }
                             Ok(list) => {
                                 let mut lines = vec![
                                     "历史会话列表（输入 `/resume <ID>` 热切换）：".to_string(),
@@ -630,7 +751,8 @@ pub async fn run_tui_with_runtime(
                             Err(e) => format!("切换会话失败: {e}"),
                         },
                     };
-                    let _ = runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
+                    let _ =
+                        runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
                     let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
                         event: gcode_protocol::SessionEvent {
                             seq: 0,
@@ -644,7 +766,8 @@ pub async fn run_tui_with_runtime(
                 }
                 WorkerTask::ShowMcp => {
                     let msg = runtime.mcp_manager.format_status();
-                    let _ = runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
+                    let _ =
+                        runtime_notif_tx.send(ServerNotification::StatusMessage { message: msg });
                     let _ = runtime_notif_tx.send(ServerNotification::EventAppended {
                         event: gcode_protocol::SessionEvent {
                             seq: 0,
@@ -698,7 +821,8 @@ pub async fn run_tui_with_runtime(
     let mut in_paste_burst = false;
 
     let res = loop {
-        if in_paste_burst && last_char_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(40)) {
+        if in_paste_burst && last_char_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(40))
+        {
             in_paste_burst = false;
         }
         if state.is_running() && state.last_tick.elapsed() >= Duration::from_millis(90) {
@@ -708,6 +832,7 @@ pub async fn run_tui_with_runtime(
 
         while let Ok(notif) = notif_rx.try_recv() {
             match notif {
+                ServerNotification::TaskFinished => {}
                 ServerNotification::StreamDelta {
                     text_delta,
                     reasoning_delta,
@@ -771,11 +896,7 @@ pub async fn run_tui_with_runtime(
                 ServerNotification::StatusMessage { message } => {
                     let msg_lines: Vec<String> = message.lines().map(str::to_string).collect();
                     if msg_lines.len() >= 5 {
-                        let title = msg_lines[0]
-                            .trim()
-                            .trim_matches('─')
-                            .trim()
-                            .to_string();
+                        let title = msg_lines[0].trim().trim_matches('─').trim().to_string();
                         state.entries.push(TranscriptEntry::CollapsiblePanel {
                             title,
                             lines: msg_lines[1..].to_vec(),
@@ -793,7 +914,9 @@ pub async fn run_tui_with_runtime(
                 }
                 ServerNotification::EventAppended { event } => match event.kind {
                     EventKind::TurnStarted { user_input, .. } => {
-                        if state.queued_inputs.front().map(String::as_str) == Some(user_input.as_str()) {
+                        if state.queued_inputs.front().map(String::as_str)
+                            == Some(user_input.as_str())
+                        {
                             state.queued_inputs.pop_front();
                         }
                         let already_shown = matches!(
@@ -810,7 +933,9 @@ pub async fn run_tui_with_runtime(
                         usage, tool_calls, ..
                     } => {
                         for tc in tool_calls {
-                            state.call_actions.insert(tc.id.clone(), summarize_tool_call(&tc));
+                            state
+                                .call_actions
+                                .insert(tc.id.clone(), summarize_tool_call(&tc));
                         }
                         if let Some(started) = state.stream_started.take() {
                             let secs = started.elapsed().as_secs_f64();
@@ -856,15 +981,20 @@ pub async fn run_tui_with_runtime(
                             state.activity = None;
                             state.queued_inputs.clear();
                         } else {
-                            state.activity = Some(("开始执行下一条排队指令…".to_string(), Instant::now()));
+                            state.activity =
+                                Some(("开始执行下一条排队指令…".to_string(), Instant::now()));
                         }
                         if aborted {
-                            state.entries.push(TranscriptEntry::SystemInfo("（上一轮执行已中断）".to_string()));
+                            state.entries.push(TranscriptEntry::SystemInfo(
+                                "（上一轮执行已中断）".to_string(),
+                            ));
                         }
                         state.auto_scroll = true;
                     }
                     EventKind::Error { message } => {
-                        state.entries.push(TranscriptEntry::SystemInfo(format!("错误: {message}")));
+                        state
+                            .entries
+                            .push(TranscriptEntry::SystemInfo(format!("错误: {message}")));
                         state.auto_scroll = true;
                     }
                     _ => {}
@@ -891,7 +1021,8 @@ pub async fn run_tui_with_runtime(
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
                         if point_in_rect(mouse.column, mouse.row, state.transcript_inner) {
-                            state.selection = Some(((mouse.column, mouse.row), (mouse.column, mouse.row)));
+                            state.selection =
+                                Some(((mouse.column, mouse.row), (mouse.column, mouse.row)));
                         } else {
                             state.selection = None;
                         }
@@ -913,12 +1044,8 @@ pub async fn run_tui_with_runtime(
                                 // 纯左键单击（容忍同行 1 格防抖）：命中可折叠工具块或思考块则原地切换展开/折叠
                                 toggle_click_target_at(&mut state, end.1);
                             } else if let Some(buf) = &state.last_frame_buf {
-                                let selected = extract_selected_text(
-                                    buf,
-                                    state.transcript_inner,
-                                    start,
-                                    end,
-                                );
+                                let selected =
+                                    extract_selected_text(buf, state.transcript_inner, start, end);
                                 let trimmed_sel = selected.trim();
                                 // 过滤误触单击抖动（至少选中 2 个非空白字符才复制），且通过标题栏短提示反馈，不污染对话流
                                 if trimmed_sel.chars().count() >= 2 {
@@ -930,7 +1057,8 @@ pub async fn run_tui_with_runtime(
                                             ));
                                         }
                                         Err(e) => {
-                                            state.toast = Some((format!("复制失败: {e}"), Instant::now()));
+                                            state.toast =
+                                                Some((format!("复制失败: {e}"), Instant::now()));
                                         }
                                     }
                                 }
@@ -950,408 +1078,77 @@ pub async fn run_tui_with_runtime(
             if let Event::Key(key) = ev
                 && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                for c in cancel_queue.drain(..) {
-                    c.cancel();
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    for c in cancel_queue.drain(..) {
+                        c.cancel();
+                    }
+                    break Ok(());
                 }
-                break Ok(());
-            }
 
-            if let Some(mut q) = state.pending_question.clone() {
-                match key.code {
-                    KeyCode::Up => {
-                        q.selected = if q.selected == 0 {
-                            q.options.len().saturating_sub(1)
-                        } else {
-                            q.selected - 1
-                        };
-                        state.pending_question = Some(q);
-                    }
-                    KeyCode::Down => {
-                        if !q.options.is_empty() {
-                            q.selected = (q.selected + 1) % q.options.len();
+                if let Some(mut q) = state.pending_question.clone() {
+                    match key.code {
+                        KeyCode::Up => {
+                            q.selected = if q.selected == 0 {
+                                q.options.len().saturating_sub(1)
+                            } else {
+                                q.selected - 1
+                            };
+                            state.pending_question = Some(q);
                         }
-                        state.pending_question = Some(q);
-                    }
-                    KeyCode::Char(c) if ('1'..='6').contains(&c) => {
-                        let idx = (c as usize) - ('1' as usize);
-                        if let Some(choice) = q.options.get(idx).cloned() {
+                        KeyCode::Down => {
+                            if !q.options.is_empty() {
+                                q.selected = (q.selected + 1) % q.options.len();
+                            }
+                            state.pending_question = Some(q);
+                        }
+                        KeyCode::Char(c) if ('1'..='6').contains(&c) => {
+                            let idx = (c as usize) - ('1' as usize);
+                            if let Some(choice) = q.options.get(idx).cloned() {
+                                if let Some(qb) = &question_broker {
+                                    qb.resolve(&q.call_id, Some(choice));
+                                }
+                                state.pending_question = None;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            let choice = q.options.get(q.selected).cloned();
                             if let Some(qb) = &question_broker {
-                                qb.resolve(&q.call_id, Some(choice));
+                                qb.resolve(&q.call_id, choice);
                             }
                             state.pending_question = None;
                         }
-                    }
-                    KeyCode::Enter => {
-                        let choice = q.options.get(q.selected).cloned();
-                        if let Some(qb) = &question_broker {
-                            qb.resolve(&q.call_id, choice);
+                        KeyCode::Esc => {
+                            if let Some(qb) = &question_broker {
+                                qb.resolve(&q.call_id, None);
+                            }
+                            state.pending_question = None;
                         }
-                        state.pending_question = None;
+                        _ => {}
                     }
-                    KeyCode::Esc => {
-                        if let Some(qb) = &question_broker {
-                            qb.resolve(&q.call_id, None);
-                        }
-                        state.pending_question = None;
-                    }
-                    _ => {}
+                    continue;
                 }
-                continue;
-            }
 
-            if let Some(approval) = state.pending_approval.clone() {
-                match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                        if let Some(broker) = &approval_broker {
-                            broker.resolve(&approval.call_id, ApprovalOutcome::AllowOnce);
-                        }
-                        state.pending_approval = None;
-                    }
-                    KeyCode::Char('a') | KeyCode::Char('A') => {
-                        if let Some(broker) = &approval_broker {
-                            broker.resolve(&approval.call_id, ApprovalOutcome::AllowSession);
-                        }
-                        state.pending_approval = None;
-                    }
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                        if let Some(broker) = &approval_broker {
-                            broker.resolve(&approval.call_id, ApprovalOutcome::Deny);
-                        }
-                        state.pending_approval = None;
-                    }
-                    KeyCode::F(3) => {
-                    state.show_tools = !state.show_tools;
-                    state.toggled_tool_groups.clear();
-                    state.toast = Some((
-                        if state.show_tools {
-                            "工具明细: 已全部展开".to_string()
-                        } else {
-                            "工具明细: 已全部折叠".to_string()
-                        },
-                        Instant::now(),
-                    ));
-                }
-                KeyCode::BackTab => {
-                        let next = state.permission_mode.cycle();
-                        state.permission_mode = next;
-                        policy.set_mode(next);
-                        state.entries.push(TranscriptEntry::SystemInfo(format!(
-                            "已实时切换权限模式 → {}",
-                            next.label()
-                        )));
-                        if next == PermissionMode::Yolo {
+                if let Some(approval) = state.pending_approval.clone() {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                             if let Some(broker) = &approval_broker {
                                 broker.resolve(&approval.call_id, ApprovalOutcome::AllowOnce);
                             }
                             state.pending_approval = None;
                         }
-                    }
-                    KeyCode::Up => {
-                        state.auto_scroll = false;
-                        state.scroll_offset = state.scroll_offset.saturating_sub(2);
-                    }
-                    KeyCode::Down => {
-                        state.scroll_offset = state.scroll_offset.saturating_add(2);
-                    }
-                    KeyCode::PageUp => {
-                        state.auto_scroll = false;
-                        state.scroll_offset = state.scroll_offset.saturating_sub(10);
-                    }
-                    KeyCode::PageDown => {
-                        state.scroll_offset = state.scroll_offset.saturating_add(10);
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            let slash_matches = match_slash_commands(state.input.text());
-            if !slash_matches.is_empty() && state.slash_selected >= slash_matches.len() {
-                state.slash_selected = slash_matches.len() - 1;
-            }
-
-            match key.code {
-                KeyCode::Esc => {
-                    if let Some(c) = cancel_queue.front() {
-                        c.cancel();
-                        state.entries.push(TranscriptEntry::SystemInfo(
-                            "正在中断当前执行…".to_string(),
-                        ));
-                        state.auto_scroll = true;
-                    } else if !state.input.is_empty() {
-                        // 空闲状态下按 Esc 一键清空当前输入框（方便误粘贴大段文本时快速重来）
-                        state.input.clear_all();
-                        state.slash_selected = 0;
-                    }
-                }
-                KeyCode::Tab => {
-                    if let Some(cmd) = slash_matches.get(state.slash_selected) {
-                        let filled = if cmd.needs_arg {
-                            format!("{} ", cmd.cmd)
-                        } else {
-                            cmd.cmd.to_string()
-                        };
-                        state.input.set_text(&filled);
-                        state.slash_selected = 0;
-                    } else {
-                        state.show_thinking = !state.show_thinking;
-                    }
-                }
-                KeyCode::F(2) => {
-                    state.mouse_capture = !state.mouse_capture;
-                    let _ = set_mouse_capture(terminal.backend_mut(), state.mouse_capture);
-                    if state.mouse_capture {
-                        state.entries.push(TranscriptEntry::SystemInfo(
-                            "鼠标模式：滚轮滚动对话（按住 Shift+左键可划选复制，F2 切换）。".to_string(),
-                        ));
-                    } else {
-                        state.entries.push(TranscriptEntry::SystemInfo(
-                            "鼠标模式：自由左键划选复制（按 F2 恢复滚轮滚动）。".to_string(),
-                        ));
-                    }
-                    state.auto_scroll = true;
-                }
-                KeyCode::F(3) => {
-                    state.show_tools = !state.show_tools;
-                    state.toggled_tool_groups.clear();
-                    state.toast = Some((
-                        if state.show_tools {
-                            "工具明细: 已全部展开".to_string()
-                        } else {
-                            "工具明细: 已全部折叠".to_string()
-                        },
-                        Instant::now(),
-                    ));
-                }
-                KeyCode::BackTab => {
-                    let next = state.permission_mode.cycle();
-                    state.permission_mode = next;
-                    policy.set_mode(next);
-                    state.entries.push(TranscriptEntry::SystemInfo(format!(
-                        "已实时切换权限模式 → {}（auto=编辑免问 / yolo=全自动 / plan=只读规划 / ask=严格询问）",
-                        next.label()
-                    )));
-                    state.auto_scroll = true;
-                }
-                KeyCode::Up
-                    if key.modifiers.contains(KeyModifiers::SHIFT)
-                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    state.auto_scroll = false;
-                    state.scroll_offset = state.scroll_offset.saturating_sub(2);
-                }
-                KeyCode::Down
-                    if key.modifiers.contains(KeyModifiers::SHIFT)
-                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    state.scroll_offset = state.scroll_offset.saturating_add(2);
-                }
-                KeyCode::Up => {
-                    if !slash_matches.is_empty() {
-                        state.slash_selected = if state.slash_selected == 0 {
-                            slash_matches.len() - 1
-                        } else {
-                            state.slash_selected - 1
-                        };
-                    } else {
-                        state.input.history_prev();
-                    }
-                }
-                KeyCode::Down => {
-                    if !slash_matches.is_empty() {
-                        state.slash_selected = (state.slash_selected + 1) % slash_matches.len();
-                    } else {
-                        state.input.history_next();
-                    }
-                }
-                KeyCode::PageUp => {
-                    state.auto_scroll = false;
-                    state.scroll_offset = state.scroll_offset.saturating_sub(10);
-                }
-                KeyCode::PageDown => {
-                    state.scroll_offset = state.scroll_offset.saturating_add(10);
-                }
-                KeyCode::Left => {
-                    state.input.move_left();
-                }
-                KeyCode::Right => {
-                    state.input.move_right();
-                }
-                KeyCode::Home => {
-                    state.input.move_home();
-                }
-                KeyCode::End => {
-                    state.input.move_end();
-                }
-                KeyCode::Delete => {
-                    state.input.delete();
-                }
-                KeyCode::Backspace => {
-                    state.input.backspace();
-                }
-                KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.input.move_home();
-                }
-                KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.input.move_end();
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.input.clear_to_start();
-                }
-                KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.input.clear_to_end();
-                }
-                KeyCode::Char('o' | 'O') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.show_tools = !state.show_tools;
-                    state.toggled_tool_groups.clear();
-                    state.toast = Some((
-                        if state.show_tools {
-                            "工具明细: 已全部展开".to_string()
-                        } else {
-                            "工具明细: 已全部折叠".to_string()
-                        },
-                        Instant::now(),
-                    ));
-                }
-                KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.input.history_prev();
-                }
-                KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.input.history_next();
-                }
-                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.input.insert_char('\n');
-                }
-                KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if let Ok(text) = paste_from_clipboard() {
-                        state.input.insert_paste(&text);
-                    }
-                }
-                KeyCode::Char(c) => {
-                    let now = Instant::now();
-                    // Windows 右键/Ctrl+Shift+V 粘贴会产生高速连续按键队列：
-                    // 若后续队列立刻有更多按键，直接一次性收拢为整段文本并折叠成 `[Pasted text #N +M lines]` 块！
-                    if event::poll(Duration::ZERO).unwrap_or(false) {
-                        let mut burst = String::new();
-                        burst.push(c);
-                        while event::poll(Duration::from_millis(8)).unwrap_or(false) {
-                            match event::read()? {
-                                Event::Key(k)
-                                    if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                                {
-                                    match k.code {
-                                        KeyCode::Char(ch) => burst.push(ch),
-                                        KeyCode::Enter => burst.push('\n'),
-                                        KeyCode::Tab => burst.push('\t'),
-                                        _ => break,
-                                    }
-                                }
-                                Event::Paste(p) => burst.push_str(&p),
-                                _ => {}
+                        KeyCode::Char('a') | KeyCode::Char('A') => {
+                            if let Some(broker) = &approval_broker {
+                                broker.resolve(&approval.call_id, ApprovalOutcome::AllowSession);
                             }
+                            state.pending_approval = None;
                         }
-                        in_paste_burst = true;
-                        last_char_at = Some(Instant::now());
-                        state.input.insert_paste(&burst);
-                    } else {
-                        if last_char_at
-                            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(12))
-                        {
-                            in_paste_burst = true;
-                        }
-                        last_char_at = Some(now);
-                        state.input.insert_char(c);
-                    }
-                }
-                KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    state.input.insert_char('\n');
-                }
-                KeyCode::Enter => {
-                    // Windows 下终端右键/Ctrl+Shift+V 粘贴会以爆发式 Key 事件涌入队列：
-                    // 若 8ms 内紧跟后续按键，或刚处于高速粘贴流中，则把 Enter 当作换行而非提交。
-                    let is_paste_newline = !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && (event::poll(Duration::from_millis(8)).unwrap_or(false)
-                            || (in_paste_burst
-                                && last_char_at
-                                    .is_some_and(|t| t.elapsed() < Duration::from_millis(30))));
-                    if is_paste_newline {
-                        in_paste_burst = true;
-                        last_char_at = Some(Instant::now());
-                        state.input.insert_char('\n');
-                        continue;
-                    }
-                    in_paste_burst = false;
-                    if state.input.text().trim().is_empty() {
-                        continue;
-                    }
-                    // 若斜杠命令补全菜单处于激活态，回车直接选用当前高亮项
-                    if let Some(cmd) = slash_matches.get(state.slash_selected) {
-                        if cmd.needs_arg {
-                            state.input.set_text(&format!("{} ", cmd.cmd));
-                            state.slash_selected = 0;
-                            continue;
-                        }
-                        if state.input.text().trim() != cmd.cmd {
-                            state.input.set_text(cmd.cmd);
-                        }
-                    }
-                    state.slash_selected = 0;
-                    let raw_input = state.input.take_and_record();
-                    if matches!(raw_input.as_str(), "/quit" | "/exit") {
-                        for c in cancel_queue.drain(..) {
-                            c.cancel();
-                        }
-                        break Ok(());
-                    }
-
-                    // 纯本地界面命令无需打断或排队
-                    match raw_input.as_str() {
-                        "/help" => {
-                            for l in [
-                                "可用命令：",
-                                "  /compact         执行静默记忆落盘与上下文压缩",
-                                "  /undo            撤销最近一轮对话并还原 Git 磁盘快照",
-                                "  /turns           查看所有活跃历史轮次与快照状态",
-                                "  /fork <轮次号>   回滚至指定轮次执行前（别名 /rollback）",
-                                "  /yolo            切换为全自动免确认模式（等同 /mode yolo）",
-                                "  /mode <模式>     切换权限模式：auto（默认编辑免问）| yolo | ask",
-                                "  /copy [all]      复制最后一条助手回复（加 all 复制全部对话记录）到剪贴板",
-                                "  /mouse           开关鼠标滚轮捕获（等同 F2；开启时按住 Shift+左键可复制）",
-                                "  /tools           展开/折叠工具调用执行明细（等同 Ctrl+O）",
-                                "  /thinking        切换思考过程展开/折叠（等同 Tab）",
-                                "  /clear           清空当前屏幕显示（不影响会话历史）",
-                                "  /quit            退出 gcode",
-                                "运行中发指令：Enter=加入队列等待完成 | Ctrl+Enter 或 `!指令`=立即打断切入 | Esc=中断",
-                                "快捷键：滚轮/PgUp/PgDn 滚动 | ↑/↓ 历史 | Shift+左键复制(或 F2) | Shift+Tab 权限模式",
-                            ] {
-                                state.entries.push(TranscriptEntry::SystemInfo(l.to_string()));
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                            if let Some(broker) = &approval_broker {
+                                broker.resolve(&approval.call_id, ApprovalOutcome::Deny);
                             }
-                            state.auto_scroll = true;
-                            continue;
+                            state.pending_approval = None;
                         }
-                        "/clear" => {
-                            state.entries.clear();
-                            state.scroll_offset = 0;
-                            continue;
-                        }
-                        "/thinking" => {
-                            state.show_thinking = !state.show_thinking;
-                            state.entries.push(TranscriptEntry::SystemInfo(format!(
-                                "思考过程显示：{}。",
-                                if state.show_thinking { "已展开" } else { "已折叠" }
-                            )));
-                            state.auto_scroll = true;
-                            continue;
-                        }
-                        "/tools" => {
-                            cancel_queue.push_back(CancellationToken::new());
-                            state.pending_tasks += 1;
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::ListTools);
-                            continue;
-                        }
-                        "/expand" => {
+                        KeyCode::F(3) => {
                             state.show_tools = !state.show_tools;
                             state.toggled_tool_groups.clear();
                             state.toast = Some((
@@ -1362,233 +1159,586 @@ pub async fn run_tui_with_runtime(
                                 },
                                 Instant::now(),
                             ));
-                            continue;
                         }
-                        "/copy" | "/copy all" => {
-                            let is_all = raw_input == "/copy all";
-                            let text_opt = if is_all {
-                                let dump = render_plain_transcript(&state.entries);
-                                (!dump.trim().is_empty()).then_some(dump)
-                            } else {
-                                state.entries.iter().rev().find_map(|e| match e {
-                                    TranscriptEntry::Assistant(s) if !s.trim().is_empty() => {
-                                        Some(s.clone())
-                                    }
-                                    _ => None,
-                                })
-                            };
-                            match text_opt {
-                                Some(text) => match copy_to_clipboard(&text) {
-                                    Ok(()) => state.entries.push(TranscriptEntry::SystemInfo(
-                                        format!(
-                                            "已复制{}到剪贴板（{} 字）。",
-                                            if is_all { "全部对话记录" } else { "最后一条助手回复" },
-                                            text.chars().count()
-                                        ),
-                                    )),
-                                    Err(e) => state.entries.push(TranscriptEntry::SystemInfo(
-                                        format!("复制失败: {e}"),
-                                    )),
-                                },
-                                None => state.entries.push(TranscriptEntry::SystemInfo(
-                                    "当前没有可复制的内容。".to_string(),
-                                )),
+                        KeyCode::BackTab => {
+                            let next = state.permission_mode.cycle();
+                            state.permission_mode = next;
+                            policy.set_mode(next);
+                            state.entries.push(TranscriptEntry::SystemInfo(format!(
+                                "已实时切换权限模式 → {}",
+                                next.label()
+                            )));
+                            if next == PermissionMode::Yolo {
+                                if let Some(broker) = &approval_broker {
+                                    broker.resolve(&approval.call_id, ApprovalOutcome::AllowOnce);
+                                }
+                                state.pending_approval = None;
                             }
-                            state.auto_scroll = true;
-                            continue;
                         }
-                        "/mouse" => {
-                            state.mouse_capture = !state.mouse_capture;
-                            let _ = set_mouse_capture(terminal.backend_mut(), state.mouse_capture);
-                            if state.mouse_capture {
-                                state.entries.push(TranscriptEntry::SystemInfo(
-                                    "已开启鼠标滚轮滚动（划选复制需按住 Shift+左键，或再次按 F2 / 输入 /mouse 关闭）。".to_string(),
-                                ));
-                            } else {
-                                state.entries.push(TranscriptEntry::SystemInfo(
-                                    "已关闭鼠标捕获，现在可直接用鼠标左键划选复制文本（按 F2 恢复滚轮滚动）。".to_string(),
-                                ));
-                            }
-                            state.auto_scroll = true;
-                            continue;
+                        KeyCode::Up => {
+                            state.auto_scroll = false;
+                            state.scroll_offset = state.scroll_offset.saturating_sub(2);
                         }
-                        "/yolo" => {
-                            state.permission_mode = PermissionMode::Yolo;
-                            policy.set_mode(PermissionMode::Yolo);
-                            state.entries.push(TranscriptEntry::SystemInfo(
-                                "已实时切换权限模式 → yolo（所有工具自动放行，按 Shift+Tab 可切回）".to_string(),
-                            ));
-                            state.auto_scroll = true;
-                            continue;
+                        KeyCode::Down => {
+                            state.scroll_offset = state.scroll_offset.saturating_add(2);
                         }
-                        "/plan" => {
-                            state.permission_mode = PermissionMode::Plan;
-                            policy.set_mode(PermissionMode::Plan);
-                            state.entries.push(TranscriptEntry::SystemInfo(
-                                "已实时切换权限模式 → plan（只读规划模式：禁止修改文件与执行命令，确认方案后按 Shift+Tab 切回 auto/yolo）".to_string(),
-                            ));
-                            state.auto_scroll = true;
-                            continue;
+                        KeyCode::PageUp => {
+                            state.auto_scroll = false;
+                            state.scroll_offset = state.scroll_offset.saturating_sub(10);
                         }
-                        cmd if cmd.starts_with("/mode ") => {
-                            let arg = cmd.split_whitespace().nth(1).unwrap_or("");
-                            if let Some(m) = PermissionMode::parse(arg) {
-                                state.permission_mode = m;
-                                policy.set_mode(m);
-                                state.entries.push(TranscriptEntry::SystemInfo(format!(
-                                    "已实时切换权限模式 → {}",
-                                    m.label()
-                                )));
-                            } else {
-                                state.entries.push(TranscriptEntry::SystemInfo(
-                                    "用法: /mode auto | yolo | plan | ask".to_string(),
-                                ));
-                            }
-                            state.auto_scroll = true;
-                            continue;
+                        KeyCode::PageDown => {
+                            state.scroll_offset = state.scroll_offset.saturating_add(10);
                         }
                         _ => {}
                     }
+                    continue;
+                }
 
-                    // 判断运行中是「立即打断」(Ctrl+Enter 或以 `!` 开头) 还是「默认排队」(直接 Enter)
-                    let (interrupt_now, trimmed) = if let Some(rest) = raw_input.strip_prefix('!') {
-                        let cleaned = rest.trim().to_string();
-                        if cleaned.is_empty() {
-                            continue;
-                        }
-                        (true, cleaned)
-                    } else {
-                        (key.modifiers.contains(KeyModifiers::CONTROL), raw_input)
-                    };
+                let slash_matches = match_slash_commands(state.input.text());
+                if !slash_matches.is_empty() && state.slash_selected >= slash_matches.len() {
+                    state.slash_selected = slash_matches.len() - 1;
+                }
 
-                    let was_running = state.is_running();
-                    if was_running && interrupt_now {
+                match key.code {
+                    KeyCode::Esc => {
                         if let Some(c) = cancel_queue.front() {
                             c.cancel();
+                            state
+                                .entries
+                                .push(TranscriptEntry::SystemInfo("正在中断当前执行…".to_string()));
+                            state.auto_scroll = true;
+                        } else if !state.input.is_empty() {
+                            // 空闲状态下按 Esc 一键清空当前输入框（方便误粘贴大段文本时快速重来）
+                            state.input.clear_all();
+                            state.slash_selected = 0;
                         }
-                        if let Some(approval) = state.pending_approval.take()
-                            && let Some(broker) = &approval_broker
-                        {
-                            broker.resolve(&approval.call_id, ApprovalOutcome::Deny);
+                    }
+                    KeyCode::Tab => {
+                        if let Some(cmd) = slash_matches.get(state.slash_selected) {
+                            let filled = if cmd.needs_arg {
+                                format!("{} ", cmd.cmd)
+                            } else {
+                                cmd.cmd.to_string()
+                            };
+                            state.input.set_text(&filled);
+                            state.slash_selected = 0;
+                        } else {
+                            state.show_thinking = !state.show_thinking;
                         }
-                        state.entries.push(TranscriptEntry::SystemInfo(
-                            "⚡ 已打断当前执行，切入新指令…".to_string(),
+                    }
+                    KeyCode::F(2) => {
+                        state.mouse_capture = !state.mouse_capture;
+                        let _ = set_mouse_capture(terminal.backend_mut(), state.mouse_capture);
+                        if state.mouse_capture {
+                            state.entries.push(TranscriptEntry::SystemInfo(
+                                "鼠标模式：滚轮滚动对话（按住 Shift+左键可划选复制，F2 切换）。"
+                                    .to_string(),
+                            ));
+                        } else {
+                            state.entries.push(TranscriptEntry::SystemInfo(
+                                "鼠标模式：自由左键划选复制（按 F2 恢复滚轮滚动）。".to_string(),
+                            ));
+                        }
+                        state.auto_scroll = true;
+                    }
+                    KeyCode::F(3) => {
+                        state.show_tools = !state.show_tools;
+                        state.toggled_tool_groups.clear();
+                        state.toast = Some((
+                            if state.show_tools {
+                                "工具明细: 已全部展开".to_string()
+                            } else {
+                                "工具明细: 已全部折叠".to_string()
+                            },
+                            Instant::now(),
                         ));
-                    } else if was_running {
-                        // 放入独立排队区显示，不往 entries 插入提示以免把正在流式输出的回复劈成两半
-                        state.queued_inputs.push_back(trimmed.clone());
                     }
-
-                    match trimmed.as_str() {
-                        "/compact" => {
-                            let cancel = CancellationToken::new();
-                            cancel_queue.push_back(cancel.clone());
-                            state.pending_tasks += 1;
-                            if !was_running {
-                                state.activity = Some(("正在压缩上下文…".to_string(), Instant::now()));
-                            }
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::Compact {
-                                turn_id: state.turn_counter,
-                                cancel,
-                            });
+                    KeyCode::BackTab => {
+                        let next = state.permission_mode.cycle();
+                        state.permission_mode = next;
+                        policy.set_mode(next);
+                        state.entries.push(TranscriptEntry::SystemInfo(format!(
+                        "已实时切换权限模式 → {}（auto=编辑免问 / yolo=全自动 / plan=只读规划 / ask=严格询问）",
+                        next.label()
+                    )));
+                        state.auto_scroll = true;
+                    }
+                    KeyCode::Up
+                        if key.modifiers.contains(KeyModifiers::SHIFT)
+                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        state.auto_scroll = false;
+                        state.scroll_offset = state.scroll_offset.saturating_sub(2);
+                    }
+                    KeyCode::Down
+                        if key.modifiers.contains(KeyModifiers::SHIFT)
+                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        state.scroll_offset = state.scroll_offset.saturating_add(2);
+                    }
+                    KeyCode::Up => {
+                        if !slash_matches.is_empty() {
+                            state.slash_selected = if state.slash_selected == 0 {
+                                slash_matches.len() - 1
+                            } else {
+                                state.slash_selected - 1
+                            };
+                        } else {
+                            state.input.history_prev();
                         }
-                        "/undo" => {
-                            cancel_queue.push_back(CancellationToken::new());
-                            state.pending_tasks += 1;
-                            if !was_running {
-                                state.activity = Some(("正在撤销上一轮…".to_string(), Instant::now()));
-                            }
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::Undo);
+                    }
+                    KeyCode::Down => {
+                        if !slash_matches.is_empty() {
+                            state.slash_selected = (state.slash_selected + 1) % slash_matches.len();
+                        } else {
+                            state.input.history_next();
                         }
-                        "/turns" => {
-                            cancel_queue.push_back(CancellationToken::new());
-                            state.pending_tasks += 1;
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::ListTurns);
+                    }
+                    KeyCode::PageUp => {
+                        state.auto_scroll = false;
+                        state.scroll_offset = state.scroll_offset.saturating_sub(10);
+                    }
+                    KeyCode::PageDown => {
+                        state.scroll_offset = state.scroll_offset.saturating_add(10);
+                    }
+                    KeyCode::Left => {
+                        state.input.move_left();
+                    }
+                    KeyCode::Right => {
+                        state.input.move_right();
+                    }
+                    KeyCode::Home => {
+                        state.input.move_home();
+                    }
+                    KeyCode::End => {
+                        state.input.move_end();
+                    }
+                    KeyCode::Delete => {
+                        state.input.delete();
+                    }
+                    KeyCode::Backspace => {
+                        state.input.backspace();
+                    }
+                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.input.move_home();
+                    }
+                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.input.move_end();
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.input.clear_to_start();
+                    }
+                    KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.input.clear_to_end();
+                    }
+                    KeyCode::Char('o' | 'O') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.show_tools = !state.show_tools;
+                        state.toggled_tool_groups.clear();
+                        state.toast = Some((
+                            if state.show_tools {
+                                "工具明细: 已全部展开".to_string()
+                            } else {
+                                "工具明细: 已全部折叠".to_string()
+                            },
+                            Instant::now(),
+                        ));
+                    }
+                    KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.input.history_prev();
+                    }
+                    KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.input.history_next();
+                    }
+                    KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.input.insert_char('\n');
+                    }
+                    KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if let Ok(text) = paste_from_clipboard() {
+                            state.input.insert_paste(&text);
                         }
-                        "/stats" => {
-                            cancel_queue.push_back(CancellationToken::new());
-                            state.pending_tasks += 1;
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::ShowStats);
-                        }
-                        "/mcp" => {
-                            cancel_queue.push_back(CancellationToken::new());
-                            state.pending_tasks += 1;
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::ShowMcp);
-                        }
-                        "/model" => {
-                            cancel_queue.push_back(CancellationToken::new());
-                            state.pending_tasks += 1;
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::ModelCmd(None));
-                        }
-                        cmd if cmd.starts_with("/model ") => {
-                            let arg = cmd.split_whitespace().nth(1).map(str::to_string);
-                            cancel_queue.push_back(CancellationToken::new());
-                            state.pending_tasks += 1;
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::ModelCmd(arg));
-                        }
-                        "/sessions" => {
-                            cancel_queue.push_back(CancellationToken::new());
-                            state.pending_tasks += 1;
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::SessionsCmd(None));
-                        }
-                        cmd if cmd.starts_with("/sessions ") || cmd.starts_with("/resume ") => {
-                            let arg = cmd.split_whitespace().nth(1).map(str::to_string);
-                            cancel_queue.push_back(CancellationToken::new());
-                            state.pending_tasks += 1;
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::SessionsCmd(arg));
-                        }
-                        cmd if cmd.starts_with("/fork ") || cmd.starts_with("/rollback ") => {
-                            let arg = cmd.split_whitespace().nth(1).unwrap_or("");
-                            match arg.trim_start_matches('#').parse::<u64>() {
-                                Ok(target_turn_id) => {
-                                    cancel_queue.push_back(CancellationToken::new());
-                                    state.pending_tasks += 1;
-                                    if !was_running {
-                                        state.activity =
-                                            Some((format!("正在回滚至 Turn #{target_turn_id}…"), Instant::now()));
+                    }
+                    KeyCode::Char(c) => {
+                        let now = Instant::now();
+                        // Windows 右键/Ctrl+Shift+V 粘贴会产生高速连续按键队列：
+                        // 若后续队列立刻有更多按键，直接一次性收拢为整段文本并折叠成 `[Pasted text #N +M lines]` 块！
+                        if event::poll(Duration::ZERO).unwrap_or(false) {
+                            let mut burst = String::new();
+                            burst.push(c);
+                            while event::poll(Duration::from_millis(8)).unwrap_or(false) {
+                                match event::read()? {
+                                    Event::Key(k)
+                                        if matches!(
+                                            k.kind,
+                                            KeyEventKind::Press | KeyEventKind::Repeat
+                                        ) =>
+                                    {
+                                        match k.code {
+                                            KeyCode::Char(ch) => burst.push(ch),
+                                            KeyCode::Enter => burst.push('\n'),
+                                            KeyCode::Tab => burst.push('\t'),
+                                            _ => break,
+                                        }
                                     }
-                                    state.auto_scroll = true;
-                                    let _ = task_tx.send(WorkerTask::Fork { target_turn_id });
-                                }
-                                Err(_) => {
-                                    state.entries.push(TranscriptEntry::SystemInfo(
-                                        "用法: /fork <轮次号>（先输入 /turns 查看可用轮次）".to_string(),
-                                    ));
-                                    state.auto_scroll = true;
+                                    Event::Paste(p) => burst.push_str(&p),
+                                    _ => {}
                                 }
                             }
-                        }
-                        _ => {
-                            state.turn_counter += 1;
-                            let cancel = CancellationToken::new();
-                            cancel_queue.push_back(cancel.clone());
-                            state.pending_tasks += 1;
-                            if !was_running {
-                                state.activity = Some(("等待模型响应…".to_string(), Instant::now()));
-                                state.entries.push(TranscriptEntry::User(trimmed.clone()));
-                            } else if interrupt_now {
-                                state.entries.push(TranscriptEntry::User(trimmed.clone()));
+                            in_paste_burst = true;
+                            last_char_at = Some(Instant::now());
+                            state.input.insert_paste(&burst);
+                        } else {
+                            if last_char_at
+                                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(12))
+                            {
+                                in_paste_burst = true;
                             }
-                            state.auto_scroll = true;
-                            let _ = task_tx.send(WorkerTask::Prompt {
-                                turn_id: state.turn_counter,
-                                prompt: trimmed,
-                                cancel,
-                            });
+                            last_char_at = Some(now);
+                            state.input.insert_char(c);
                         }
                     }
+                    KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        state.input.insert_char('\n');
+                    }
+                    KeyCode::Enter => {
+                        // Windows 下终端右键/Ctrl+Shift+V 粘贴会以爆发式 Key 事件涌入队列：
+                        // 若 8ms 内紧跟后续按键，或刚处于高速粘贴流中，则把 Enter 当作换行而非提交。
+                        let is_paste_newline = !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && (event::poll(Duration::from_millis(8)).unwrap_or(false)
+                                || (in_paste_burst
+                                    && last_char_at
+                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(30))));
+                        if is_paste_newline {
+                            in_paste_burst = true;
+                            last_char_at = Some(Instant::now());
+                            state.input.insert_char('\n');
+                            continue;
+                        }
+                        in_paste_burst = false;
+                        if state.input.text().trim().is_empty() {
+                            continue;
+                        }
+                        // 若斜杠命令补全菜单处于激活态，回车直接选用当前高亮项
+                        if let Some(cmd) = slash_matches.get(state.slash_selected) {
+                            if cmd.needs_arg {
+                                state.input.set_text(&format!("{} ", cmd.cmd));
+                                state.slash_selected = 0;
+                                continue;
+                            }
+                            if state.input.text().trim() != cmd.cmd {
+                                state.input.set_text(cmd.cmd);
+                            }
+                        }
+                        state.slash_selected = 0;
+                        let raw_input = state.input.take_and_record();
+                        if matches!(raw_input.as_str(), "/quit" | "/exit") {
+                            for c in cancel_queue.drain(..) {
+                                c.cancel();
+                            }
+                            break Ok(());
+                        }
+
+                        // 纯本地界面命令无需打断或排队
+                        match raw_input.as_str() {
+                            "/help" => {
+                                for l in [
+                                    "可用命令：",
+                                    "  /compact         执行静默记忆落盘与上下文压缩",
+                                    "  /undo            撤销最近一轮对话并还原 Git 磁盘快照",
+                                    "  /turns           查看所有活跃历史轮次与快照状态",
+                                    "  /fork <轮次号>   回滚至指定轮次执行前（别名 /rollback）",
+                                    "  /yolo            切换为全自动免确认模式（等同 /mode yolo）",
+                                    "  /mode <模式>     切换权限模式：auto（默认编辑免问）| yolo | ask",
+                                    "  /copy [all]      复制最后一条助手回复（加 all 复制全部对话记录）到剪贴板",
+                                    "  /mouse           开关鼠标滚轮捕获（等同 F2；开启时按住 Shift+左键可复制）",
+                                    "  /tools           展开/折叠工具调用执行明细（等同 Ctrl+O）",
+                                    "  /thinking        切换思考过程展开/折叠（等同 Tab）",
+                                    "  /clear           清空当前屏幕显示（不影响会话历史）",
+                                    "  /quit            退出 gcode",
+                                    "运行中发指令：Enter=加入队列等待完成 | Ctrl+Enter 或 `!指令`=立即打断切入 | Esc=中断",
+                                    "快捷键：滚轮/PgUp/PgDn 滚动 | ↑/↓ 历史 | Shift+左键复制(或 F2) | Shift+Tab 权限模式",
+                                ] {
+                                    state
+                                        .entries
+                                        .push(TranscriptEntry::SystemInfo(l.to_string()));
+                                }
+                                state.auto_scroll = true;
+                                continue;
+                            }
+                            "/clear" => {
+                                state.entries.clear();
+                                state.scroll_offset = 0;
+                                continue;
+                            }
+                            "/thinking" => {
+                                state.show_thinking = !state.show_thinking;
+                                state.entries.push(TranscriptEntry::SystemInfo(format!(
+                                    "思考过程显示：{}。",
+                                    if state.show_thinking {
+                                        "已展开"
+                                    } else {
+                                        "已折叠"
+                                    }
+                                )));
+                                state.auto_scroll = true;
+                                continue;
+                            }
+                            "/tools" => {
+                                cancel_queue.push_back(CancellationToken::new());
+                                state.pending_tasks += 1;
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::ListTools);
+                                continue;
+                            }
+                            "/expand" => {
+                                state.show_tools = !state.show_tools;
+                                state.toggled_tool_groups.clear();
+                                state.toast = Some((
+                                    if state.show_tools {
+                                        "工具明细: 已全部展开".to_string()
+                                    } else {
+                                        "工具明细: 已全部折叠".to_string()
+                                    },
+                                    Instant::now(),
+                                ));
+                                continue;
+                            }
+                            "/copy" | "/copy all" => {
+                                let is_all = raw_input == "/copy all";
+                                let text_opt = if is_all {
+                                    let dump = render_plain_transcript(&state.entries);
+                                    (!dump.trim().is_empty()).then_some(dump)
+                                } else {
+                                    state.entries.iter().rev().find_map(|e| match e {
+                                        TranscriptEntry::Assistant(s) if !s.trim().is_empty() => {
+                                            Some(s.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                };
+                                match text_opt {
+                                    Some(text) => match copy_to_clipboard(&text) {
+                                        Ok(()) => state.entries.push(TranscriptEntry::SystemInfo(
+                                            format!(
+                                                "已复制{}到剪贴板（{} 字）。",
+                                                if is_all {
+                                                    "全部对话记录"
+                                                } else {
+                                                    "最后一条助手回复"
+                                                },
+                                                text.chars().count()
+                                            ),
+                                        )),
+                                        Err(e) => state.entries.push(TranscriptEntry::SystemInfo(
+                                            format!("复制失败: {e}"),
+                                        )),
+                                    },
+                                    None => state.entries.push(TranscriptEntry::SystemInfo(
+                                        "当前没有可复制的内容。".to_string(),
+                                    )),
+                                }
+                                state.auto_scroll = true;
+                                continue;
+                            }
+                            "/mouse" => {
+                                state.mouse_capture = !state.mouse_capture;
+                                let _ =
+                                    set_mouse_capture(terminal.backend_mut(), state.mouse_capture);
+                                if state.mouse_capture {
+                                    state.entries.push(TranscriptEntry::SystemInfo(
+                                    "已开启鼠标滚轮滚动（划选复制需按住 Shift+左键，或再次按 F2 / 输入 /mouse 关闭）。".to_string(),
+                                ));
+                                } else {
+                                    state.entries.push(TranscriptEntry::SystemInfo(
+                                    "已关闭鼠标捕获，现在可直接用鼠标左键划选复制文本（按 F2 恢复滚轮滚动）。".to_string(),
+                                ));
+                                }
+                                state.auto_scroll = true;
+                                continue;
+                            }
+                            "/yolo" => {
+                                state.permission_mode = PermissionMode::Yolo;
+                                policy.set_mode(PermissionMode::Yolo);
+                                state.entries.push(TranscriptEntry::SystemInfo(
+                                "已实时切换权限模式 → yolo（所有工具自动放行，按 Shift+Tab 可切回）".to_string(),
+                            ));
+                                state.auto_scroll = true;
+                                continue;
+                            }
+                            "/plan" => {
+                                state.permission_mode = PermissionMode::Plan;
+                                policy.set_mode(PermissionMode::Plan);
+                                state.entries.push(TranscriptEntry::SystemInfo(
+                                "已实时切换权限模式 → plan（只读规划模式：禁止修改文件与执行命令，确认方案后按 Shift+Tab 切回 auto/yolo）".to_string(),
+                            ));
+                                state.auto_scroll = true;
+                                continue;
+                            }
+                            cmd if cmd.starts_with("/mode ") => {
+                                let arg = cmd.split_whitespace().nth(1).unwrap_or("");
+                                if let Some(m) = PermissionMode::parse(arg) {
+                                    state.permission_mode = m;
+                                    policy.set_mode(m);
+                                    state.entries.push(TranscriptEntry::SystemInfo(format!(
+                                        "已实时切换权限模式 → {}",
+                                        m.label()
+                                    )));
+                                } else {
+                                    state.entries.push(TranscriptEntry::SystemInfo(
+                                        "用法: /mode auto | yolo | plan | ask".to_string(),
+                                    ));
+                                }
+                                state.auto_scroll = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+
+                        // 判断运行中是「立即打断」(Ctrl+Enter 或以 `!` 开头) 还是「默认排队」(直接 Enter)
+                        let (interrupt_now, trimmed) =
+                            if let Some(rest) = raw_input.strip_prefix('!') {
+                                let cleaned = rest.trim().to_string();
+                                if cleaned.is_empty() {
+                                    continue;
+                                }
+                                (true, cleaned)
+                            } else {
+                                (key.modifiers.contains(KeyModifiers::CONTROL), raw_input)
+                            };
+
+                        let was_running = state.is_running();
+                        if was_running && interrupt_now {
+                            if let Some(c) = cancel_queue.front() {
+                                c.cancel();
+                            }
+                            if let Some(approval) = state.pending_approval.take()
+                                && let Some(broker) = &approval_broker
+                            {
+                                broker.resolve(&approval.call_id, ApprovalOutcome::Deny);
+                            }
+                            state.entries.push(TranscriptEntry::SystemInfo(
+                                "⚡ 已打断当前执行，切入新指令…".to_string(),
+                            ));
+                        } else if was_running {
+                            // 放入独立排队区显示，不往 entries 插入提示以免把正在流式输出的回复劈成两半
+                            state.queued_inputs.push_back(trimmed.clone());
+                        }
+
+                        match trimmed.as_str() {
+                            "/compact" => {
+                                let cancel = CancellationToken::new();
+                                cancel_queue.push_back(cancel.clone());
+                                state.pending_tasks += 1;
+                                if !was_running {
+                                    state.activity =
+                                        Some(("正在压缩上下文…".to_string(), Instant::now()));
+                                }
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::Compact {
+                                    turn_id: state.turn_counter,
+                                    cancel,
+                                });
+                            }
+                            "/undo" => {
+                                cancel_queue.push_back(CancellationToken::new());
+                                state.pending_tasks += 1;
+                                if !was_running {
+                                    state.activity =
+                                        Some(("正在撤销上一轮…".to_string(), Instant::now()));
+                                }
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::Undo);
+                            }
+                            "/turns" => {
+                                cancel_queue.push_back(CancellationToken::new());
+                                state.pending_tasks += 1;
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::ListTurns);
+                            }
+                            "/stats" => {
+                                cancel_queue.push_back(CancellationToken::new());
+                                state.pending_tasks += 1;
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::ShowStats);
+                            }
+                            "/mcp" => {
+                                cancel_queue.push_back(CancellationToken::new());
+                                state.pending_tasks += 1;
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::ShowMcp);
+                            }
+                            "/model" => {
+                                cancel_queue.push_back(CancellationToken::new());
+                                state.pending_tasks += 1;
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::ModelCmd(None));
+                            }
+                            cmd if cmd.starts_with("/model ") => {
+                                let arg = cmd.split_whitespace().nth(1).map(str::to_string);
+                                cancel_queue.push_back(CancellationToken::new());
+                                state.pending_tasks += 1;
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::ModelCmd(arg));
+                            }
+                            "/sessions" => {
+                                cancel_queue.push_back(CancellationToken::new());
+                                state.pending_tasks += 1;
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::SessionsCmd(None));
+                            }
+                            cmd if cmd.starts_with("/sessions ") || cmd.starts_with("/resume ") => {
+                                let arg = cmd.split_whitespace().nth(1).map(str::to_string);
+                                cancel_queue.push_back(CancellationToken::new());
+                                state.pending_tasks += 1;
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::SessionsCmd(arg));
+                            }
+                            cmd if cmd.starts_with("/fork ") || cmd.starts_with("/rollback ") => {
+                                let arg = cmd.split_whitespace().nth(1).unwrap_or("");
+                                match arg.trim_start_matches('#').parse::<u64>() {
+                                    Ok(target_turn_id) => {
+                                        cancel_queue.push_back(CancellationToken::new());
+                                        state.pending_tasks += 1;
+                                        if !was_running {
+                                            state.activity = Some((
+                                                format!("正在回滚至 Turn #{target_turn_id}…"),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                        state.auto_scroll = true;
+                                        let _ = task_tx.send(WorkerTask::Fork { target_turn_id });
+                                    }
+                                    Err(_) => {
+                                        state.entries.push(TranscriptEntry::SystemInfo(
+                                            "用法: /fork <轮次号>（先输入 /turns 查看可用轮次）"
+                                                .to_string(),
+                                        ));
+                                        state.auto_scroll = true;
+                                    }
+                                }
+                            }
+                            _ => {
+                                state.turn_counter += 1;
+                                let cancel = CancellationToken::new();
+                                cancel_queue.push_back(cancel.clone());
+                                state.pending_tasks += 1;
+                                if !was_running {
+                                    state.activity =
+                                        Some(("等待模型响应…".to_string(), Instant::now()));
+                                    state.entries.push(TranscriptEntry::User(trimmed.clone()));
+                                } else if interrupt_now {
+                                    state.entries.push(TranscriptEntry::User(trimmed.clone()));
+                                }
+                                state.auto_scroll = true;
+                                let _ = task_tx.send(WorkerTask::Prompt {
+                                    turn_id: state.turn_counter,
+                                    prompt: trimmed,
+                                    cancel,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
             }
         }
     };
@@ -1676,7 +1826,9 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     let header_line = Line::from(vec![
         Span::styled(
             format!(" {} ", state.model_id),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled("│ ", Style::default().fg(Color::DarkGray)),
         Span::styled(
@@ -1709,8 +1861,8 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
             Style::default().fg(Color::DarkGray),
         ),
     ]);
-    let header = Paragraph::new(header_line)
-        .block(Block::default().title(" gcode ").borders(Borders::ALL));
+    let header =
+        Paragraph::new(header_line).block(Block::default().title(" gcode ").borders(Borders::ALL));
     frame.render_widget(header, chunks[0]);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
@@ -1727,7 +1879,9 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
                 }
                 lines.push(Line::from(Span::styled(
                     format!("> {text}"),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 line_targets.push(None);
                 lines.push(Line::raw(""));
@@ -1739,7 +1893,12 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
                 if let Some(first) = md_lines.first_mut() {
                     first.spans.insert(
                         0,
-                        Span::styled("● ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            "● ",
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                     );
                 }
                 let added = md_lines.len();
@@ -1862,8 +2021,7 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     let inner_width = chunks[1].width.saturating_sub(2).max(1) as usize;
     // 自行按精确终端字符宽度预折行（保留 Span 样式并正确处理 \n），
     // 使 visual_lines 与屏幕行号 1:1 严格对齐，彻底消除中英混排折行导致的点击坐标偏移与底行裁切。
-    let (visual_lines, visual_targets) =
-        wrap_lines_with_targets(lines, &line_targets, inner_width);
+    let (visual_lines, visual_targets) = wrap_lines_with_targets(lines, &line_targets, inner_width);
     let total_visual_lines = visual_lines.len();
     let max_scroll = (total_visual_lines.min(u16::MAX as usize) as u16).saturating_sub(view_height);
 
@@ -1902,7 +2060,11 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
     };
 
     let transcript = Paragraph::new(visual_lines)
-        .block(Block::default().title(transcript_title).borders(Borders::ALL))
+        .block(
+            Block::default()
+                .title(transcript_title)
+                .borders(Borders::ALL),
+        )
         .scroll((state.scroll_offset, 0));
     frame.render_widget(transcript, chunks[1]);
 
@@ -2012,11 +2174,24 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
         let mut panel_lines = render_diff_lines(&approval.summary, max_diff.max(2));
         panel_lines.push(Line::raw(""));
         panel_lines.push(Line::from(vec![
-            Span::styled(" [Y / Enter] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " [Y / Enter] ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("允许本次   "),
-            Span::styled("[A] ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[A] ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(format!("记住并始终允许 `{}`   ", approval.tool_name)),
-            Span::styled("[N / Esc] ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[N / Esc] ",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
             Span::raw("拒绝"),
         ]));
 
@@ -2148,7 +2323,11 @@ fn summarize_tool_call(tc: &ToolCall) -> String {
             })
             .unwrap_or_default(),
         "read_file" => {
-            let path = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            let path = tc
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
             match (
                 tc.arguments.get("start_line").and_then(|v| v.as_u64()),
                 tc.arguments.get("limit").and_then(|v| v.as_u64()),
@@ -2171,8 +2350,16 @@ fn summarize_tool_call(tc: &ToolCall) -> String {
             .map(|u| truncate_chars(u, 64))
             .unwrap_or_default(),
         "bg_task" => {
-            let act = tc.arguments.get("action").and_then(|v| v.as_str()).unwrap_or("list");
-            let tid = tc.arguments.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+            let act = tc
+                .arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
+            let tid = tc
+                .arguments
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if tid.is_empty() {
                 act.to_string()
             } else {
@@ -2180,7 +2367,11 @@ fn summarize_tool_call(tc: &ToolCall) -> String {
             }
         }
         "grep" => {
-            let pat = tc.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let pat = tc
+                .arguments
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             format!("\"{}\"", truncate_chars(pat, 48))
         }
         "glob" => tc
@@ -2293,13 +2484,19 @@ fn render_execution_group(
     if !collapsed_slice.is_empty() {
         let summary = format_tool_group_summary(collapsed_slice, total_thinking_chars);
         lines.push(Line::from(Span::styled(
-            format!("  ▸ 已折叠前面 {summary}（共 {} 项）— 单击展开全部", tool_items.len()),
+            format!(
+                "  ▸ 已折叠前面 {summary}（共 {} 项）— 单击展开全部",
+                tool_items.len()
+            ),
             Style::default().fg(Color::DarkGray),
         )));
         targets.push(Some(ClickTarget::ToolGroup(group_start_idx)));
     } else {
         lines.push(Line::from(Span::styled(
-            format!("  ▸ 工具调用（共 {} 项）— 单击展开输出详情", tool_items.len()),
+            format!(
+                "  ▸ 工具调用（共 {} 项）— 单击展开输出详情",
+                tool_items.len()
+            ),
             Style::default().fg(Color::DarkGray),
         )));
         targets.push(Some(ClickTarget::ToolGroup(group_start_idx)));
@@ -2390,7 +2587,11 @@ fn render_single_tool_line(
         // 展开态下展示工具实际输出正文（最多前 15 行，超出提示剩余行数）
         let out_lines: Vec<&str> = output.lines().collect();
         let max_preview = 15usize;
-        let text_color = if is_error { Color::Red } else { Color::DarkGray };
+        let text_color = if is_error {
+            Color::Red
+        } else {
+            Color::DarkGray
+        };
         for l in out_lines.iter().take(max_preview) {
             lines.push(Line::from(vec![
                 Span::styled("  │   ", Style::default().fg(Color::DarkGray)),
@@ -2399,7 +2600,11 @@ fn render_single_tool_line(
         }
         if out_lines.len() > max_preview {
             lines.push(Line::from(Span::styled(
-                format!("  │   …（共 {} 行，其余 {} 行已省略）", out_lines.len(), out_lines.len() - max_preview),
+                format!(
+                    "  │   …（共 {} 行，其余 {} 行已省略）",
+                    out_lines.len(),
+                    out_lines.len() - max_preview
+                ),
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -2828,7 +3033,11 @@ mod tests {
         // 第 1 帧：初始展开
         terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
         let frame1 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
-        assert!(frame1.iter().any(|l| l.contains("▾ 当前已加载工具清单（共 13 个）（单击折叠）")));
+        assert!(
+            frame1
+                .iter()
+                .any(|l| l.contains("▾ 当前已加载工具清单（共 13 个）（单击折叠）"))
+        );
         assert!(frame1.iter().any(|l| l.contains("ask_user")));
 
         // 单击列表中的某一行（如 edit_file），验证立即折叠为 1 行
@@ -2841,7 +3050,11 @@ mod tests {
 
         terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
         let frame2 = render_buffer_lines(terminal.backend().buffer(), state.transcript_inner);
-        assert!(frame2.iter().any(|l| l.contains("▸ 当前已加载工具清单（共 13 个）（已折叠 5 项，单击展开）")));
+        assert!(
+            frame2
+                .iter()
+                .any(|l| l.contains("▸ 当前已加载工具清单（共 13 个）（已折叠 5 项，单击展开）"))
+        );
         assert!(!frame2.iter().any(|l| l.contains("ask_user")));
 
         // 再单击折叠行，验证重新展开

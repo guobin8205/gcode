@@ -1,11 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use gcode_protocol::{ImageAttachment, ToolDefinition, media_mime_from_path};
 use serde_json::{Value, json};
 
-use crate::fs::{build_object_schema, normalize_lexical};
+use crate::fs::build_object_schema;
 use crate::registry::{Tool, ToolContext, ToolOutput};
+use gcode_protocol::resolve_media_path;
 
 /// 对标 `view_image` 的视频展示工具：校验本地视频文件并将其挂载到工具结果中，供桌面端渲染可点击预览播放的视频卡片。
 pub struct ViewVideoTool;
@@ -47,14 +48,15 @@ impl Tool for ViewVideoTool {
             };
         }
 
-        let resolved: PathBuf = {
-            let p = Path::new(raw_trimmed);
-            let joined = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                ctx.workspace_root.join(p)
-            };
-            normalize_lexical(&joined)
+        let resolved = match resolve_media_path(&ctx.workspace_root, Path::new(raw_trimmed)) {
+            Ok(path) => path,
+            Err(content) => {
+                return ToolOutput {
+                    content,
+                    is_error: true,
+                    images: Vec::new(),
+                };
+            }
         };
 
         let Some(mime) = media_mime_from_path(&resolved).filter(|m| m.starts_with("video/")) else {
@@ -91,9 +93,7 @@ impl Tool for ViewVideoTool {
         let size_mb = (size_bytes as f64) / (1024.0 * 1024.0);
 
         ToolOutput {
-            content: format!(
-                "已挂载视频供前端预览播放：{canonical_str} ({mime}, {size_mb:.2} MB)"
-            ),
+            content: format!("已挂载视频供前端预览播放：{canonical_str} ({mime}, {size_mb:.2} MB)"),
             is_error: false,
             images: vec![ImageAttachment {
                 path: canonical_str,

@@ -114,7 +114,7 @@ fn readonly_core_registry() -> ToolRegistry {
     reg.register(Arc::new(GrepTool));
     reg.register(Arc::new(GlobTool));
     reg.register(Arc::new(SessionSearchTool));
-    reg.register(Arc::new(WebFetchTool::default()));
+    reg.register(Arc::new(WebFetchTool));
     reg.register(Arc::new(WebSearchTool::default()));
     reg
 }
@@ -557,8 +557,14 @@ mod tests {
         assert!(reg.get("write_file").is_none());
         assert!(reg.get("edit_file").is_none());
         assert!(reg.get("shell").is_none());
-        assert_eq!(SubagentRole::parse(Some("explorer")), SubagentRole::Explorer);
-        assert_eq!(SubagentRole::parse(Some("reviewer")), SubagentRole::Reviewer);
+        assert_eq!(
+            SubagentRole::parse(Some("explorer")),
+            SubagentRole::Explorer
+        );
+        assert_eq!(
+            SubagentRole::parse(Some("reviewer")),
+            SubagentRole::Reviewer
+        );
         assert_eq!(SubagentRole::parse(None), SubagentRole::Coder);
     }
 }

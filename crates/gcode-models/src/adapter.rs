@@ -8,6 +8,7 @@ pub enum ModelFamily {
     Kimi,
     OpenAi,
     Anthropic,
+    Gemini,
     Generic,
 }
 
@@ -87,6 +88,7 @@ mod tests {
             role,
             content: content.to_string(),
             reasoning_content: reasoning.map(str::to_string),
+            anthropic_blocks: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             images: Vec::new(),
@@ -101,6 +103,8 @@ mod tests {
             mk_msg(Role::User, "Turn 2", None),
             mk_msg(Role::Assistant, "", Some("current turn thinking")),
             mk_msg(Role::Tool, "tool output", None),
+            mk_msg(Role::Assistant, "", Some("next tool step thinking")),
+            mk_msg(Role::Tool, "second tool output", None),
         ];
 
         for family in [ModelFamily::DeepSeek, ModelFamily::Glm, ModelFamily::Kimi] {
@@ -112,10 +116,27 @@ mod tests {
                 with_tools[3].reasoning_content.as_deref(),
                 Some("current turn thinking")
             );
+            assert_eq!(
+                with_tools[5].reasoning_content.as_deref(),
+                Some("next tool step thinking")
+            );
 
             let without_tools = profile.prepare_messages(&history, false);
-            assert_eq!(without_tools[1].reasoning_content, None);
-            assert_eq!(without_tools[3].reasoning_content, None);
+            assert!(
+                without_tools
+                    .iter()
+                    .all(|msg| msg.reasoning_content.is_none())
+            );
+        }
+
+        for family in [
+            ModelFamily::OpenAi,
+            ModelFamily::Anthropic,
+            ModelFamily::Generic,
+        ] {
+            let profile = ModelProfile::for_model(family, "test-model");
+            let with_tools = profile.prepare_messages(&history, true);
+            assert!(with_tools.iter().all(|msg| msg.reasoning_content.is_none()));
         }
     }
 }

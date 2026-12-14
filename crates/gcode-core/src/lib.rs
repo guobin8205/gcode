@@ -9,6 +9,24 @@ pub mod memory;
 pub mod snapshot;
 pub mod subagent;
 
+pub fn init_diagnostics() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let dir = gcode_protocol::gcode_home_dir()?.join("logs");
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("gcode")
+        .filename_suffix("log")
+        .max_log_files(7)
+        .build(dir)
+        .ok()?;
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_ansi(false)
+        .try_init()
+        .ok()?;
+    Some(guard)
+}
+
 pub use ask_user::AskUserTool;
 pub use compaction::CompactionReport;
 pub use event_store::{EventStore, SessionStats, SessionSummary};
@@ -31,3 +49,7 @@ pub use memory::{
     split_workspace_memory,
 };
 pub use subagent::SpawnAgentTool;
+
+mod project_trust;
+mod state_file;
+pub use project_trust::{is_project_trusted, set_project_trusted};

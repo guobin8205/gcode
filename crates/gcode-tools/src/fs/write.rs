@@ -3,7 +3,7 @@ use gcode_protocol::ToolDefinition;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::fs::{build_object_schema, resolve_workspace_path};
+use crate::fs::{build_object_schema, resolve_writable_path};
 use crate::registry::{Tool, ToolContext, ToolOutput};
 
 /// 创建新文件或完整覆盖文件内容（自动创建缺失的父目录）。
@@ -43,7 +43,7 @@ impl Tool for WriteFileTool {
             }
         };
 
-        let target = match resolve_workspace_path(&ctx.workspace_root, &parsed.path) {
+        let target = match resolve_writable_path(&ctx.workspace_root, &parsed.path) {
             Ok(p) => p,
             Err(e) => {
                 return ToolOutput {

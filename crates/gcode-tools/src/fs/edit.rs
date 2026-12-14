@@ -3,7 +3,7 @@ use gcode_protocol::ToolDefinition;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::fs::{build_object_schema, resolve_workspace_path};
+use crate::fs::{build_object_schema, resolve_writable_path};
 use crate::hashline::{
     HashlineAnchor, apply_hashline_insert_after, apply_hashline_replace_resolved,
     detect_line_ending, format_with_hashlines,
@@ -74,7 +74,7 @@ impl Tool for EditFileTool {
             }
         };
 
-        let target = match resolve_workspace_path(&ctx.workspace_root, &parsed.path) {
+        let target = match resolve_writable_path(&ctx.workspace_root, &parsed.path) {
             Ok(p) => p,
             Err(e) => {
                 return ToolOutput {
@@ -224,7 +224,9 @@ fn apply_single_op(current: &str, op: &EditOperation) -> Result<(String, usize, 
 
         let count = current.matches(&effective_old).count();
         if count == 0 {
-            return Err("old_string 未在文件中匹配到，建议改用 read_file + Hashline 锚点编辑。".to_string());
+            return Err(
+                "old_string 未在文件中匹配到，建议改用 read_file + Hashline 锚点编辑。".to_string(),
+            );
         }
         if count > 1 {
             return Err(format!(
@@ -295,7 +297,10 @@ mod tests {
         assert!(out.content.contains("修改点周边最新锚点"));
         assert!(out.content.contains("3:"));
         let disk = std::fs::read_to_string(&file_path).unwrap();
-        assert_eq!(disk, "fn a() {\r\n    let x = 1;\r\n    let y = 2;\r\n}\r\n");
+        assert_eq!(
+            disk,
+            "fn a() {\r\n    let x = 1;\r\n    let y = 2;\r\n}\r\n"
+        );
 
         // 2. 用 Hashline 锚点再改一次，验证同样返回新锚点且保持 CRLF
         let anchor3 = format!("3:{}", line_hash("    let y = 2;"));
@@ -313,7 +318,10 @@ mod tests {
         assert!(out2.content.contains("修改点周边最新锚点"));
         assert!(out2.content.contains("let y = 42;"));
         let disk2 = std::fs::read_to_string(&file_path).unwrap();
-        assert_eq!(disk2, "fn a() {\r\n    let x = 1;\r\n    let y = 42;\r\n}\r\n");
+        assert_eq!(
+            disk2,
+            "fn a() {\r\n    let x = 1;\r\n    let y = 42;\r\n}\r\n"
+        );
 
         // 3. 批量编辑 + insert_after 一次性修改同文件多处
         let anchor2 = format!("2:{}", line_hash("    let x = 1;"));

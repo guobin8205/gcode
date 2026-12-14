@@ -7,6 +7,11 @@ import type {
 } from "./types";
 
 let resolvedBaseUrl: string | null = null;
+let accessToken: string | undefined;
+
+function authHeaders(): Record<string, string> {
+  return accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+}
 
 export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -14,25 +19,23 @@ export function isTauriEnv(): boolean {
 
 /**
  * 解析 gcode-server 地址：
- * - 在 Tauri 桌面容器内优先通过 invoke("get_server_url") 获取内嵌服务端口；
+ * - 在 Tauri 桌面容器内通过 IPC 获取内嵌服务地址和访问令牌；
  * - 在浏览器开发模式下默认直连 http://127.0.0.1:18420。
  */
 export async function getApiBaseUrl(): Promise<string> {
   if (resolvedBaseUrl) return resolvedBaseUrl;
 
-  try {
-    if (isTauriEnv()) {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const url = await invoke<string>("get_server_url");
-      if (url) {
-        resolvedBaseUrl = url;
-        return resolvedBaseUrl;
-      }
-    }
-  } catch {
-    // 回退到默认本地开发端口
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const { url, token } = await invoke<{ url: string; token: string }>("get_server_connection");
+    accessToken = token;
+    resolvedBaseUrl = url;
+    return url;
   }
 
+  accessToken = import.meta.env.DEV
+    ? import.meta.env.VITE_GCODE_SERVER_TOKEN as string | undefined
+    : undefined;
   resolvedBaseUrl =
     (import.meta.env.VITE_GCODE_SERVER as string | undefined) ||
     "http://127.0.0.1:18420";
@@ -83,7 +86,7 @@ async function postJson<T = unknown>(path: string, body?: unknown): Promise<T> {
   const base = await getApiBaseUrl();
   const res = await fetch(`${base}${path}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : "{}",
   });
   if (!res.ok) {
@@ -93,9 +96,14 @@ async function postJson<T = unknown>(path: string, body?: unknown): Promise<T> {
   return res.json();
 }
 
-export async function fetchAppState(): Promise<AppStateSnapshot> {
+export async function fetchAppState(known?: { workspace: string; sessionId: string }): Promise<AppStateSnapshot> {
   const base = await getApiBaseUrl();
-  const res = await fetch(`${base}/api/state`);
+  const url = new URL("/api/state", base);
+  if (known) {
+    url.searchParams.set("known_workspace", known.workspace);
+    url.searchParams.set("known_session", known.sessionId);
+  }
+  const res = await fetch(url, { headers: authHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -103,7 +111,7 @@ export async function fetchAppState(): Promise<AppStateSnapshot> {
 export async function fetchQuotas(force = false): Promise<QuotaItemDto[]> {
   const base = await getApiBaseUrl();
   const url = force ? `${base}/api/quota?force=true` : `${base}/api/quota`;
-  const res = await fetch(url);
+  const res = await fetch(url, { headers: authHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = (await res.json()) as { items?: QuotaItemDto[] };
   return data.items || [];
@@ -121,6 +129,7 @@ export function getCachedApiBaseUrl(): string {
 export function buildMediaUrl(path: string, workspace?: string): string {
   const base = getCachedApiBaseUrl();
   const params = new URLSearchParams({ path });
+  if (accessToken) params.set("access_token", accessToken);
   if (workspace) params.set("workspace", workspace);
   return `${base}/api/media?${params.toString()}`;
 }
@@ -141,7 +150,7 @@ export async function fetchFilePreview(
   const base = await getApiBaseUrl();
   const params = new URLSearchParams({ path });
   if (workspace) params.set("workspace", workspace);
-  const res = await fetch(`${base}/api/file?${params.toString()}`);
+  const res = await fetch(`${base}/api/file?${params.toString()}`, { headers: authHeaders() });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}`);
@@ -158,7 +167,7 @@ export interface MemoryInboxItemDto {
 
 export async function fetchMemoryInbox(): Promise<MemoryInboxItemDto[]> {
   const base = await getApiBaseUrl();
-  const res = await fetch(`${base}/api/memory/inbox`);
+  const res = await fetch(`${base}/api/memory/inbox`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = (await res.json()) as { items?: MemoryInboxItemDto[] };
   return data.items || [];
@@ -229,6 +238,9 @@ export const deleteModelProfile = (name: string) =>
 
 export const switchWorkspace = (path: string) =>
   postJson("/api/workspace", { path });
+
+export const setWorkspaceTrust = (workspace: string, trusted: boolean, automationId?: string) =>
+  postJson<{ ok: true }>("/api/workspace/trust", { workspace, trusted, automation_id: automationId });
 
 export const switchToNoProject = () => postJson("/api/workspace/no_project");
 
@@ -366,7 +378,7 @@ export interface WebPreviewDto {
 export async function fetchWebPreview(url: string): Promise<WebPreviewDto> {
   const base = await getApiBaseUrl();
   const params = new URLSearchParams({ url });
-  const res = await fetch(`${base}/api/web_preview?${params.toString()}`);
+  const res = await fetch(`${base}/api/web_preview?${params.toString()}`, { headers: authHeaders() });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}`);
@@ -388,7 +400,7 @@ export interface GitChangesResp {
 
 export async function fetchGitChanges(): Promise<GitChangesResp> {
   const base = await getApiBaseUrl();
-  const res = await fetch(`${base}/api/git/changes`);
+  const res = await fetch(`${base}/api/git/changes`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -421,7 +433,7 @@ export interface UpsertAutomationPayload {
 
 export async function fetchAutomations(): Promise<AutomationTaskDto[]> {
   const base = await getApiBaseUrl();
-  const res = await fetch(`${base}/api/automations`);
+  const res = await fetch(`${base}/api/automations`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = (await res.json()) as { tasks?: AutomationTaskDto[] };
   return data.tasks || [];
@@ -449,36 +461,56 @@ export function connectEventSocket(
   let ws: WebSocket | null = null;
   let closed = false;
   let retryTimer: number | null = null;
+  let retryAttempt = 0;
+
+  const retry = () => {
+    if (closed) return;
+    const ceiling = Math.min(30_000, 1_500 * 2 ** retryAttempt);
+    retryAttempt = Math.min(retryAttempt + 1, 5);
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      void connect();
+    }, ceiling * (0.5 + Math.random() * 0.5));
+    onStatusChange(false);
+  };
 
   const connect = async () => {
     if (closed) return;
     try {
       const base = await getApiBaseUrl();
-      const wsUrl = base.replace(/^http/, "ws") + "/ws";
-      ws = new WebSocket(wsUrl);
-      ws.onopen = () => onStatusChange(true);
-      ws.onmessage = (ev) => {
+      if (closed) return;
+      const wsUrl = new URL(base.replace(/^http/, "ws") + "/ws");
+      if (accessToken) wsUrl.searchParams.set("access_token", accessToken);
+      const socket = new WebSocket(wsUrl);
+      ws = socket;
+      let openedAt = 0;
+      socket.onopen = () => {
+        if (closed) return;
+        openedAt = performance.now();
+        onStatusChange(true);
+      };
+      socket.onmessage = (ev) => {
+        if (closed) return;
+        let parsed: ServerNotification;
         try {
-          const parsed = JSON.parse(ev.data) as ServerNotification;
-          onNotification(parsed);
+          parsed = JSON.parse(ev.data) as ServerNotification;
         } catch {
           // 忽略无法解析的帧
+          return;
         }
+        if (parsed && typeof parsed.type === "string") onNotification(parsed);
       };
-      ws.onclose = () => {
-        onStatusChange(false);
-        if (!closed) {
-          retryTimer = window.setTimeout(connect, 1500);
-        }
+      socket.onclose = () => {
+        if (closed) return;
+        ws = null;
+        if (openedAt && performance.now() - openedAt >= 10_000) retryAttempt = 0;
+        retry();
       };
-      ws.onerror = () => {
-        ws?.close();
+      socket.onerror = () => {
+        if (!closed) socket.close();
       };
     } catch {
-      onStatusChange(false);
-      if (!closed) {
-        retryTimer = window.setTimeout(connect, 1500);
-      }
+      retry();
     }
   };
 

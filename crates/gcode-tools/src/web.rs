@@ -1,9 +1,10 @@
+use std::net::IpAddr;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use gcode_protocol::ToolDefinition;
 use regex::Regex;
-use reqwest::Client;
+use reqwest::{Client, Url, header::LOCATION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -24,19 +25,141 @@ fn default_max_chars() -> usize {
 }
 
 /// 只读网页文档抓取工具：请求 HTTP/HTTPS 页面并将 HTML 自动清洗为紧凑纯文本，便于查阅在线文档与报错。
-pub struct WebFetchTool {
-    client: Client,
+#[derive(Default)]
+pub struct WebFetchTool;
+
+const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FETCH_REDIRECTS: usize = 5;
+
+fn is_public_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [first, second, third, _] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                || first == 0
+                || first >= 224
+                || (first == 100 && (64..=127).contains(&second))
+                || (first == 192 && second == 0 && matches!(third, 0 | 88))
+                || (first == 198 && matches!(second, 18 | 19)))
+        }
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return is_public_address(IpAddr::V4(mapped));
+            }
+            let [first, second, ..] = ip.segments();
+            (0x2000..=0x3fff).contains(&first)
+                && !(first == 0x2001 && (second < 0x0200 || second == 0x0db8))
+                && first != 0x2002
+                && first != 0x3fff
+        }
+    }
 }
 
-impl Default for WebFetchTool {
-    fn default() -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
-            .user_agent("gcode/0.1 (+https://github.com/guobin8205/gcode)")
-            .build()
-            .unwrap_or_else(|_| Client::new());
-        Self { client }
-    }
+/// 经过公网地址校验和大小限制的 HTTP 响应。
+#[derive(Debug)]
+pub struct FetchedWebPage {
+    pub final_url: String,
+    pub content_type: Option<String>,
+    pub body: String,
+}
+
+/// 抓取公网 HTTP/HTTPS 页面，逐跳验证目标并限制响应正文大小。
+pub async fn fetch_public_web(url: &str) -> Result<FetchedWebPage, String> {
+    let mut url = Url::parse(url.trim()).map_err(|e| format!("无效的网页地址：{e}"))?;
+    let deadline = Duration::from_secs(FETCH_TIMEOUT_SECS);
+    tokio::time::timeout(deadline, async move {
+        for redirects in 0..=MAX_FETCH_REDIRECTS {
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err("web_fetch 仅支持不含凭据的 HTTP/HTTPS 地址".into());
+            }
+            let host = url.host_str().ok_or("网址缺少主机名")?;
+            let port = url.port_or_known_default().ok_or("网址缺少端口")?;
+            let mut builder = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(deadline)
+                .user_agent("gcode/0.1 (+https://github.com/guobin8205/gcode)");
+
+            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+                if !is_public_address(ip) {
+                    return Err("web_fetch 拒绝访问非公网地址".into());
+                }
+            } else {
+                let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+                    .await
+                    .map_err(|e| format!("网址解析失败：{e}"))?
+                    .collect();
+                if addresses.is_empty()
+                    || addresses.iter().any(|addr| !is_public_address(addr.ip()))
+                {
+                    return Err("web_fetch 拒绝访问未解析或包含非公网地址的主机".into());
+                }
+                // 连接使用同一批已验证的解析结果，避免再次查 DNS。
+                builder = builder.resolve_to_addrs(host, &addresses);
+            }
+            let client = builder.build().map_err(|e| e.to_string())?;
+            let mut response = client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|e| format!("网页请求失败：{}", e.without_url()))?;
+            let status = response.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if redirects == MAX_FETCH_REDIRECTS {
+                    return Err("网页重定向次数超限".into());
+                }
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or("网页重定向缺少有效的位置")?;
+                url = url
+                    .join(location)
+                    .map_err(|e| format!("无效的重定向地址：{e}"))?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!("HTTP {status}"));
+            }
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+
+            if response
+                .content_length()
+                .is_some_and(|size| size > MAX_FETCH_BYTES as u64)
+            {
+                return Err("网页正文超过 2 MiB 上限".into());
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| e.without_url().to_string())?
+            {
+                if chunk.len() > MAX_FETCH_BYTES - body.len() {
+                    return Err("网页正文超过 2 MiB 上限".into());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            return Ok(FetchedWebPage {
+                final_url: url.into(),
+                content_type,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        Err("网页重定向次数超限".into())
+    })
+    .await
+    .map_err(|_| "网页抓取超时".to_string())?
 }
 
 #[async_trait]
@@ -68,53 +191,22 @@ impl Tool for WebFetchTool {
         };
 
         let url = parsed.url.trim();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return ToolOutput {
-                content: "web_fetch 仅支持 http:// 或 https:// 协议地址".to_string(),
-                is_error: true,
-                images: Vec::new(),
-            };
-        }
-
-        let resp = match self.client.get(url).send().await {
-            Ok(r) => r,
-            Err(e) => {
+        let page = match fetch_public_web(url).await {
+            Ok(page) => page,
+            Err(content) => {
                 return ToolOutput {
-                    content: format!("请求失败 ({url}): {e}"),
+                    content,
                     is_error: true,
                     images: Vec::new(),
                 };
             }
         };
-
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-
-        if !status.is_success() {
-            return ToolOutput {
-                content: format!("HTTP {status}: {url}"),
-                is_error: true,
-                images: Vec::new(),
-            };
-        }
-
-        let body = match resp.text().await {
-            Ok(t) => t,
-            Err(e) => {
-                return ToolOutput {
-                    content: format!("读取响应正文失败: {e}"),
-                    is_error: true,
-                    images: Vec::new(),
-                };
-            }
-        };
-
-        let cleaned = if content_type.contains("html") || body.trim_start().starts_with('<') {
+        let url = page.final_url;
+        let body = page.body;
+        let is_html = page
+            .content_type
+            .is_some_and(|value| value.to_ascii_lowercase().contains("html"));
+        let cleaned = if is_html || body.trim_start().starts_with('<') {
             html_to_plain_text(&body)
         } else {
             body
@@ -260,11 +352,20 @@ impl WebSearchTool {
         }
         if let Some(results) = val.get("results").and_then(Value::as_array) {
             for (i, item) in results.iter().take(limit).enumerate() {
-                let title = item.get("title").and_then(Value::as_str).unwrap_or("(无标题)");
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(无标题)");
                 let url = item.get("url").and_then(Value::as_str).unwrap_or("");
                 let content = item.get("content").and_then(Value::as_str).unwrap_or("");
                 let snippet: String = content.chars().take(200).collect();
-                lines.push(format!("{}. {}\n   URL: {}\n   {}", i + 1, title, url, snippet));
+                lines.push(format!(
+                    "{}. {}\n   URL: {}\n   {}",
+                    i + 1,
+                    title,
+                    url,
+                    snippet
+                ));
             }
         }
         ToolOutput {
@@ -312,7 +413,9 @@ impl WebSearchTool {
         let items = parse_ddg_html_results(&body, limit);
         if items.is_empty() {
             return ToolOutput {
-                content: format!("[web_search: {query}]\n未解析到搜索结果（可尝试调整关键词，或配置 TAVILY_API_KEY 获得更稳定结果）。"),
+                content: format!(
+                    "[web_search: {query}]\n未解析到搜索结果（可尝试调整关键词，或配置 TAVILY_API_KEY 获得更稳定结果）。"
+                ),
                 is_error: false,
                 images: Vec::new(),
             };
@@ -320,7 +423,13 @@ impl WebSearchTool {
 
         let mut lines = vec![format!("[web_search: {query} | 共 {} 条]", items.len())];
         for (i, (title, url, snippet)) in items.into_iter().enumerate() {
-            lines.push(format!("{}. {}\n   URL: {}\n   {}", i + 1, title, url, snippet));
+            lines.push(format!(
+                "{}. {}\n   URL: {}\n   {}",
+                i + 1,
+                title,
+                url,
+                snippet
+            ));
         }
         ToolOutput {
             content: lines.join("\n"),
@@ -332,8 +441,12 @@ impl WebSearchTool {
 
 /// 从 DuckDuckGo HTML 页面提取 `(标题, URL, 摘要)` 列表。
 pub fn parse_ddg_html_results(html: &str, limit: usize) -> Vec<(String, String, String)> {
-    let re_link = Regex::new(r#"(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
-    let re_snippet = Regex::new(r#"(?is)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#).unwrap();
+    let re_link =
+        Regex::new(r#"(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#)
+            .unwrap();
+    let re_snippet =
+        Regex::new(r#"(?is)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#)
+            .unwrap();
 
     let links: Vec<(String, String)> = re_link
         .captures_iter(html)
@@ -362,8 +475,11 @@ pub fn parse_ddg_html_results(html: &str, limit: usize) -> Vec<(String, String, 
 
 /// 将 HTML 文本清洗为紧凑可读纯文本：移除 script/style/noscript、剥离标签、解码常见实体并压缩空行。
 pub fn html_to_plain_text(html: &str) -> String {
-    let re_script = Regex::new(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>").unwrap();
-    let re_block = Regex::new(r"(?i)</?(p|div|br|li|tr|h[1-6]|section|article|pre|blockquote)[^>]*>").unwrap();
+    let re_script =
+        Regex::new(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>")
+            .unwrap();
+    let re_block =
+        Regex::new(r"(?i)</?(p|div|br|li|tr|h[1-6]|section|article|pre|blockquote)[^>]*>").unwrap();
     let re_tags = Regex::new(r"(?is)<[^>]+>").unwrap();
 
     let no_scripts = re_script.replace_all(html, " ");
@@ -399,6 +515,24 @@ pub fn html_to_plain_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_address_policy_accepts_only_public_destinations() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.1.1",
+            "::1",
+            "fc00::1",
+            "::ffff:192.168.0.1",
+        ] {
+            assert!(!is_public_address(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "2606:4700::1111", "::ffff:1.1.1.1"] {
+            assert!(is_public_address(ip.parse().unwrap()), "{ip}");
+        }
+    }
 
     #[test]
     fn html_to_plain_text_strips_scripts_and_tags() {

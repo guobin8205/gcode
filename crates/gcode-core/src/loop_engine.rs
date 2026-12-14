@@ -1,7 +1,9 @@
-use std::collections::VecDeque;
+#[path = "turn_support.rs"]
+mod turn_support;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use turn_support::*;
 
 use anyhow::Result;
 use futures::StreamExt;
@@ -26,7 +28,8 @@ use crate::compaction::{
 };
 use crate::event_store::EventStore;
 use crate::governance::{
-    ApprovalHandler, ApprovalOutcome, PermissionDecision, PermissionPolicy, QuestionHandler,
+    ApprovalHandler, ApprovalOutcome, PermissionDecision, PermissionMode, PermissionPolicy,
+    QuestionHandler,
 };
 use crate::hooks::{HookRunner, PreHookDecision};
 use crate::mcp::McpManager;
@@ -39,7 +42,7 @@ use crate::memory::{
     match_situational_memories, parse_quick_memory_command, record_reflect_rejection,
     reflect_rejected_path, workspace_memory_path,
 };
-use crate::snapshot::{capture_tree_snapshot, restore_tree_snapshot};
+use crate::snapshot::{capture_tree_snapshot, restore_tree_snapshot_checked};
 use crate::subagent::SpawnAgentTool;
 
 /// 回滚/分叉操作的执行结果摘要。
@@ -48,6 +51,13 @@ pub struct RollbackReport {
     pub target_turn_id: u64,
     pub restored_git_tree: Option<String>,
     pub message: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct RollbackCheckpoint {
+    revision: u64,
+    first_turn_seq: u64,
+    tree: String,
 }
 
 /// `/handoff` 结构化交接结果。
@@ -124,8 +134,9 @@ impl AgentRuntime {
             .context_window
             .filter(|&v| v >= 8_000)
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-        let verify_command = cfg
-            .verify_command
+        let verify_command = crate::is_project_trusted(&workspace_root)
+            .then_some(cfg.verify_command)
+            .flatten()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         Self {
@@ -183,9 +194,25 @@ impl AgentRuntime {
 
     /// 连接工作区与全局 `.gcode/mcp.json` 中配置的全部 stdio MCP Server，并将其工具注册进工具表。
     pub async fn load_mcp_servers(&mut self) {
+        self.mcp_manager.remove_from(&mut self.tools);
+        self.mcp_manager = McpManager::default();
+        if self.policy.mode() == PermissionMode::Plan {
+            return;
+        }
         let manager = McpManager::connect_from_workspace(&self.workspace_root).await;
         manager.register_into(&mut self.tools);
         self.mcp_manager = manager;
+    }
+
+    /// 应用最新的项目信任状态并替换已有的 MCP 连接。
+    pub async fn refresh_project_trust(&mut self) {
+        self.hooks = HookRunner::load_from_workspace(&self.workspace_root);
+        self.verify_command = crate::is_project_trusted(&self.workspace_root)
+            .then(|| gcode_models::load_gcode_config(&self.workspace_root).verify_command)
+            .flatten()
+            .map(|command| command.trim().to_owned())
+            .filter(|command| !command.is_empty());
+        self.load_mcp_servers().await;
     }
 
     /// 运行时热切换模型与 Provider（不重启进程、保留当前会话历史），并同步刷新子代理模型配置。
@@ -243,6 +270,45 @@ impl AgentRuntime {
         cancel: CancellationToken,
         tx: &mpsc::UnboundedSender<ServerNotification>,
     ) -> Result<()> {
+        let initial_revision = self.rollback_revision();
+        let previous_checkpoint =
+            initial_revision.and_then(|revision| self.read_rollback_checkpoint(revision).ok());
+        let result = self
+            .run_turn_inner(turn_id, user_input, images, cancel, tx)
+            .await;
+        if let Some((revision, Some(start_tree))) = self.store.find_revertible_turn(turn_id)
+            && Some(revision) != initial_revision
+        {
+            let first_turn_seq = previous_checkpoint
+                .filter(|previous| previous.tree == start_tree)
+                .map_or(revision, |previous| previous.first_turn_seq);
+            let root = self.workspace_root.clone();
+            let checkpoint = async {
+                let tree = tokio::task::spawn_blocking(move || capture_tree_snapshot(&root))
+                    .await??
+                    .ok_or_else(|| anyhow::anyhow!("工作区已失去 Git 快照能力"))?;
+                self.save_rollback_checkpoint(revision, first_turn_seq, &tree)
+            }
+            .await;
+            if let Err(error) = checkpoint {
+                let _ = tx.send(ServerNotification::StatusMessage {
+                    message: format!("无法记录回滚基线：{error:#}"),
+                });
+                result?;
+                return Err(error);
+            }
+        }
+        result
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        turn_id: u64,
+        user_input: String,
+        images: Vec<gcode_protocol::ImageAttachment>,
+        cancel: CancellationToken,
+        tx: &mpsc::UnboundedSender<ServerNotification>,
+    ) -> Result<()> {
         {
             let mut guard = self.active_cancel.write().await;
             *guard = cancel.clone();
@@ -251,64 +317,82 @@ impl AgentRuntime {
         // 零摩擦本地快捷与自迭代指令拦截：
         // 不污染模型主对话历史（ignorable=true），同时在 UI 中以 Markdown 清晰回显结果。
         if let Some(action) = parse_quick_memory_command(&user_input) {
-            let reply = match action {
-                QuickMemoryAction::Remember { scope, content } => {
-                    match add_memory_entry(scope, &self.workspace_root, &content) {
-                        Ok((id, path)) => {
-                            let label = match scope {
-                                MemoryScope::User => "全局个人画像 (`USER.md`)",
-                                MemoryScope::Project => "项目长期记忆 (`MEMORY.md`)",
-                                MemoryScope::Model(_) => "分模型经验 (`models/*.md`)",
-                            };
-                            format!(
-                                "已记住到 {label}（条目 `[{id}]`，将在下次新建会话时自动注入前缀）：\n> {content}\n\n文件路径：`{}`",
-                                path.display()
-                            )
+            let mutating = !matches!(
+                action,
+                QuickMemoryAction::ShowMemory
+                    | QuickMemoryAction::ReviewInbox
+                    | QuickMemoryAction::ShowModelStats
+            );
+            let reply = if self.policy.mode() == PermissionMode::Plan && mutating {
+                "规划模式禁止修改记忆或技能。".to_owned()
+            } else {
+                match action {
+                    QuickMemoryAction::Remember { scope, content } => {
+                        match add_memory_entry(scope, &self.workspace_root, &content) {
+                            Ok((id, path)) => {
+                                let label = match scope {
+                                    MemoryScope::User => "全局个人画像 (`USER.md`)",
+                                    MemoryScope::Project => "项目长期记忆 (`MEMORY.md`)",
+                                    MemoryScope::Model(_) => "分模型经验 (`models/*.md`)",
+                                };
+                                format!(
+                                    "已记住到 {label}（条目 `[{id}]`，将在下次新建会话时自动注入前缀）：\n> {content}\n\n文件路径：`{}`",
+                                    path.display()
+                                )
+                            }
+                            Err(e) => format!("写入记忆失败：{e}"),
                         }
-                        Err(e) => format!("写入记忆失败：{e}"),
                     }
-                }
-                QuickMemoryAction::Forget { query } => {
-                    match forget_memory_entries(&self.workspace_root, &query) {
-                        Ok(0) => format!("未在全局或项目记忆中找到包含 `{query}` 的条目。"),
-                        Ok(n) => format!("已删除 {n} 条匹配 `{query}` 的记忆条目（下次新建会话生效）。"),
-                        Err(e) => format!("删除记忆失败：{e}"),
+                    QuickMemoryAction::Forget { query } => {
+                        match forget_memory_entries(&self.workspace_root, &query) {
+                            Ok(0) => format!("未在全局或项目记忆中找到包含 `{query}` 的条目。"),
+                            Ok(n) => format!(
+                                "已删除 {n} 条匹配 `{query}` 的记忆条目（下次新建会话生效）。"
+                            ),
+                            Err(e) => format!("删除记忆失败：{e}"),
+                        }
                     }
-                }
-                QuickMemoryAction::ShowMemory => format_memory_overview(&self.workspace_root),
-                QuickMemoryAction::ReviewInbox => format_memory_inbox(&self.workspace_root),
-                QuickMemoryAction::AcceptInbox { target } => {
-                    match accept_memory_inbox(&self.workspace_root, &target, self.profile.family) {
-                        Ok(0) => format!("未在候选收件箱中找到匹配 `{target}` 的条目。"),
-                        Ok(n) => format!("已采纳并转正 {n} 条候选记忆（下次新建会话自动生效）。"),
-                        Err(e) => format!("采纳候选记忆失败：{e}"),
+                    QuickMemoryAction::ShowMemory => format_memory_overview(&self.workspace_root),
+                    QuickMemoryAction::ReviewInbox => format_memory_inbox(&self.workspace_root),
+                    QuickMemoryAction::AcceptInbox { target } => {
+                        match accept_memory_inbox(
+                            &self.workspace_root,
+                            &target,
+                            self.profile.family,
+                        ) {
+                            Ok(0) => format!("未在候选收件箱中找到匹配 `{target}` 的条目。"),
+                            Ok(n) => {
+                                format!("已采纳并转正 {n} 条候选记忆（下次新建会话自动生效）。")
+                            }
+                            Err(e) => format!("采纳候选记忆失败：{e}"),
+                        }
                     }
-                }
-                QuickMemoryAction::DropInbox { target } => {
-                    match drop_memory_inbox(&self.workspace_root, &target) {
-                        Ok(0) => format!("未在候选收件箱中找到匹配 `{target}` 的条目。"),
-                        Ok(n) => format!("已丢弃 {n} 条候选记忆。"),
-                        Err(e) => format!("丢弃候选记忆失败：{e}"),
+                    QuickMemoryAction::DropInbox { target } => {
+                        match drop_memory_inbox(&self.workspace_root, &target) {
+                            Ok(0) => format!("未在候选收件箱中找到匹配 `{target}` 的条目。"),
+                            Ok(n) => format!("已丢弃 {n} 条候选记忆。"),
+                            Err(e) => format!("丢弃候选记忆失败：{e}"),
+                        }
                     }
-                }
-                QuickMemoryAction::TidyMemory => self.run_memory_tidy(&cancel, tx).await,
-                QuickMemoryAction::LearnSkill { name } => {
-                    self.run_learn_skill(&name, &cancel, tx).await
-                }
-                QuickMemoryAction::Reflect => self.run_reflect(&cancel, tx).await,
-                QuickMemoryAction::ReflectReject { reason } => {
-                    match record_reflect_rejection(&self.workspace_root, &reason) {
-                        Ok(p) => format!(
-                            "已将拒绝原因记录至 `{}`，后续 `/reflect` 将自动避开同类提案。",
-                            p.display()
-                        ),
-                        Err(e) => format!("记录拒绝原因失败：{e}"),
+                    QuickMemoryAction::TidyMemory => self.run_memory_tidy(&cancel, tx).await,
+                    QuickMemoryAction::LearnSkill { name } => {
+                        self.run_learn_skill(&name, &cancel, tx).await
                     }
-                }
-                QuickMemoryAction::ShowModelStats => {
-                    match compute_workspace_model_stats(&self.workspace_root) {
-                        Ok(stats) => format_model_stats_report(&stats),
-                        Err(e) => format!("统计分模型数据失败：{e}"),
+                    QuickMemoryAction::Reflect => self.run_reflect(&cancel, tx).await,
+                    QuickMemoryAction::ReflectReject { reason } => {
+                        match record_reflect_rejection(&self.workspace_root, &reason) {
+                            Ok(p) => format!(
+                                "已将拒绝原因记录至 `{}`，后续 `/reflect` 将自动避开同类提案。",
+                                p.display()
+                            ),
+                            Err(e) => format!("记录拒绝原因失败：{e}"),
+                        }
+                    }
+                    QuickMemoryAction::ShowModelStats => {
+                        match compute_workspace_model_stats(&self.workspace_root) {
+                            Ok(stats) => format_model_stats_report(&stats),
+                            Err(e) => format!("统计分模型数据失败：{e}"),
+                        }
                     }
                 }
             };
@@ -328,6 +412,7 @@ impl AgentRuntime {
                 EventKind::AssistantMessage {
                     content: reply,
                     reasoning_content: None,
+                    anthropic_blocks: Vec::new(),
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
                     model_id: None,
@@ -345,7 +430,15 @@ impl AgentRuntime {
         let is_correction = detect_user_correction(&user_input);
         let correction_preview: String = user_input.chars().take(120).collect();
         let raw_user_input = user_input.clone();
-        let git_tree_hash = capture_tree_snapshot(&self.workspace_root).ok().flatten();
+        let git_tree_hash = if self.policy.mode() == PermissionMode::Plan {
+            None
+        } else {
+            let root = self.workspace_root.clone();
+            tokio::task::spawn_blocking(move || capture_tree_snapshot(&root)).await??
+        };
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         let ev = self.store.append(
             turn_id,
             None,
@@ -374,6 +467,16 @@ impl AgentRuntime {
 
         // 确定性上下文装填：`@file` / `@diff` 展开 + Skill triggers/paths/斜杠命中 + SMR `[when:...]` 情境记忆尾部注入
         let cfg_now = gcode_models::load_gcode_config(&self.workspace_root);
+        if self.hooks.is_project_runner() {
+            self.hooks = HookRunner::load_from_workspace(&self.workspace_root);
+        }
+        let verify_command = cfg_now
+            .verify_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .or(self.verify_command.as_deref())
+            .map(str::to_owned);
         let (at_context_blocks, referenced_paths) =
             expand_at_mentions(&self.workspace_root, &raw_user_input);
         let skills: Vec<_> = discover_skills(&self.workspace_root)
@@ -427,6 +530,7 @@ impl AgentRuntime {
             .filter(|d| !cfg_now.disabled_tools.iter().any(|dis| dis == &d.name))
             .collect();
         let has_tools = !tool_defs.is_empty();
+        let system_prompt_text = self.build_system_prompt();
         let mut step_id: u64 = 1;
         let mut last_auto_compact_tokens: usize = 0;
         let mut doom_detector = DoomLoopDetector::default();
@@ -439,9 +543,11 @@ impl AgentRuntime {
 
         loop {
             if cancel.is_cancelled() {
-                let ev = self
-                    .store
-                    .append(turn_id, Some(step_id), EventKind::TurnFinished { aborted: true })?;
+                let ev = self.store.append(
+                    turn_id,
+                    Some(step_id),
+                    EventKind::TurnFinished { aborted: true },
+                )?;
                 let _ = tx.send(ServerNotification::EventAppended { event: ev });
                 break;
             }
@@ -468,7 +574,7 @@ impl AgentRuntime {
             }
 
             // 软收敛节奏提醒：每满 30 步注入温和提示，引导合并零碎探测并尽快收尾，但不强行掐断长任务
-            if step_id > 1 && (step_id - 1) % SOFT_CONVERGENCE_INTERVAL == 0 {
+            if step_id > 1 && (step_id - 1).is_multiple_of(SOFT_CONVERGENCE_INTERVAL) {
                 let completed_steps = step_id - 1;
                 let _ = tx.send(ServerNotification::StatusMessage {
                     message: format!("本轮已执行 {completed_steps} 步，已向模型发送软收敛提醒…"),
@@ -502,7 +608,6 @@ impl AgentRuntime {
 
             // 第二步：结合本地估算（含系统提示词）与最近一次模型 API 返回的真实 prompt_tokens（上次压缩之后），
             // 只要真实用量或估算达到全量压缩阈值即触发自动压缩，避免估算偏低导致超过 200k 仍不压缩。
-            let system_prompt_text = self.build_system_prompt();
             let est_tokens = estimate_messages_tokens(&raw_history)
                 + crate::compaction::estimate_text_tokens(&system_prompt_text);
             let active_events = self.store.active_events();
@@ -545,7 +650,9 @@ impl AgentRuntime {
                         self.auto_compact_threshold
                     ),
                 });
-                let report = self.compact(turn_id, keep_turns, cancel.clone(), tx).await?;
+                let report = self
+                    .compact(turn_id, keep_turns, cancel.clone(), tx)
+                    .await?;
                 if cancel.is_cancelled() {
                     let ev = self.store.append(
                         turn_id,
@@ -577,8 +684,9 @@ impl AgentRuntime {
             // 字节级稳定的前缀缓存拼装顺序：System -> Tools (BTreeMap) -> History
             let mut messages = vec![Message {
                 role: Role::System,
-                content: system_prompt_text,
+                content: system_prompt_text.clone(),
                 reasoning_content: None,
+                anthropic_blocks: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 images: Vec::new(),
@@ -593,10 +701,8 @@ impl AgentRuntime {
                 reasoning_effort: Some(current_effort),
             };
 
-            let Some(mut stream) = self
-                .stream_chat_with_retry(req, &cancel, tx)
-                .await?
-            else {
+            let model_started = std::time::Instant::now();
+            let Some(mut stream) = self.stream_chat_with_retry(req, &cancel, tx).await? else {
                 let ev = self.store.append(
                     turn_id,
                     Some(step_id),
@@ -607,6 +713,7 @@ impl AgentRuntime {
             };
             let mut content = String::new();
             let mut reasoning = String::new();
+            let mut anthropic_blocks = Vec::new();
             let mut tool_calls = Vec::new();
             let mut usage = TokenUsage::default();
             let mut truncated_reason: Option<String> = None;
@@ -637,8 +744,19 @@ impl AgentRuntime {
                     StreamChunk::ToolCallCompleted(call) => tool_calls.push(call),
                     StreamChunk::Truncated(reason) => truncated_reason = Some(reason),
                     StreamChunk::Done(u) => usage = u,
+                    StreamChunk::AnthropicBlocks(blocks) => anthropic_blocks = blocks,
                 }
             }
+            tracing::info!(
+                turn_id,
+                step_id,
+                model = %self.profile.model_id,
+                elapsed_ms = model_started.elapsed().as_millis() as u64,
+                prompt_tokens = usage.prompt_tokens,
+                completion_tokens = usage.completion_tokens,
+                cache_hit_tokens = usage.cache_hit_tokens,
+                "model step completed"
+            );
 
             let aborted_during_stream = cancel.is_cancelled();
             let persisted_tool_calls = if aborted_during_stream {
@@ -649,14 +767,12 @@ impl AgentRuntime {
             };
             let is_empty_response = content.trim().is_empty() && persisted_tool_calls.is_empty();
             // 截断且无正文/无工具调用时填入非空占位，防止部分上游接口拒绝空 content 的 assistant 消息（HTTP 400）
-            let persisted_content = if !aborted_during_stream
-                && truncated_reason.is_some()
-                && is_empty_response
-            {
-                "[输出在生成正文前触及模型长度上限被截断]".to_string()
-            } else {
-                content
-            };
+            let persisted_content =
+                if !aborted_during_stream && truncated_reason.is_some() && is_empty_response {
+                    "[输出在生成正文前触及模型长度上限被截断]".to_string()
+                } else {
+                    content
+                };
             if !aborted_during_stream || !persisted_content.is_empty() || !reasoning.is_empty() {
                 let ev = self.store.append(
                     turn_id,
@@ -664,6 +780,11 @@ impl AgentRuntime {
                     EventKind::AssistantMessage {
                         content: persisted_content,
                         reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                        anthropic_blocks: if aborted_during_stream || truncated_reason.is_some() {
+                            Vec::new()
+                        } else {
+                            anthropic_blocks
+                        },
                         tool_calls: persisted_tool_calls.clone(),
                         usage,
                         model_id: Some(self.profile.model_id.clone()),
@@ -736,13 +857,15 @@ impl AgentRuntime {
                     let _ = tx.send(ServerNotification::EventAppended { event: err_ev });
                 } else if did_modify_files
                     && verify_retries < 2
-                    && let Some(verify_cmd) = self.verify_command.clone()
+                    && self.policy.mode() != PermissionMode::Plan
+                    && crate::is_project_trusted(&self.workspace_root)
+                    && let Some(verify_cmd) = verify_command.as_deref()
                 {
                     // 完成前自动验证门禁（显式配置 verify_command 时启用）：失败则把报错回喂给模型修复
                     let _ = tx.send(ServerNotification::StatusMessage {
                         message: format!("正在执行自动验证门禁：`{verify_cmd}` …"),
                     });
-                    match run_verify_command(&self.workspace_root, &verify_cmd, &cancel).await {
+                    match run_verify_command(&self.workspace_root, verify_cmd, &cancel).await {
                         Ok(None) => {
                             let _ = tx.send(ServerNotification::StatusMessage {
                                 message: format!("自动验证门禁通过：`{verify_cmd}`"),
@@ -780,9 +903,11 @@ impl AgentRuntime {
                         }
                     }
                 }
-                let ev = self
-                    .store
-                    .append(turn_id, Some(step_id), EventKind::TurnFinished { aborted: false })?;
+                let ev = self.store.append(
+                    turn_id,
+                    Some(step_id),
+                    EventKind::TurnFinished { aborted: false },
+                )?;
                 let _ = tx.send(ServerNotification::EventAppended { event: ev });
 
                 // Turn 结束轻反思（仅在出现隐式反馈信号或复杂多步修改时触发，日常闲聊不消耗 Token）
@@ -905,20 +1030,21 @@ impl AgentRuntime {
             // 反复覆写同一文件（如不断重写 .tmp_probe.py 探测）时，给予温和的软收敛纠偏提示
             if !cancel.is_cancelled() {
                 for (call, output, is_err, _) in executed.iter_mut() {
-                    if !*is_err && call.name == "write_file" {
-                        if let Some(p) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                            if last_written_path.as_deref() == Some(p) {
-                                repeated_write_count += 1;
-                                if repeated_write_count == REPEATED_WRITE_NUDGE_THRESHOLD {
-                                    output.push_str(&format!(
+                    if !*is_err
+                        && call.name == "write_file"
+                        && let Some(p) = call.arguments.get("path").and_then(|v| v.as_str())
+                    {
+                        if last_written_path.as_deref() == Some(p) {
+                            repeated_write_count += 1;
+                            if repeated_write_count == REPEATED_WRITE_NUDGE_THRESHOLD {
+                                output.push_str(&format!(
                                         "\n\n[节奏建议：你已连续 {repeated_write_count} 次覆写 `{p}`。建议把剩余探测逻辑一次性写全再运行，避免单步微调浪费轮次；任务结束前记得清理临时文件。]"
                                     ));
-                                    repeated_write_count = 0;
-                                }
-                            } else {
-                                last_written_path = Some(p.to_string());
-                                repeated_write_count = 1;
+                                repeated_write_count = 0;
                             }
+                        } else {
+                            last_written_path = Some(p.to_string());
+                            repeated_write_count = 1;
                         }
                     }
                 }
@@ -1022,7 +1148,8 @@ impl AgentRuntime {
                 );
             }
             PermissionDecision::Ask => {
-                let summary = format_approval_summary(&self.workspace_root, &call.name, &call.arguments);
+                let summary =
+                    format_approval_summary(&self.workspace_root, &call.name, &call.arguments);
                 let outcome = tokio::select! {
                     _ = cancel.cancelled() => return ("工具审批已被用户打断".to_string(), true, false, Vec::new()),
                     res = self.approval.request_approval(&call.id, &call.name, &summary) => res,
@@ -1030,7 +1157,14 @@ impl AgentRuntime {
                 match outcome {
                     ApprovalOutcome::AllowOnce => {}
                     ApprovalOutcome::AllowSession => {
-                        self.policy.allow_call_for_session(&call.name, &call.arguments);
+                        if let Err(error) = self
+                            .policy
+                            .try_allow_call_for_session(&call.name, &call.arguments)
+                        {
+                            let _ = tx.send(ServerNotification::StatusMessage {
+                                message: format!("审批仅在当前会话生效，保存失败：{error}"),
+                            });
+                        }
                     }
                     ApprovalOutcome::Deny => {
                         return (
@@ -1055,10 +1189,11 @@ impl AgentRuntime {
         };
 
         // 生命周期钩子：PreToolUse（支持外部脚本确定性拦截）
-        if let PreHookDecision::Block(reason) = self
-            .hooks
-            .run_pre_tool_use(&self.workspace_root, &call.name, &call.arguments)
-            .await
+        if self.policy.mode() != PermissionMode::Plan
+            && let PreHookDecision::Block(reason) = self
+                .hooks
+                .run_pre_tool_use(&self.workspace_root, &call.name, &call.arguments)
+                .await
         {
             return (reason, true, false, Vec::new());
         }
@@ -1074,13 +1209,21 @@ impl AgentRuntime {
             action: summarize_tool_action(&call.name, &call.arguments),
         });
 
+        let tool_started = std::time::Instant::now();
         let (mut content, is_error, images) = tokio::select! {
             _ = cancel.cancelled() => ("工具执行已被用户取消".to_string(), true, Vec::new()),
             out = tool.execute(ctx, call.arguments.clone()) => (out.content, out.is_error, out.images),
         };
+        tracing::info!(
+            tool = %call.name,
+            elapsed_ms = tool_started.elapsed().as_millis() as u64,
+            is_error,
+            "tool completed"
+        );
 
         // 生命周期钩子：PostToolUse（可将格式化/检查输出附加回传给模型）
-        if !cancel.is_cancelled()
+        if self.policy.mode() != PermissionMode::Plan
+            && !cancel.is_cancelled()
             && let Some(hook_note) = self
                 .hooks
                 .run_post_tool_use(
@@ -1114,6 +1257,50 @@ impl AgentRuntime {
         self.rollback_to_turn(last_turn_id, tx)
     }
 
+    fn rollback_revision(&self) -> Option<u64> {
+        self.store.events().iter().rev().find_map(|event| {
+            (!event.ignorable
+                && matches!(
+                    event.kind,
+                    EventKind::TurnStarted {
+                        git_tree_hash: Some(_),
+                        ..
+                    } | EventKind::TurnForked {
+                        restored_git_tree: Some(_),
+                        ..
+                    }
+                ))
+            .then_some(event.seq)
+        })
+    }
+
+    fn rollback_checkpoint_path(&self) -> PathBuf {
+        self.store.log_path().with_extension("rollback.json")
+    }
+
+    fn read_rollback_checkpoint(&self, revision: u64) -> Result<RollbackCheckpoint> {
+        let bytes = std::fs::read(self.rollback_checkpoint_path())
+            .map_err(|error| anyhow::anyhow!("没有可验证的回滚基线：{error}"))?;
+        let checkpoint: RollbackCheckpoint = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(checkpoint.revision == revision, "回滚基线已失效");
+        Ok(checkpoint)
+    }
+
+    fn save_rollback_checkpoint(
+        &self,
+        revision: u64,
+        first_turn_seq: u64,
+        tree: &str,
+    ) -> Result<()> {
+        let data = serde_json::to_vec(&RollbackCheckpoint {
+            revision,
+            first_turn_seq,
+            tree: tree.to_owned(),
+        })?;
+        crate::state_file::atomic_write(&self.rollback_checkpoint_path(), &data)?;
+        Ok(())
+    }
+
     /// 回滚/分叉至指定 `target_turn_id` 执行之前的状态（撤销 `target_turn_id` 及之后所有轮次），
     /// 若该轮次记录了 Git Tree 快照，同步还原工作区磁盘文件。
     pub fn rollback_to_turn(
@@ -1121,22 +1308,57 @@ impl AgentRuntime {
         target_turn_id: u64,
         tx: &mpsc::UnboundedSender<ServerNotification>,
     ) -> Result<RollbackReport> {
-        let Some(snapshot_hash) = self.store.find_turn_snapshot(target_turn_id) else {
+        let Some((target_seq, snapshot_hash)) = self.store.find_revertible_turn(target_turn_id)
+        else {
             anyhow::bail!("未找到活跃的 Turn #{target_turn_id}，可使用 `/turns` 查看可用轮次");
         };
 
-        if let Some(hash) = &snapshot_hash {
-            restore_tree_snapshot(&self.workspace_root, hash)?;
-        }
+        let snapshot_hash = snapshot_hash.map(str::to_owned);
+        let checkpoint = if let Some(hash) = &snapshot_hash {
+            let revision = self
+                .rollback_revision()
+                .ok_or_else(|| anyhow::anyhow!("没有可验证的回滚基线"))?;
+            let checkpoint = self.read_rollback_checkpoint(revision)?;
+            anyhow::ensure!(
+                target_seq >= checkpoint.first_turn_seq,
+                "回滚冲突：目标轮次早于连续快照基线，期间可能存在会话外改动"
+            );
+            restore_tree_snapshot_checked(&self.workspace_root, &checkpoint.tree, hash)?;
+            Some(checkpoint)
+        } else {
+            None
+        };
 
-        let ev = self.store.append(
+        let append = self.store.append(
             target_turn_id,
             None,
             EventKind::TurnForked {
                 target_turn_id,
                 restored_git_tree: snapshot_hash.clone(),
             },
-        )?;
+        );
+        let ev = match append {
+            Ok(event) => event,
+            Err(error) => {
+                if let (Some(hash), Some(checkpoint)) = (&snapshot_hash, &checkpoint) {
+                    restore_tree_snapshot_checked(&self.workspace_root, hash, &checkpoint.tree)
+                        .map_err(|restore_error| {
+                            anyhow::anyhow!(
+                                "写入回滚事件失败：{error:#}；恢复原工作区失败：{restore_error:#}"
+                            )
+                        })?;
+                }
+                return Err(error);
+            }
+        };
+        if let (Some(hash), Some(checkpoint)) = (&snapshot_hash, &checkpoint)
+            && let Err(error) =
+                self.save_rollback_checkpoint(ev.seq, checkpoint.first_turn_seq, hash)
+        {
+            let _ = tx.send(ServerNotification::StatusMessage {
+                message: format!("已回滚，但无法保存后续回滚基线：{error:#}"),
+            });
+        }
         let _ = tx.send(ServerNotification::EventAppended { event: ev });
         // 写入 Undo 反馈埋点（仅记录用于分模型统计与离线复盘，不影响事件投影）
         if let Ok(fb) = self.store.append(
@@ -1159,7 +1381,7 @@ impl AgentRuntime {
                 "已回滚至 Turn #{target_turn_id} 执行前，并还原磁盘快照 ({})。",
                 &h[..h.len().min(8)]
             ),
-            None => format!("已回滚对话记忆至 Turn #{target_turn_id} 执行前（非 Git 仓库，未改动磁盘文件）。"),
+            None => format!("已回滚对话记忆至 Turn #{target_turn_id} 执行前（该轮无磁盘快照）。"),
         };
 
         Ok(RollbackReport {
@@ -1207,9 +1429,11 @@ impl AgentRuntime {
             messages: vec![
                 Message {
                     role: Role::System,
-                    content: "你是严谨的上下文压缩与长期记忆整理助手，只输出事实摘要，不调用任何工具。"
-                        .to_string(),
+                    content:
+                        "你是严谨的上下文压缩与长期记忆整理助手，只输出事实摘要，不调用任何工具。"
+                            .to_string(),
                     reasoning_content: None,
+                    anthropic_blocks: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     images: Vec::new(),
@@ -1218,6 +1442,7 @@ impl AgentRuntime {
                     role: Role::User,
                     content: prompt,
                     reasoning_content: None,
+                    anthropic_blocks: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     images: Vec::new(),
@@ -1266,7 +1491,9 @@ impl AgentRuntime {
 
         let (memory, summary) = parse_compaction_output(&raw_output);
         let mut memory_saved = false;
-        if let Some(mem) = memory {
+        if self.policy.mode() != PermissionMode::Plan
+            && let Some(mem) = memory
+        {
             append_memory_markdown(&self.workspace_root, &mem)?;
             memory_saved = true;
         }
@@ -1408,6 +1635,7 @@ impl AgentRuntime {
                     "### 已完成结构化交接（新会话 `{new_session_id}`）\n\n{summary}\n\n---\n当前为全新干净上下文，可直接输入下一步指令或切换模型后继续执行。"
                 ),
                 reasoning_content: None,
+                anthropic_blocks: Vec::new(),
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
                 model_id: None,
@@ -1455,6 +1683,11 @@ impl AgentRuntime {
                 Err(err) if err.is_retryable() && attempt < self.max_retries => {
                     attempt += 1;
                     let delay = compute_retry_delay(&err, attempt, self.retry_base_ms);
+                    tracing::warn!(
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        "retrying model request"
+                    );
                     let wait_secs = delay.as_secs_f64();
                     let label = match &err {
                         ModelError::RateLimited { .. } => "触发限流/配额限制",
@@ -1513,6 +1746,7 @@ impl AgentRuntime {
                     role: Role::System,
                     content: system.to_string(),
                     reasoning_content: None,
+                    anthropic_blocks: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     images: Vec::new(),
@@ -1521,6 +1755,7 @@ impl AgentRuntime {
                     role: Role::User,
                     content: user.to_string(),
                     reasoning_content: None,
+                    anthropic_blocks: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     images: Vec::new(),
@@ -1553,6 +1788,9 @@ impl AgentRuntime {
 
     /// 自动去重写入记忆文件（默认自动沉淀、事后可 `/forget` 撤销，避免反复弹窗打扰用户手动审批）。
     fn auto_save_memory_item(&self, scope: &str, text: &str) -> bool {
+        if self.policy.mode() == PermissionMode::Plan {
+            return false;
+        }
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return false;
@@ -1581,6 +1819,9 @@ impl AgentRuntime {
         cancel: &CancellationToken,
         tx: &mpsc::UnboundedSender<ServerNotification>,
     ) {
+        if self.policy.mode() == PermissionMode::Plan {
+            return;
+        }
         let turn_events: Vec<_> = self
             .store
             .active_events()
@@ -1624,7 +1865,11 @@ impl AgentRuntime {
                 .get("scope")
                 .and_then(|v| v.as_str())
                 .unwrap_or("project");
-            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let text = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if self.auto_save_memory_item(scope, text) {
                 added += 1;
             }
@@ -1735,7 +1980,11 @@ impl AgentRuntime {
                     &format!("learned from Turn #{last_turn}"),
                 ) {
                     Ok((path, is_patch)) => {
-                        let mode = if is_patch { "增量补充（已备份旧版）" } else { "新建" };
+                        let mode = if is_patch {
+                            "增量补充（已备份旧版）"
+                        } else {
+                            "新建"
+                        };
                         format!(
                             "已{mode}技能 `{skill_name}` 并记录审计账本（`.curator_ledger.jsonl`）：\n文件路径：`{}`\n\n下次用户输入命中 `triggers` 或显式输入 `/{skill_name}` 时将自动加载。",
                             path.display()
@@ -1804,7 +2053,11 @@ impl AgentRuntime {
                                 .get("scope")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("project");
-                            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            let text = item
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
                             if self.auto_save_memory_item(scope, text) {
                                 saved_count += 1;
                             }
@@ -1838,413 +2091,7 @@ impl AgentRuntime {
     }
 }
 
-/// 判断工具是否属于纯只读、可安全并发执行的查询工具。
-fn is_parallel_readonly_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file"
-            | "view_image"
-            | "view_video"
-            | "grep"
-            | "glob"
-            | "list_dir"
-            | "session_search"
-            | "web_fetch"
-            | "web_search"
-    )
-}
-
-/// 确定性展开用户输入中的 `@diff` 与 `@<相对路径>` 上下文引用（最多展开 3 个文件，返回 `(展开块, 命中相对路径列表)`）。
-fn expand_at_mentions(workspace_root: &Path, input: &str) -> (Vec<String>, Vec<String>) {
-    let mut blocks = Vec::new();
-    let mut paths = Vec::new();
-    let mut included_diff = false;
-
-    for raw_tok in input.split_whitespace() {
-        let tok = raw_tok
-            .trim_matches(|c: char| matches!(c, ',' | '，' | '.' | '。' | ';' | '；' | '(' | ')' | '（' | '）' | '"' | '\'' | '`'));
-        let Some(target) = tok.strip_prefix('@') else {
-            continue;
-        };
-        if target.is_empty() {
-            continue;
-        }
-        if target.eq_ignore_ascii_case("diff") && !included_diff {
-            included_diff = true;
-            let mut cmd = std::process::Command::new("git");
-            cmd.arg("-C").arg(workspace_root).args(["diff", "--stat"]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            let stat = cmd
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-
-            let mut diff_cmd = std::process::Command::new("git");
-            diff_cmd.arg("-C").arg(workspace_root).args(["diff"]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                diff_cmd.creation_flags(0x0800_0000);
-            }
-            let diff_body: String = diff_cmd
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).chars().take(6_000).collect())
-                .unwrap_or_default();
-            if !stat.is_empty() || !diff_body.is_empty() {
-                blocks.push(format!(
-                    "[自动展开 @diff]\n```diff\n{stat}\n\n{diff_body}\n```"
-                ));
-            }
-            continue;
-        }
-
-        if paths.len() >= 3 || target.contains("..") {
-            continue;
-        }
-        let rel = target.replace('\\', "/");
-        let candidate = workspace_root.join(&rel);
-        if candidate.is_file()
-            && !paths.iter().any(|p| p == &rel)
-            && let Ok(content) = std::fs::read_to_string(&candidate)
-        {
-            let truncated: String = content.chars().take(6_000).collect();
-            let anchored = format_with_hashlines(&truncated, 1);
-            blocks.push(format!("[自动展开 @{rel}（带 Hashline 锚点）]\n{anchored}"));
-            paths.push(rel);
-        }
-    }
-
-    (blocks, paths)
-}
-
-/// 运行 `config.toml` 配置的完成前自动验证门禁命令：
-/// - `Ok(None)`：退出码为 0，验证通过；
-/// - `Ok(Some(output))`：退出码非 0，返回截断后的标准输出/错误以便回喂模型修复；
-/// - `Err(())`：命令被用户取消或无法启动。
-async fn run_verify_command(
-    workspace_root: &Path,
-    command: &str,
-    cancel: &CancellationToken,
-) -> std::result::Result<Option<String>, ()> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = tokio::process::Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            c.creation_flags(CREATE_NO_WINDOW);
-        }
-        c
-    } else {
-        let mut c = tokio::process::Command::new("sh");
-        c.args(["-c", command]);
-        c
-    };
-    cmd.current_dir(workspace_root);
-
-    let output = tokio::select! {
-        _ = cancel.cancelled() => return Err(()),
-        res = tokio::time::timeout(Duration::from_secs(90), cmd.output()) => {
-            match res {
-                Ok(Ok(out)) => out,
-                _ => return Err(()),
-            }
-        }
-    };
-
-    if output.status.success() {
-        return Ok(None);
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}\n{stderr}").trim().to_string();
-    let snippet: String = combined.chars().take(3_000).collect();
-    Ok(Some(if snippet.is_empty() {
-        format!("命令退出码 {:?}", output.status.code())
-    } else {
-        snippet
-    }))
-}
-
-/// 为单步内的一组工具调用生成确定性签名，用于检测连续重复调用（Doom-loop）。
-fn tool_batch_signature(calls: &[gcode_protocol::ToolCall]) -> String {
-    let mut parts = Vec::with_capacity(calls.len());
-    for c in calls {
-        let args_str = serde_json::to_string(&c.arguments).unwrap_or_default();
-        parts.push(format!("{}::{}", c.name, args_str));
-    }
-    parts.join("||")
-}
-
-/// 对本步全部工具输出计算 FNV-1a 64 位指纹，与参数签名组合判定死循环（输出有进展则不误杀）。
-fn hash_tool_results(
-    results: &[(
-        gcode_protocol::ToolCall,
-        String,
-        bool,
-        Vec<gcode_protocol::ImageAttachment>,
-    )],
-) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    for (call, output, is_error, _) in results {
-        mix(&mut hash, call.name.as_bytes());
-        mix(&mut hash, if *is_error { b"|err|" } else { b"|ok|" });
-        mix(&mut hash, output.as_bytes());
-        mix(&mut hash, b"\x1e");
-    }
-    hash
-}
-
-enum DoomLoopState {
-    Normal,
-    Warn(String),
-    Abort(String),
-}
-
-/// 基于“调用参数 + 结果哈希”的死循环检测器：支持连续重复与 A/B 交替循环检测。
-#[derive(Default)]
-struct DoomLoopDetector {
-    recent: VecDeque<String>,
-}
-
-impl DoomLoopDetector {
-    fn record(&mut self, sig: String) -> DoomLoopState {
-        if self.recent.len() >= 8 {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(sig);
-
-        let len = self.recent.len();
-        let last = &self.recent[len - 1];
-
-        // 1. 连续相同（周期 1）：参数与结果完全一致
-        let mut consecutive = 0usize;
-        for item in self.recent.iter().rev() {
-            if item == last {
-                consecutive += 1;
-            } else {
-                break;
-            }
-        }
-        if consecutive >= DOOM_LOOP_ABORT_THRESHOLD {
-            return DoomLoopState::Abort(format!(
-                "检测到模型连续 {consecutive} 次重复相同工具调用且输出完全一致，已自动熔断以防止死循环。"
-            ));
-        }
-        if consecutive >= DOOM_LOOP_WARN_THRESHOLD {
-            return DoomLoopState::Warn(format!(
-                "[系统警告：检测到你已连续 {consecutive} 次执行完全相同的工具调用且返回结果无任何变化。请立即停止重复尝试，换用其他排查思路，或直接向用户说明阻塞原因。]"
-            ));
-        }
-
-        // 2. A/B 交替循环（周期 2）：如 A -> B -> A -> B -> A -> B
-        if len >= 6 {
-            let a = &self.recent[len - 1];
-            let b = &self.recent[len - 2];
-            if a != b
-                && &self.recent[len - 3] == a
-                && &self.recent[len - 5] == a
-                && &self.recent[len - 4] == b
-                && &self.recent[len - 6] == b
-            {
-                return DoomLoopState::Abort(
-                    "检测到模型陷入 A/B 交替死循环（连续 3 轮相同工具调用且输出无变化），已自动熔断。".to_string(),
-                );
-            }
-        }
-        if len >= 4 {
-            let a = &self.recent[len - 1];
-            let b = &self.recent[len - 2];
-            if a != b && &self.recent[len - 3] == a && &self.recent[len - 4] == b {
-                return DoomLoopState::Warn(
-                    "[系统警告：检测到你正在 A/B 交替重复相同的工具调用且返回结果毫无变化。请立即打破循环，换用其他方案或向用户汇报当前状态。]".to_string(),
-                );
-            }
-        }
-
-        DoomLoopState::Normal
-    }
-}
-
-/// 计算第 `attempt` 次（从 1 开始）重试的等待时长：优先采用服务端 `Retry-After`，否则指数退避。
-fn compute_retry_delay(err: &ModelError, attempt: usize, base_ms: u64) -> Duration {
-    if let Some(secs) = err.retry_after_secs() {
-        return Duration::from_secs(secs.clamp(1, MAX_RETRY_DELAY_SECS));
-    }
-    let shift = attempt.saturating_sub(1).min(6) as u32;
-    let ms = base_ms.saturating_mul(1u64 << shift);
-    let max_ms = MAX_RETRY_DELAY_SECS * 1000;
-    Duration::from_millis(ms.min(max_ms))
-}
-
-/// 将工具参数格式化为简洁可读的审批预览（含真实 Diff 行），避免在 UI 中展示原始转义 JSON。
-fn format_approval_summary(workspace_root: &Path, tool_name: &str, args: &serde_json::Value) -> String {
-    match tool_name {
-        "shell" => {
-            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("(空)");
-            format!("执行命令: {cmd}")
-        }
-        "write_file" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("?");
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let lines_cnt = content.lines().count();
-            let exists = workspace_root.join(path).exists();
-            let action = if exists { "覆盖文件" } else { "新建文件" };
-            let mut out = vec![format!("{action}: {path}（共 {lines_cnt} 行）")];
-            for l in content.lines().take(5) {
-                out.push(format!("+ {l}"));
-            }
-            out.join("\n")
-        }
-        "edit_file" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("?");
-            if let Some(start) = args.get("start_anchor").and_then(|v| v.as_str()) {
-                let end = args.get("end_anchor").and_then(|v| v.as_str()).unwrap_or(start);
-                let mut out = vec![format!("@@ {path}（锚点 {start}..{end}）@@")];
-                // 尝试读取原文件目标行范围生成真实 '-' 对比行
-                if let (Some(s_line), Some(e_line)) = (parse_anchor_line(start), parse_anchor_line(end))
-                    && let Ok(disk) = std::fs::read_to_string(workspace_root.join(path))
-                {
-                    let disk_lines: Vec<&str> = disk.lines().collect();
-                    let from = s_line.saturating_sub(1).min(disk_lines.len());
-                    let to = e_line.min(disk_lines.len());
-                    for l in disk_lines[from..to].iter().take(4) {
-                        out.push(format!("- {l}"));
-                    }
-                }
-                if let Some(new_c) = args.get("new_content").and_then(|v| v.as_str()) {
-                    for l in new_c.lines().take(4) {
-                        out.push(format!("+ {l}"));
-                    }
-                }
-                out.join("\n")
-            } else {
-                let mut out = vec![format!("@@ {path}（文本替换）@@")];
-                if let Some(old_s) = args.get("old_string").and_then(|v| v.as_str()) {
-                    for l in old_s.lines().take(4) {
-                        out.push(format!("- {l}"));
-                    }
-                }
-                if let Some(new_s) = args.get("new_string").and_then(|v| v.as_str()) {
-                    for l in new_s.lines().take(4) {
-                        out.push(format!("+ {l}"));
-                    }
-                }
-                out.join("\n")
-            }
-        }
-        "spawn_agent" => {
-            let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("(空)");
-            let wt = args
-                .get("use_worktree")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let mode = if wt { "Git Worktree 隔离" } else { "共享工作区" };
-            format!("派生子代理（{mode}）\n任务: {task}")
-        }
-        _ => serde_json::to_string_pretty(args).unwrap_or_default(),
-    }
-}
-
-fn parse_anchor_line(anchor: &str) -> Option<usize> {
-    anchor.split(':').next()?.trim().parse::<usize>().ok()
-}
-
-/// 工具输出超过此字符数时自动落盘到 `.gcode/outputs/`，上下文仅保留首尾摘要与文件路径。
-const TOOL_OUTPUT_OVERFLOW_CHARS: usize = 12_000;
-const TOOL_OUTPUT_PREVIEW_EDGE_CHARS: usize = 3_000;
-
-fn spool_large_tool_output(workspace_root: &Path, call_id: &str, content: String) -> String {
-    let char_count = content.chars().count();
-    if char_count <= TOOL_OUTPUT_OVERFLOW_CHARS {
-        return content;
-    }
-
-    let safe_id: String = call_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(48)
-        .collect();
-    let file_name = if safe_id.is_empty() {
-        format!("out_{}.log", chrono::Utc::now().timestamp_millis())
-    } else {
-        format!("{safe_id}.log")
-    };
-    let abs_path = gcode_protocol::workspace_state_dir(workspace_root)
-        .join("outputs")
-        .join(&file_name);
-    let display_path = abs_path
-        .strip_prefix(workspace_root)
-        .map(|p| p.display().to_string().replace('\\', "/"))
-        .unwrap_or_else(|_| abs_path.display().to_string());
-
-    let saved = abs_path
-        .parent()
-        .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
-        && std::fs::write(&abs_path, &content).is_ok();
-
-    let line_count = content.lines().count();
-    let head: String = content.chars().take(TOOL_OUTPUT_PREVIEW_EDGE_CHARS).collect();
-    let tail: String = content
-        .chars()
-        .rev()
-        .take(TOOL_OUTPUT_PREVIEW_EDGE_CHARS)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-
-    if saved {
-        format!(
-            "{head}\n\n... [输出过长已自动落盘：共 {char_count} 字符 / {line_count} 行，完整输出已保存至 `{display_path}`，可用 `read_file` 或 `grep` 按需查阅] ...\n\n{tail}"
-        )
-    } else {
-        format!(
-            "{head}\n\n... [输出过长已截断：共 {char_count} 字符 / {line_count} 行] ...\n\n{tail}"
-        )
-    }
-}
-
-/// 提取简洁的单行工具动作描述，用于 UI 实时状态指示器。
-fn summarize_tool_action(tool_name: &str, args: &serde_json::Value) -> String {
-    let raw = match tool_name {
-        "shell" => args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
-        "read_file" | "edit_file" | "write_file" | "list_dir" => {
-            args.get("path").and_then(|v| v.as_str()).unwrap_or(".")
-        }
-        "web_fetch" => args.get("url").and_then(|v| v.as_str()).unwrap_or(""),
-        "grep" | "glob" => args.get("pattern").and_then(|v| v.as_str()).unwrap_or(""),
-        "spawn_agent" => args.get("task").and_then(|v| v.as_str()).unwrap_or(""),
-        _ => "",
-    };
-    let one_line = raw.lines().next().unwrap_or(raw).trim();
-    let mut s: String = one_line.chars().take(64).collect();
-    if one_line.chars().count() > 64 {
-        s.push('…');
-    }
-    s
-}
-
-/// 生成字节级稳定的基础系统提示词，并按需附加运行环境说明与工作区 `GCODE.md` / `AGENTS.md` 规则。
+/// 生成基础系统提示词，附带运行环境与工作区规则。
 pub fn build_default_system_prompt(workspace_root: &Path) -> String {
     let env_guidance = if cfg!(windows) {
         "运行环境（固定）：\n\
@@ -2270,7 +2117,9 @@ pub fn build_default_system_prompt(workspace_root: &Path) -> String {
     );
 
     if let Some(user_mem) = load_user_memory() {
-        prompt.push_str(&format!("\n\n## 用户个人画像 (~/.gcode/USER.md)\n{user_mem}"));
+        prompt.push_str(&format!(
+            "\n\n## 用户个人画像 (~/.gcode/USER.md)\n{user_mem}"
+        ));
     }
 
     for rule_file in ["GCODE.md", "AGENTS.md"] {
@@ -2300,515 +2149,5 @@ pub fn build_default_system_prompt(workspace_root: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use async_trait::async_trait;
-    use gcode_models::{ModelError, ModelFamily, provider::ModelStream};
-    use gcode_protocol::ToolCall;
-    use gcode_tools::default_core_registry;
-    use serde_json::json;
-
-    use super::*;
-    use crate::governance::AutoApproveHandler;
-
-    struct MockProvider {
-        step: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl ModelProvider for MockProvider {
-        async fn stream_chat(&self, req: ModelRequest) -> Result<ModelStream, ModelError> {
-            let current = self.step.fetch_add(1, Ordering::SeqCst);
-            let items: Vec<Result<StreamChunk, ModelError>> = if current == 0 {
-                vec![
-                    Ok(StreamChunk::ReasoningDelta("先写入测试文件".to_string())),
-                    Ok(StreamChunk::ToolCallCompleted(ToolCall {
-                        id: "c1".to_string(),
-                        name: "write_file".to_string(),
-                        arguments: json!({"path": "demo.txt", "content": "ok\n"}),
-                    })),
-                    Ok(StreamChunk::Done(TokenUsage::default())),
-                ]
-            } else {
-                assert!(req.messages.iter().any(|m| m.role == Role::Tool && m.content.contains("demo.txt")));
-                vec![
-                    Ok(StreamChunk::TextDelta("已完成写入".to_string())),
-                    Ok(StreamChunk::Done(TokenUsage::default())),
-                ]
-            };
-            Ok(Box::pin(futures::stream::iter(items)))
-        }
-    }
-
-    #[tokio::test]
-    async fn runtime_executes_tool_and_completes_turn() {
-        let dir = std::env::temp_dir().join(format!("gcode_core_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let store = EventStore::open_or_create(dir.join("session.jsonl")).unwrap();
-        let mut runtime = AgentRuntime::new(
-            &dir,
-            Arc::new(MockProvider { step: AtomicUsize::new(0) }),
-            ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-reasoner"),
-            default_core_registry(),
-            store,
-            Arc::new(AutoApproveHandler),
-            "你是 gcode 编程助手。",
-        );
-
-        let (tx, _rx) = mpsc::unbounded_channel();
-        runtime
-            .run_turn(1, "创建 demo.txt".to_string(), CancellationToken::new(), &tx)
-            .await
-            .unwrap();
-
-        let disk = std::fs::read_to_string(dir.join("demo.txt")).unwrap();
-        assert_eq!(disk, "ok\n");
-        assert!(runtime.store.events().iter().any(|e| matches!(e.kind, EventKind::ToolResult { is_error: false, .. })));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    struct FlakyRateLimitedProvider {
-        attempts: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl ModelProvider for FlakyRateLimitedProvider {
-        async fn stream_chat(&self, _req: ModelRequest) -> Result<ModelStream, ModelError> {
-            let n = self.attempts.fetch_add(1, Ordering::SeqCst);
-            if n < 2 {
-                return Err(ModelError::RateLimited {
-                    retry_after_secs: None,
-                    detail: ": too many requests".to_string(),
-                });
-            }
-            Ok(Box::pin(futures::stream::iter(vec![
-                Ok(StreamChunk::TextDelta("重试后成功完成".to_string())),
-                Ok(StreamChunk::Done(TokenUsage::default())),
-            ])))
-        }
-    }
-
-    #[tokio::test]
-    async fn runtime_retries_on_rate_limit_and_succeeds() {
-        let dir = std::env::temp_dir().join(format!("gcode_retry_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let store = EventStore::open_or_create(dir.join("session.jsonl")).unwrap();
-        let mut runtime = AgentRuntime::new(
-            &dir,
-            Arc::new(FlakyRateLimitedProvider {
-                attempts: AtomicUsize::new(0),
-            }),
-            ModelProfile::for_model(ModelFamily::Glm, "glm-5.2-local"),
-            default_core_registry(),
-            store,
-            Arc::new(AutoApproveHandler),
-            "你是 gcode 编程助手。",
-        );
-        // 单元测试中缩短退避基数以秒级完成
-        runtime.retry_base_ms = 10;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        runtime
-            .run_turn(1, "继续".to_string(), CancellationToken::new(), &tx)
-            .await
-            .unwrap();
-
-        let mut status_count = 0usize;
-        while let Ok(notif) = rx.try_recv() {
-            if matches!(notif, ServerNotification::StatusMessage { .. }) {
-                status_count += 1;
-            }
-        }
-        assert_eq!(status_count, 2);
-        assert!(runtime.store.events().iter().any(|e| matches!(
-            &e.kind,
-            EventKind::AssistantMessage { content, .. } if content == "重试后成功完成"
-        )));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    struct CompactionMockProvider;
-
-    #[async_trait]
-    impl ModelProvider for CompactionMockProvider {
-        async fn stream_chat(&self, _req: ModelRequest) -> Result<ModelStream, ModelError> {
-            Ok(Box::pin(futures::stream::iter(vec![
-                Ok(StreamChunk::TextDelta(
-                    "## 长期记忆\n- 本项目使用 Rust 2024\n\n## 对话摘要\n已初始化工作区并完成基础测试。"
-                        .to_string(),
-                )),
-                Ok(StreamChunk::Done(TokenUsage::default())),
-            ])))
-        }
-    }
-
-    #[tokio::test]
-    async fn runtime_compact_flushes_memory_and_shrinks_projection() {
-        let dir = std::env::temp_dir().join(format!("gcode_compact_rt_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let mut store = EventStore::open_or_create(dir.join("session.jsonl")).unwrap();
-        for t in 1..=3 {
-            store
-                .append(
-                    t,
-                    None,
-                    EventKind::TurnStarted {
-                        user_input: format!("第 {t} 轮任务：{}", "详细上下文".repeat(40)),
-                        git_tree_hash: None,
-                        images: Vec::new(),
-                    },
-                )
-                .unwrap();
-            store
-                .append(
-                    t,
-                    Some(1),
-                    EventKind::AssistantMessage {
-                        content: format!("第 {t} 轮回复：{}", "执行详情".repeat(40)),
-                        reasoning_content: None,
-                        tool_calls: Vec::new(),
-                        usage: TokenUsage::default(),
-                        model_id: None,
-                    },
-                )
-                .unwrap();
-        }
-
-        let mut runtime = AgentRuntime::new(
-            &dir,
-            Arc::new(CompactionMockProvider),
-            ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-chat"),
-            default_core_registry(),
-            store,
-            Arc::new(AutoApproveHandler),
-            "你是 gcode 编程助手。",
-        );
-
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let report = runtime
-            .compact(3, 1, CancellationToken::new(), &tx)
-            .await
-            .unwrap();
-
-        assert!(report.compacted);
-        assert!(report.memory_saved);
-        assert!(report.after_tokens < report.before_tokens);
-        let mem = std::fs::read_to_string(dir.join(".gcode").join("MEMORY.md")).unwrap();
-        assert!(mem.contains("本项目使用 Rust 2024"));
-
-        let projected = runtime.store.project_messages();
-        assert!(projected[0].content.contains("已初始化工作区并完成基础测试"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn runtime_undo_restores_disk_and_truncates_active_projection() {
-        let dir = std::env::temp_dir().join(format!("gcode_undo_rt_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let init = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["init"])
-            .output()
-            .unwrap();
-        assert!(init.status.success());
-        std::fs::write(dir.join("base.txt"), "original\n").unwrap();
-
-        let store = EventStore::open_or_create(dir.join(".gcode/sessions/s1.jsonl")).unwrap();
-        let mut runtime = AgentRuntime::new(
-            &dir,
-            Arc::new(MockProvider {
-                step: AtomicUsize::new(0),
-            }),
-            ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-chat"),
-            default_core_registry(),
-            store,
-            Arc::new(AutoApproveHandler),
-            "你是 gcode 编程助手。",
-        );
-
-        let (tx, _rx) = mpsc::unbounded_channel();
-        runtime
-            .run_turn(1, "创建 demo.txt".to_string(), CancellationToken::new(), &tx)
-            .await
-            .unwrap();
-        assert!(dir.join("demo.txt").exists());
-        assert!(!runtime.store.project_messages().is_empty());
-
-        let report = runtime.undo_last_turn(&tx).unwrap();
-        assert_eq!(report.target_turn_id, 1);
-        assert!(report.restored_git_tree.is_some());
-        assert!(!dir.join("demo.txt").exists());
-        assert_eq!(std::fs::read_to_string(dir.join("base.txt")).unwrap(), "original\n");
-        assert!(runtime.store.project_messages().is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn overflow_tool_output_spools_to_file_with_pointer() {
-        let dir = std::env::temp_dir().join(format!("gcode_spool_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let huge = format!("HEAD_MARKER\n{}\nTAIL_MARKER", "x".repeat(15_000));
-        let res = spool_large_tool_output(&dir, "call_42", huge.clone());
-        assert!(res.contains("HEAD_MARKER"));
-        assert!(res.contains("TAIL_MARKER"));
-        assert!(res.contains(".gcode/outputs/call_42.log"));
-
-        let on_disk = std::fs::read_to_string(dir.join(".gcode/outputs/call_42.log")).unwrap();
-        assert_eq!(on_disk, huge);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    struct EndlessToolProvider {
-        step: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl ModelProvider for EndlessToolProvider {
-        async fn stream_chat(&self, _req: ModelRequest) -> Result<ModelStream, ModelError> {
-            let n = self.step.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::pin(futures::stream::iter(vec![
-                Ok(StreamChunk::ToolCallCompleted(ToolCall {
-                    id: format!("loop_{n}"),
-                    name: "list_dir".to_string(),
-                    arguments: json!({"path": "."}),
-                })),
-                Ok(StreamChunk::Done(TokenUsage::default())),
-            ])))
-        }
-    }
-
-    #[tokio::test]
-    async fn runtime_aborts_on_doom_loop_and_preserves_tool_result_pairing() {
-        let dir = std::env::temp_dir().join(format!("gcode_doom_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("hello.txt"), "hi\n").unwrap();
-
-        let store = EventStore::open_or_create(dir.join(".gcode/sessions/s1.jsonl")).unwrap();
-        let mut runtime = AgentRuntime::new(
-            &dir,
-            Arc::new(EndlessToolProvider {
-                step: AtomicUsize::new(0),
-            }),
-            ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-chat"),
-            default_core_registry(),
-            store,
-            Arc::new(AutoApproveHandler),
-            "你是 gcode 编程助手。",
-        );
-
-        let (tx, _rx) = mpsc::unbounded_channel();
-        runtime
-            .run_turn(1, "列出目录".to_string(), CancellationToken::new(), &tx)
-            .await
-            .unwrap();
-
-        // 第 3、4 步注入警告，第 5 步直接熔断
-        let events = runtime.store.events();
-        assert!(events.iter().any(|e| matches!(
-            &e.kind,
-            EventKind::ToolResult { output, .. } if output.contains("系统警告：检测到你已连续")
-        )));
-        assert!(events.iter().any(|e| matches!(
-            &e.kind,
-            EventKind::Error { message } if message.contains("熔断")
-        )));
-        // 确认每一个 AssistantMessage.tool_calls 都有配对的 ToolResult（不留孤立 call_id）
-        let call_count: usize = events
-            .iter()
-            .map(|e| match &e.kind {
-                EventKind::AssistantMessage { tool_calls, .. } => tool_calls.len(),
-                _ => 0,
-            })
-            .sum();
-        let result_count = events
-            .iter()
-            .filter(|e| matches!(e.kind, EventKind::ToolResult { .. }))
-            .count();
-        assert_eq!(call_count, result_count);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    struct TruncateThenFinishProvider {
-        step: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl ModelProvider for TruncateThenFinishProvider {
-        async fn stream_chat(&self, _req: ModelRequest) -> Result<ModelStream, ModelError> {
-            let n = self.step.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                Ok(Box::pin(futures::stream::iter(vec![
-                    Ok(StreamChunk::TextDelta("第一段输出...".to_string())),
-                    Ok(StreamChunk::Truncated("length".to_string())),
-                    Ok(StreamChunk::Done(TokenUsage::default())),
-                ])))
-            } else {
-                Ok(Box::pin(futures::stream::iter(vec![
-                    Ok(StreamChunk::TextDelta("续写完成。".to_string())),
-                    Ok(StreamChunk::Done(TokenUsage::default())),
-                ])))
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn runtime_auto_continues_on_truncated_output() {
-        let dir = std::env::temp_dir().join(format!("gcode_trunc_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let store = EventStore::open_or_create(dir.join("session.jsonl")).unwrap();
-        let mut runtime = AgentRuntime::new(
-            &dir,
-            Arc::new(TruncateThenFinishProvider {
-                step: AtomicUsize::new(0),
-            }),
-            ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-chat"),
-            default_core_registry(),
-            store,
-            Arc::new(AutoApproveHandler),
-            "你是 gcode 编程助手。",
-        );
-
-        let (tx, _rx) = mpsc::unbounded_channel();
-        runtime
-            .run_turn(1, "写一段长总结".to_string(), CancellationToken::new(), &tx)
-            .await
-            .unwrap();
-
-        let msgs: Vec<String> = runtime
-            .store
-            .events()
-            .iter()
-            .filter_map(|e| match &e.kind {
-                EventKind::AssistantMessage { content, .. } => Some(content.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(msgs, vec!["第一段输出...", "续写完成。"]);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn default_system_prompt_includes_os_shell_guidance() {
-        let prompt = build_default_system_prompt(Path::new("."));
-        if cfg!(windows) {
-            assert!(prompt.contains("Windows PowerShell"));
-            assert!(prompt.contains("严禁使用 `&&`"));
-        } else {
-            assert!(prompt.contains("POSIX `sh`"));
-        }
-    }
-
-    #[test]
-    fn doom_loop_detector_allows_progressing_polls_and_catches_ab_oscillation() {
-        let mut det = DoomLoopDetector::default();
-        // 模拟 bg_task output 正常轮询：调用参数相同但每次结果哈希不同，连续 6 次不误杀
-        for i in 0..6 {
-            let state = det.record(format!("bg_task::{{\"action\":\"output\"}}==>{i:016x}"));
-            assert!(matches!(state, DoomLoopState::Normal));
-        }
-
-        // 模拟 A/B 交替死循环：第 4 步告警，第 6 步熔断
-        let mut ab = DoomLoopDetector::default();
-        assert!(matches!(ab.record("A==>1".into()), DoomLoopState::Normal));
-        assert!(matches!(ab.record("B==>2".into()), DoomLoopState::Normal));
-        assert!(matches!(ab.record("A==>1".into()), DoomLoopState::Normal));
-        assert!(matches!(ab.record("B==>2".into()), DoomLoopState::Warn(_)));
-        assert!(matches!(ab.record("A==>1".into()), DoomLoopState::Warn(_)));
-        assert!(matches!(ab.record("B==>2".into()), DoomLoopState::Abort(_)));
-    }
-
-    struct ReasoningOnlyTruncateProvider {
-        step: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl ModelProvider for ReasoningOnlyTruncateProvider {
-        async fn stream_chat(&self, _req: ModelRequest) -> Result<ModelStream, ModelError> {
-            let n = self.step.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                Ok(Box::pin(futures::stream::iter(vec![
-                    Ok(StreamChunk::ReasoningDelta("思考太长被截断...".to_string())),
-                    Ok(StreamChunk::Truncated("length".to_string())),
-                    Ok(StreamChunk::Done(TokenUsage::default())),
-                ])))
-            } else {
-                Ok(Box::pin(futures::stream::iter(vec![
-                    Ok(StreamChunk::TextDelta("精简后已完成。".to_string())),
-                    Ok(StreamChunk::Done(TokenUsage::default())),
-                ])))
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn truncation_logs_system_nudge_and_avoids_empty_assistant_content() {
-        let dir = std::env::temp_dir().join(format!("gcode_nudge_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".gcode")).unwrap();
-        // 同时验证从项目 .gcode/config.toml 读取 max_steps_per_turn
-        std::fs::write(dir.join(".gcode").join("config.toml"), "max_steps_per_turn = 77\n")
-            .unwrap();
-
-        let store = EventStore::open_or_create(dir.join("session.jsonl")).unwrap();
-        let mut runtime = AgentRuntime::new(
-            &dir,
-            Arc::new(ReasoningOnlyTruncateProvider {
-                step: AtomicUsize::new(0),
-            }),
-            ModelProfile::for_model(ModelFamily::DeepSeek, "deepseek-reasoner"),
-            default_core_registry(),
-            store,
-            Arc::new(AutoApproveHandler),
-            "你是 gcode 编程助手。",
-        );
-        assert_eq!(runtime.max_steps_per_turn, 77);
-
-        let (tx, _rx) = mpsc::unbounded_channel();
-        runtime
-            .run_turn(1, "分析架构".to_string(), CancellationToken::new(), &tx)
-            .await
-            .unwrap();
-
-        let events = runtime.store.events();
-        // 确认 SystemNudge 已持久化写入事件流
-        assert!(events
-            .iter()
-            .any(|e| matches!(e.kind, EventKind::SystemNudge { .. })));
-        // 确认没有空 content 的 AssistantMessage
-        for ev in events {
-            if let EventKind::AssistantMessage { content, .. } = &ev.kind {
-                assert!(!content.trim().is_empty(), "截断时不应落盘空正文");
-            }
-        }
-        // 确认事件投影中包含 SystemNudge（User 角色）且不增加 Turn 计数
-        assert_eq!(runtime.store.active_turns().len(), 1);
-        let projected = runtime.store.project_messages();
-        assert!(projected
-            .iter()
-            .any(|m| m.role == Role::User && m.content.contains("触及长度上限被截断")));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "loop_engine_tests.rs"]
+mod tests;

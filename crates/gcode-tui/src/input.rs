@@ -251,9 +251,15 @@ impl InputState {
     pub fn cursor_line_and_col(&self) -> (u16, u16) {
         let byte_idx = self.byte_index_of(self.cursor);
         let prefix = &self.buf[..byte_idx];
-        let row = prefix.bytes().filter(|&b| b == b'\n').count().min(u16::MAX as usize) as u16;
+        let row = prefix
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            .min(u16::MAX as usize) as u16;
         let current_line_prefix = prefix.rsplit('\n').next().unwrap_or(prefix);
-        let col = Line::raw(current_line_prefix).width().min(u16::MAX as usize) as u16;
+        let col = Line::raw(current_line_prefix)
+            .width()
+            .min(u16::MAX as usize) as u16;
         (row, col)
     }
 }

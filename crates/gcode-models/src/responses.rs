@@ -265,7 +265,8 @@ impl ResponsesSseStream {
                 if let Some(delta) = v.get("delta").and_then(|d| d.as_str())
                     && !delta.is_empty()
                 {
-                    self.pending.push(Ok(StreamChunk::TextDelta(delta.to_string())));
+                    self.pending
+                        .push(Ok(StreamChunk::TextDelta(delta.to_string())));
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
@@ -341,11 +342,12 @@ impl ResponsesSseStream {
                         .unwrap_or_else(|| "{}".to_string());
                     let arguments = crate::json_repair::parse_tool_arguments(&raw_args);
                     if !name.is_empty() {
-                        self.pending.push(Ok(StreamChunk::ToolCallCompleted(ToolCall {
-                            id: call_id,
-                            name,
-                            arguments,
-                        })));
+                        self.pending
+                            .push(Ok(StreamChunk::ToolCallCompleted(ToolCall {
+                                id: call_id,
+                                name,
+                                arguments,
+                            })));
                     }
                 }
             }
@@ -386,7 +388,8 @@ impl ResponsesSseStream {
                     .or_else(|| v.pointer("/response/error/message"))
                     .and_then(|m| m.as_str())
                     .unwrap_or("Responses API error");
-                self.pending.push(Err(ModelError::Protocol(msg.to_string())));
+                self.pending
+                    .push(Err(ModelError::Protocol(msg.to_string())));
             }
             _ => {}
         }

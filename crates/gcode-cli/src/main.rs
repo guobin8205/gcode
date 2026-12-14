@@ -5,7 +5,7 @@ use anyhow::Result;
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
 use gcode_core::{
-    AgentRuntime, ApprovalHandler, AutoApproveHandler, AutoQuestionHandler, ChannelApprovalHandler,
+    AgentRuntime, ApprovalHandler, ApprovalOutcome, AutoQuestionHandler, ChannelApprovalHandler,
     ChannelQuestionHandler, EventStore, PermissionMode, QuestionHandler,
     build_default_system_prompt,
 };
@@ -21,7 +21,9 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ProtocolArg {
     Openai,
+    Responses,
     Anthropic,
+    Gemini,
 }
 
 #[derive(Debug, Parser)]
@@ -51,6 +53,14 @@ struct Cli {
     #[arg(short, long, default_value = ".")]
     workspace: PathBuf,
 
+    /// 明确信任此工作区的项目级 Hooks、MCP 和验证命令
+    #[arg(long, conflicts_with = "revoke_project_trust")]
+    trust_project: bool,
+
+    /// 撤销此工作区的项目级执行信任
+    #[arg(long)]
+    revoke_project_trust: bool,
+
     /// 自动放行所有工具调用（跳过交互式确认弹窗）
     #[arg(long)]
     yolo: bool,
@@ -68,15 +78,46 @@ struct Cli {
     prompt: Option<String>,
 }
 
+struct DenyHeadlessApproval;
+
+#[async_trait::async_trait]
+impl ApprovalHandler for DenyHeadlessApproval {
+    async fn request_approval(
+        &self,
+        _call_id: &str,
+        tool_name: &str,
+        _summary: &str,
+    ) -> ApprovalOutcome {
+        eprintln!("无头模式拒绝需要交互审批的工具 {tool_name}");
+        ApprovalOutcome::Deny
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let _diagnostics = gcode_core::init_diagnostics();
     let workspace = clean_canonical_path(&cli.workspace);
+    if cli.trust_project || cli.revoke_project_trust {
+        gcode_core::set_project_trusted(&workspace, cli.trust_project)?;
+        if cli.prompt.is_none() {
+            println!(
+                "{} {}",
+                if cli.trust_project {
+                    "已信任"
+                } else {
+                    "已撤销信任"
+                },
+                workspace.display()
+            );
+            return Ok(());
+        }
+    }
     let gcode_cfg = load_gcode_config(&workspace);
 
     let effective_profile = cli.profile.clone().or_else(|| {
         if cli.base_url.is_none() && cli.api_key.is_none() {
-            gcode_cfg.default_profile.clone()
+            gcode_models::load_provider_settings(&workspace).default_profile
         } else {
             None
         }
@@ -96,7 +137,9 @@ async fn main() -> Result<()> {
             .unwrap_or_default();
         let protocol = match cli.protocol {
             ProtocolArg::Openai => ApiProtocol::OpenAiCompatible,
+            ProtocolArg::Responses => ApiProtocol::OpenAiResponses,
             ProtocolArg::Anthropic => ApiProtocol::Anthropic,
+            ProtocolArg::Gemini => ApiProtocol::Gemini,
         };
         let family = infer_model_family(&cli.model, &base_url);
         ProviderConfig {
@@ -110,6 +153,14 @@ async fn main() -> Result<()> {
 
     let sessions_dir = gcode_protocol::workspace_sessions_dir(&workspace);
     let (store, resumed) = if let Some(target_id) = &cli.resume {
+        anyhow::ensure!(
+            !target_id.is_empty()
+                && target_id.len() <= 64
+                && target_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "无效的会话 ID"
+        );
         let path = sessions_dir.join(format!("{target_id}.jsonl"));
         if !path.exists() {
             anyhow::bail!("未找到会话文件: {}", path.display());
@@ -149,13 +200,15 @@ async fn main() -> Result<()> {
     let system_prompt = build_default_system_prompt(&workspace);
     let (notif_tx, mut notif_rx) = mpsc::unbounded_channel();
 
-    let (approval, broker): (Arc<dyn ApprovalHandler>, Option<Arc<ChannelApprovalHandler>>) =
-        if cli.prompt.is_some() {
-            (Arc::new(AutoApproveHandler), None)
-        } else {
-            let b = ChannelApprovalHandler::new(notif_tx.clone());
-            (b.clone(), Some(b))
-        };
+    let (approval, broker): (
+        Arc<dyn ApprovalHandler>,
+        Option<Arc<ChannelApprovalHandler>>,
+    ) = if cli.prompt.is_some() {
+        (Arc::new(DenyHeadlessApproval), None)
+    } else {
+        let b = ChannelApprovalHandler::new(notif_tx.clone());
+        (b.clone(), Some(b))
+    };
 
     let (question_handler, question_broker): (
         Arc<dyn QuestionHandler>,
@@ -178,8 +231,9 @@ async fn main() -> Result<()> {
     );
     if cli.yolo {
         runtime.policy.set_mode(PermissionMode::Yolo);
-    } else if let Some(mode_str) = &gcode_cfg.default_mode
+    } else if let Some(mode_str) = &gcode_models::load_global_gcode_config().default_mode
         && let Some(mode) = PermissionMode::parse(mode_str)
+        && mode != PermissionMode::Yolo
     {
         runtime.policy.set_mode(mode);
     }

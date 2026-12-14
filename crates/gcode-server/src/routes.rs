@@ -1,0 +1,65 @@
+use super::*;
+use crate::media::{get_file_preview, get_media, post_attachment};
+
+pub(super) fn router(state: Arc<ServerState>, access_token: String) -> Router {
+    Router::new()
+        .route(
+            "/api/health",
+            get(|| async { Json(serde_json::json!({ "ok": true })) }),
+        )
+        .route("/api/state", get(get_state))
+        .route("/api/quota", get(get_quota))
+        .route("/api/prompt", post(post_prompt))
+        .route("/api/abort", post(post_abort))
+        .route("/api/approval", post(post_approval))
+        .route("/api/question", post(post_question))
+        .route("/api/settings/model", post(post_model))
+        .route("/api/settings/mode", post(post_mode))
+        .route("/api/settings/reasoning", post(post_reasoning))
+        .route("/api/settings/profiles", post(post_upsert_profile))
+        .route("/api/settings/profiles/delete", post(post_delete_profile))
+        .route("/api/extensions/toggle", post(post_toggle_extension))
+        .route("/api/workspace", post(post_workspace))
+        .route("/api/workspace/trust", post(post_workspace_trust))
+        .route("/api/workspace/no_project", post(post_no_project))
+        .route("/api/projects/create", post(post_create_project))
+        .route("/api/projects/remove", post(post_remove_project))
+        .route("/api/sessions/new", post(post_new_session))
+        .route("/api/sessions/switch", post(post_switch_session))
+        .route("/api/sessions/open", post(post_open_session))
+        .route("/api/sessions/rename", post(post_rename_session))
+        .route("/api/sessions/pin", post(post_pin_session))
+        .route("/api/sessions/duplicate", post(post_duplicate_session))
+        .route("/api/sessions/delete", post(post_delete_session))
+        .route("/api/sessions/export", post(post_export_session))
+        .route(
+            "/api/automations",
+            get(get_automations).post(post_upsert_automation),
+        )
+        .route("/api/automations/toggle", post(post_toggle_automation))
+        .route("/api/automations/delete", post(post_delete_automation))
+        .route("/api/automations/run", post(post_run_automation))
+        .route("/api/reveal", post(post_reveal_path))
+        .route("/api/open_url", post(post_open_url))
+        .route("/api/web_preview", get(get_web_preview))
+        .route("/api/media", get(get_media))
+        .route("/api/file", get(get_file_preview))
+        .route(
+            "/api/attachments",
+            post(post_attachment).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/api/turns/undo", post(post_undo))
+        .route("/api/turns/fork", post(post_fork))
+        .route("/api/compact", post(post_compact))
+        .route("/api/handoff", post(post_handoff))
+        .route("/api/memory/inbox", get(get_memory_inbox))
+        .route("/api/memory/inbox/action", post(post_memory_inbox_action))
+        .route("/api/git/changes", get(get_git_changes))
+        .route("/ws", get(ws_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            access_token,
+            access::require_access,
+        ))
+        .layer(access::cors())
+        .with_state(state)
+}

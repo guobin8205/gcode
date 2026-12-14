@@ -19,7 +19,7 @@ pub enum PermissionDecision {
 pub enum ApprovalOutcome {
     /// 仅允许本次调用
     AllowOnce,
-    /// 本工作区永久记住并自动放行该工具
+    /// 记住适用的工具审批，按工具与权限模式决定是否持久化。
     AllowSession,
     /// 拒绝本次调用
     Deny,
@@ -82,7 +82,7 @@ pub struct PermissionPolicy {
     mode: Mutex<PermissionMode>,
     /// 仅当前会话有效的放行键（如 `shell:cargo test`、`spawn_agent` 等）。
     session_allowed: Mutex<HashSet<String>>,
-    /// 持久化到 `.gcode/permissions.json` 的安全工具白名单（永不持久化裸 `shell`）。
+    /// 持久化到用户目录的工具白名单。
     persisted_allowed: Mutex<HashSet<String>>,
     persist_path: Option<PathBuf>,
 }
@@ -140,11 +140,28 @@ pub fn shell_permission_scope(command: &str) -> String {
         let allowed_sub = match base {
             "cargo" => matches!(
                 sub.as_str(),
-                "check" | "test" | "build" | "clippy" | "fmt" | "doc" | "bench" | "tree" | "metadata" | "version"
+                "check"
+                    | "test"
+                    | "build"
+                    | "clippy"
+                    | "fmt"
+                    | "doc"
+                    | "bench"
+                    | "tree"
+                    | "metadata"
+                    | "version"
             ),
             "git" => matches!(
                 sub.as_str(),
-                "status" | "diff" | "log" | "show" | "blame" | "rev-parse" | "ls-files" | "describe" | "shortlog"
+                "status"
+                    | "diff"
+                    | "log"
+                    | "show"
+                    | "blame"
+                    | "rev-parse"
+                    | "ls-files"
+                    | "describe"
+                    | "shortlog"
             ),
             "npm" | "pnpm" | "yarn" => {
                 if sub == "run" {
@@ -157,7 +174,15 @@ pub fn shell_permission_scope(command: &str) -> String {
                 }
                 matches!(
                     sub.as_str(),
-                    "test" | "build" | "lint" | "typecheck" | "check" | "list" | "ls" | "outdated" | "info"
+                    "test"
+                        | "build"
+                        | "lint"
+                        | "typecheck"
+                        | "check"
+                        | "list"
+                        | "ls"
+                        | "outdated"
+                        | "info"
                 )
             }
             "go" => matches!(
@@ -203,34 +228,43 @@ pub fn shell_permission_scope(command: &str) -> String {
 }
 
 impl PermissionPolicy {
-    /// 从 `<workspace>/.gcode/permissions.json` 加载已保存的放行白名单。
+    /// 从用户级目录加载工具审批。
     pub fn load_for_workspace(workspace_root: &Path) -> Self {
-        let persist_path = gcode_protocol::workspace_state_dir(workspace_root).join("permissions.json");
-        let mut persisted = HashSet::new();
-        if let Ok(raw) = fs::read_to_string(&persist_path)
-            && let Ok(parsed) = serde_json::from_str::<PersistedPermissions>(&raw)
-        {
-            for t in parsed.allowed_tools {
-                // 安全加固：忽略历史配置中可能残留的裸 "shell" / "spawn_agent" 全局放行条目
-                if t == "shell" || t == "spawn_agent" {
-                    continue;
-                }
-                persisted.insert(t);
+        let persist_path = gcode_protocol::gcode_home_dir().and_then(|home| {
+            fs::create_dir_all(&home).ok()?;
+            let home = home.canonicalize().ok()?;
+            let workspace = workspace_root.canonicalize().ok()?;
+            if home.starts_with(&workspace) {
+                return None;
             }
-        }
+            Some(home.join(format!(
+                "approvals-{}.json",
+                gcode_protocol::workspace_project_key(&workspace)
+            )))
+        });
+        Self::from_persist_path(persist_path)
+    }
+
+    fn from_persist_path(persist_path: Option<PathBuf>) -> Self {
+        let persisted = persist_path
+            .as_deref()
+            .map(read_permissions)
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "无法加载已保存的工具审批");
+                None
+            })
+            .unwrap_or_default();
         Self {
             mode: Mutex::new(PermissionMode::Auto),
             session_allowed: Mutex::new(HashSet::new()),
             persisted_allowed: Mutex::new(persisted),
-            persist_path: Some(persist_path),
+            persist_path,
         }
     }
 
     pub fn mode(&self) -> PermissionMode {
-        self.mode
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(PermissionMode::Auto)
+        self.mode.lock().map(|g| *g).unwrap_or(PermissionMode::Auto)
     }
 
     pub fn set_mode(&self, mode: PermissionMode) {
@@ -241,38 +275,50 @@ impl PermissionPolicy {
 
     /// 评估无参工具调用（兼容旧接口；对 `shell` 请优先使用 [`Self::evaluate_call`]）。
     pub fn evaluate(&self, tool_name: &str) -> PermissionDecision {
-        self.evaluate_with_key(tool_name, tool_name)
+        self.evaluate_with_key(tool_name, tool_name, None)
     }
 
     /// 结合工具参数评估权限（对 `shell` 自动按命令前缀作用域匹配，避免一次放行导致全部命令免审）。
-    pub fn evaluate_call(
-        &self,
-        tool_name: &str,
-        args: &serde_json::Value,
-    ) -> PermissionDecision {
+    pub fn evaluate_call(&self, tool_name: &str, args: &serde_json::Value) -> PermissionDecision {
         let key = permission_scope_key(tool_name, args);
-        self.evaluate_with_key(tool_name, &key)
+        self.evaluate_with_key(
+            tool_name,
+            &key,
+            args.get("action").and_then(serde_json::Value::as_str),
+        )
     }
 
-    fn evaluate_with_key(&self, tool_name: &str, scope_key: &str) -> PermissionDecision {
+    fn evaluate_with_key(
+        &self,
+        tool_name: &str,
+        scope_key: &str,
+        action: Option<&str>,
+    ) -> PermissionDecision {
         let mode = self.mode();
         if mode == PermissionMode::Yolo {
             return PermissionDecision::Allow;
         }
-        let is_readonly = matches!(
-            tool_name,
-            "read_file"
-                | "view_image"
-                | "view_video"
-                | "grep"
-                | "glob"
-                | "list_dir"
-                | "session_search"
-                | "web_fetch"
-                | "web_search"
-                | "todo"
-                | "ask_user"
-        );
+        if mode == PermissionMode::Auto
+            && (tool_name == "automation"
+                || (tool_name == "bg_task" && !matches!(action, Some("list" | "output"))))
+        {
+            return PermissionDecision::Ask;
+        }
+        let is_readonly = (tool_name == "bg_task" && matches!(action, Some("list" | "output")))
+            || matches!(
+                tool_name,
+                "read_file"
+                    | "view_image"
+                    | "view_video"
+                    | "grep"
+                    | "glob"
+                    | "list_dir"
+                    | "session_search"
+                    | "web_fetch"
+                    | "web_search"
+                    | "todo"
+                    | "ask_user"
+            );
         if mode == PermissionMode::Plan {
             return if is_readonly {
                 PermissionDecision::Allow
@@ -292,12 +338,7 @@ impl PermissionPolicy {
         }
         match mode {
             PermissionMode::Auto => {
-                if is_readonly
-                    || matches!(
-                        tool_name,
-                        "edit_file" | "write_file" | "bg_task" | "automation"
-                    )
-                {
+                if is_readonly || matches!(tool_name, "edit_file" | "write_file") {
                     PermissionDecision::Allow
                 } else {
                     PermissionDecision::Ask
@@ -314,59 +355,98 @@ impl PermissionPolicy {
         }
     }
 
-    /// 将指定工具（或作用域键）加入本会话放行白名单。
-    /// 安全约定：`shell` 与 `spawn_agent` 仅在当前会话内存中生效，绝不持久化写入 `.gcode/permissions.json`。
+    /// 记住工具审批。持久化失败时，当前会话仍保留本次授权。
     pub fn allow_for_session(&self, tool_name: &str) {
-        if let Ok(mut allowed) = self.session_allowed.lock() {
-            allowed.insert(tool_name.to_string());
-        }
-
-        // 仅对非 shell / 非子代理的普通工具持久化到工作区白名单
-        if tool_name == "shell"
-            || tool_name.starts_with("shell:")
-            || tool_name == "spawn_agent"
-        {
-            return;
-        }
-
-        let snapshot = if let Ok(mut persisted) = self.persisted_allowed.lock() {
-            persisted.insert(tool_name.to_string());
-            let mut list: Vec<String> = persisted.iter().cloned().collect();
-            list.sort();
-            Some(list)
-        } else {
-            None
-        };
-
-        if let (Some(path), Some(allowed_tools)) = (&self.persist_path, snapshot) {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(json) =
-                serde_json::to_string_pretty(&PersistedPermissions { allowed_tools })
-            {
-                let _ = fs::write(path, json);
-            }
+        if let Err(error) = self.try_allow_for_session(tool_name) {
+            tracing::warn!(%error, "无法保存工具审批");
         }
     }
 
-    /// 按工具与参数计算作用域键并加入本会话放行白名单（`shell` 按命令前缀限定，不全局放行）。
+    fn try_allow_for_session(&self, key: &str) -> anyhow::Result<()> {
+        self.session_allowed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("会话审批锁不可用"))?
+            .insert(key.to_owned());
+        if !persistent_key(key) {
+            return Ok(());
+        }
+        let path = self
+            .persist_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("用户级审批目录不可用"))?;
+        let mut persisted = self
+            .persisted_allowed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("持久化审批锁不可用"))?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut updated = read_permissions(path)?;
+        updated.insert(key.to_owned());
+        let mut allowed_tools: Vec<_> = updated.iter().cloned().collect();
+        allowed_tools.sort();
+        crate::state_file::atomic_write(
+            path,
+            &serde_json::to_vec_pretty(&PersistedPermissions { allowed_tools })?,
+        )?;
+        *persisted = updated;
+        Ok(())
+    }
+
+    /// 按工具与参数计算审批作用域。
     pub fn allow_call_for_session(&self, tool_name: &str, args: &serde_json::Value) {
-        let key = permission_scope_key(tool_name, args);
-        self.allow_for_session(&key);
+        self.allow_for_session(&permission_scope_key(tool_name, args));
+    }
+
+    pub(crate) fn try_allow_call_for_session(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        self.try_allow_for_session(&permission_scope_key(tool_name, args))
+    }
+}
+
+fn persistent_key(key: &str) -> bool {
+    !matches!(key, "shell" | "spawn_agent" | "automation" | "bg_task")
+        && !key.starts_with("shell:")
+        && !key.starts_with("bg_task:")
+        && !key.starts_with("mcp__")
+}
+
+fn read_permissions(path: &Path) -> anyhow::Result<HashSet<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<PersistedPermissions>(&bytes)?
+            .allowed_tools
+            .into_iter()
+            .filter(|key| persistent_key(key))
+            .collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(error) => Err(error.into()),
     }
 }
 
 fn permission_scope_key(tool_name: &str, args: &serde_json::Value) -> String {
-    if tool_name == "shell" {
-        let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-        shell_permission_scope(cmd)
-    } else {
-        tool_name.to_string()
+    match tool_name {
+        "shell" => shell_permission_scope(
+            args.get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+        ),
+        "bg_task" => format!(
+            "bg_task:{}",
+            args.get("action")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        ),
+        _ => tool_name.to_owned(),
     }
 }
 
-/// 无头审批回调接口，由 TUI、Web UI 或自动化策略实现。
 #[async_trait]
 pub trait ApprovalHandler: Send + Sync {
     async fn request_approval(
@@ -518,6 +598,62 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn auto_asks_for_mutating_background_calls_even_after_allow_session() {
+        let policy = PermissionPolicy::from_persist_path(None);
+        let kill = json!({"action": "kill", "task_id": "test"});
+        let list = json!({"action": "list"});
+        policy.allow_call_for_session("bg_task", &kill);
+        policy.allow_for_session("automation");
+        assert_eq!(
+            policy.evaluate_call("bg_task", &kill),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            policy.evaluate_call("bg_task", &list),
+            PermissionDecision::Allow
+        );
+        assert_eq!(policy.evaluate("automation"), PermissionDecision::Ask);
+        policy.set_mode(PermissionMode::Plan);
+        assert_eq!(
+            policy.evaluate_call("bg_task", &kill),
+            PermissionDecision::Deny
+        );
+        assert_eq!(policy.evaluate("automation"), PermissionDecision::Deny);
+    }
+
+    #[test]
+    fn persisted_approvals_merge_across_policy_instances_and_filter_session_keys() {
+        let dir = crate::state_file::test_dir();
+        let path = dir.join("approvals.json");
+        fs::write(
+            &path,
+            br#"{"allowed_tools":["shell:git status","mcp__test__read","automation"]}"#,
+        )
+        .unwrap();
+        let first = PermissionPolicy::from_persist_path(Some(path.clone()));
+        let second = PermissionPolicy::from_persist_path(Some(path.clone()));
+        first.try_allow_for_session("example_first").unwrap();
+        second.try_allow_for_session("example_second").unwrap();
+        assert_eq!(
+            read_permissions(&path).unwrap(),
+            HashSet::from(["example_first".to_owned(), "example_second".to_owned(),])
+        );
+        let reopened = PermissionPolicy::from_persist_path(Some(path));
+        assert_eq!(
+            reopened.evaluate("example_first"),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            reopened.evaluate("example_second"),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            reopened.evaluate("mcp__test__read"),
+            PermissionDecision::Ask
+        );
+    }
+
+    #[test]
     fn session_allowlist_scopes_shell_commands_and_never_persists_shell() {
         let dir = std::env::temp_dir().join(format!("gcode_perm_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -570,9 +706,15 @@ mod tests {
     #[test]
     fn shell_permission_scope_restricts_dangerous_and_compound_commands() {
         // 白名单内的安全构建/只读子命令按前缀放行
-        assert_eq!(shell_permission_scope("cargo test --all"), "shell:cargo test");
+        assert_eq!(
+            shell_permission_scope("cargo test --all"),
+            "shell:cargo test"
+        );
         assert_eq!(shell_permission_scope("git status -s"), "shell:git status");
-        assert_eq!(shell_permission_scope("npm run build"), "shell:npm run build");
+        assert_eq!(
+            shell_permission_scope("npm run build"),
+            "shell:npm run build"
+        );
         assert_eq!(shell_permission_scope("pytest tests/"), "shell:pytest");
 
         // 危险子命令、通用解释器、网络命令、PowerShell 运算符/Cmdlet 一律精确匹配

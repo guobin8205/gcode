@@ -70,7 +70,11 @@ impl Tool for AskUserTool {
         }
 
         let options: Vec<String> = parsed.options.into_iter().take(6).collect();
-        match self.handler.ask(&ctx.call_id, &parsed.question, options).await {
+        match self
+            .handler
+            .ask(&ctx.call_id, &parsed.question, options)
+            .await
+        {
             Some(choice) => ToolOutput {
                 content: format!("用户选择了：{choice}"),
                 is_error: false,

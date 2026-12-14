@@ -89,12 +89,17 @@ impl Tool for ListDirTool {
         let mut rows: Vec<(String, bool, u64)> = Vec::new();
         let mut truncated = false;
 
+        let walk_root = target.clone();
         let walker = WalkBuilder::new(&target)
             .max_depth(Some(depth))
             .hidden(false)
-            .filter_entry(|e| {
+            .follow_links(false)
+            .filter_entry(move |e| {
                 let name = e.file_name().to_string_lossy();
-                !matches!(name.as_ref(), ".git" | "node_modules" | "target" | "__pycache__")
+                !matches!(
+                    name.as_ref(),
+                    ".git" | "node_modules" | "target" | "__pycache__"
+                ) && gcode_protocol::paths::resolve_path_under_root(&walk_root, e.path()).is_ok()
             })
             .build();
 
@@ -112,12 +117,11 @@ impl Tool for ListDirTool {
                 .unwrap_or(p)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let is_dir = p.is_dir();
-            let size = if is_dir {
-                0
-            } else {
-                fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+            let Ok(meta) = fs::symlink_metadata(p) else {
+                continue;
             };
+            let is_dir = meta.is_dir();
+            let size = if is_dir { 0 } else { meta.len() };
             rows.push((rel, is_dir, size));
         }
 

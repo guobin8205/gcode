@@ -109,6 +109,7 @@ pub struct ModelRequest {
 
 #[derive(Debug, Clone)]
 pub enum StreamChunk {
+    AnthropicBlocks(Vec<serde_json::Value>),
     TextDelta(String),
     ReasoningDelta(String),
     ToolCallCompleted(ToolCall),

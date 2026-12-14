@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use gcode_protocol::{ImageAttachment, Role, TokenUsage, ToolCall, read_image_base64};
+use gcode_protocol::{ImageAttachment, Message, Role, TokenUsage, ToolCall, read_image_base64};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -42,6 +42,26 @@ impl AnthropicProvider {
     }
 
     pub fn build_payload(&self, request: &ModelRequest) -> Value {
+        let native_anthropic = self.config.family == crate::adapter::ModelFamily::Anthropic;
+        let current_turn = request
+            .messages
+            .iter()
+            .rposition(|msg| msg.role == Role::User)
+            .map_or(0, |index| index + 1);
+        let continuation = request
+            .messages
+            .last()
+            .filter(|msg| msg.role == Role::Tool)
+            .and_then(|_| {
+                request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|msg| msg.role == Role::Assistant)
+            });
+        let signed_continuation = native_anthropic && continuation.is_some_and(replayable_blocks);
+        let legacy_continuation =
+            native_anthropic && continuation.is_some() && !signed_continuation;
         let mut system_parts = Vec::new();
         let mut anthropic_messages: Vec<Value> = Vec::new();
         let mut pending_tool_results: Vec<Value> = Vec::new();
@@ -55,7 +75,7 @@ impl AnthropicProvider {
             }
         };
 
-        for msg in &request.messages {
+        for (index, msg) in request.messages.iter().enumerate() {
             if msg.role == Role::Tool {
                 let content = if msg.images.is_empty() {
                     Value::String(msg.content.clone())
@@ -90,8 +110,16 @@ impl AnthropicProvider {
                     }));
                 }
                 Role::Assistant => {
+                    if signed_continuation && index >= current_turn && replayable_blocks(msg) {
+                        anthropic_messages.push(json!({
+                            "role": "assistant",
+                            "content": msg.anthropic_blocks,
+                        }));
+                        continue;
+                    }
                     let mut blocks = Vec::new();
-                    if let Some(thinking) = &msg.reasoning_content
+                    if !native_anthropic
+                        && let Some(thinking) = &msg.reasoning_content
                         && !thinking.is_empty()
                     {
                         blocks.push(json!({ "type": "thinking", "thinking": thinking }));
@@ -107,10 +135,12 @@ impl AnthropicProvider {
                             "input": tc.arguments,
                         }));
                     }
-                    anthropic_messages.push(json!({
-                        "role": "assistant",
-                        "content": blocks,
-                    }));
+                    if !blocks.is_empty() {
+                        anthropic_messages.push(json!({
+                            "role": "assistant",
+                            "content": blocks,
+                        }));
+                    }
                 }
                 Role::Tool => unreachable!(),
             }
@@ -124,14 +154,14 @@ impl AnthropicProvider {
             "messages": anthropic_messages,
         });
 
-        if let Some(effort) = request.reasoning_effort {
+        if !legacy_continuation {
+            use crate::provider::ReasoningEffort;
+            let effort = request.reasoning_effort.unwrap_or(ReasoningEffort::Auto);
             let budget = match effort {
-                crate::provider::ReasoningEffort::Auto | crate::provider::ReasoningEffort::Off => {
-                    None
-                }
-                crate::provider::ReasoningEffort::Low => Some(2048u64),
-                crate::provider::ReasoningEffort::Medium => Some(8192u64),
-                crate::provider::ReasoningEffort::High => Some(16384u64),
+                ReasoningEffort::Auto | ReasoningEffort::Off => signed_continuation.then_some(8192),
+                ReasoningEffort::Low => Some(2048u64),
+                ReasoningEffort::Medium => Some(8192u64),
+                ReasoningEffort::High => Some(16384u64),
             };
             if let Some(budget_tokens) = budget {
                 body["thinking"] = json!({
@@ -172,6 +202,20 @@ impl AnthropicProvider {
 
         body
     }
+}
+
+fn replayable_blocks(message: &Message) -> bool {
+    message.anthropic_blocks.iter().any(|block| {
+        matches!(
+            block["type"].as_str(),
+            Some("thinking" | "redacted_thinking")
+        )
+    }) && message
+        .anthropic_blocks
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str())
+        .eq(message.tool_calls.iter().map(|call| Some(call.id.as_str())))
 }
 
 fn build_anthropic_multimodal_content(text: &str, images: &[ImageAttachment]) -> Value {
@@ -217,18 +261,24 @@ struct ActiveToolBlock {
     id: String,
     name: String,
     input_json: String,
+    initial_input: Value,
 }
 
 #[derive(Default)]
 pub struct AnthropicStreamAccumulator {
     active_tools: BTreeMap<usize, ActiveToolBlock>,
+    native_blocks: Option<BTreeMap<usize, Value>>,
     usage: TokenUsage,
 }
 
 impl AnthropicStreamAccumulator {
-    pub fn feed_event(&mut self, event_name: Option<&str>, data: &str) -> Result<Vec<StreamChunk>, ModelError> {
-        let val: Value =
-            serde_json::from_str(data).map_err(|e| ModelError::Protocol(format!("Anthropic SSE 解析失败: {e}")))?;
+    pub fn feed_event(
+        &mut self,
+        event_name: Option<&str>,
+        data: &str,
+    ) -> Result<Vec<StreamChunk>, ModelError> {
+        let val: Value = serde_json::from_str(data)
+            .map_err(|e| ModelError::Protocol(format!("Anthropic SSE 解析失败: {e}")))?;
         let kind = event_name
             .or_else(|| val.get("type").and_then(Value::as_str))
             .unwrap_or_default();
@@ -242,15 +292,33 @@ impl AnthropicStreamAccumulator {
             }
             "content_block_start" => {
                 let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(blocks) = &mut self.native_blocks
+                    && let Some(block) = val.get("content_block")
+                    && matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking" | "text")
+                    )
+                {
+                    blocks.insert(index, block.clone());
+                }
                 if let Some(block) = val.get("content_block")
                     && block.get("type").and_then(Value::as_str) == Some("tool_use")
                 {
                     self.active_tools.insert(
                         index,
                         ActiveToolBlock {
-                            id: block.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
-                            name: block.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                            id: block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            name: block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
                             input_json: String::new(),
+                            initial_input: block.get("input").cloned().unwrap_or_else(|| json!({})),
                         },
                     );
                 }
@@ -258,6 +326,23 @@ impl AnthropicStreamAccumulator {
             "content_block_delta" => {
                 let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(delta) = val.get("delta") {
+                    let field = match delta["type"].as_str() {
+                        Some("thinking_delta") => Some("thinking"),
+                        Some("signature_delta") => Some("signature"),
+                        Some("text_delta") => Some("text"),
+                        _ => None,
+                    };
+                    if let Some(field) = field
+                        && let Some(value) = delta[field].as_str()
+                        && let Some(block) = self
+                            .native_blocks
+                            .as_mut()
+                            .and_then(|blocks| blocks.get_mut(&index))
+                    {
+                        let mut combined = block[field].as_str().unwrap_or_default().to_owned();
+                        combined.push_str(value);
+                        block[field] = Value::String(combined);
+                    }
                     match delta.get("type").and_then(Value::as_str) {
                         Some("text_delta") => {
                             if let Some(text) = delta.get("text").and_then(Value::as_str)
@@ -287,7 +372,20 @@ impl AnthropicStreamAccumulator {
             "content_block_stop" => {
                 let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(tool) = self.active_tools.remove(&index) {
-                    let arguments = crate::json_repair::parse_tool_arguments(&tool.input_json);
+                    let arguments = if tool.input_json.is_empty() {
+                        tool.initial_input
+                    } else if self.native_blocks.is_some() {
+                        serde_json::from_str(&tool.input_json).map_err(|err| {
+                            ModelError::Protocol(format!("Anthropic tool input is invalid: {err}"))
+                        })?
+                    } else {
+                        crate::json_repair::parse_tool_arguments(&tool.input_json)
+                    };
+                    if let Some(blocks) = &mut self.native_blocks {
+                        blocks.insert(index, json!({
+                            "type": "tool_use", "id": tool.id, "name": tool.name, "input": arguments,
+                        }));
+                    }
                     out.push(StreamChunk::ToolCallCompleted(ToolCall {
                         id: tool.id,
                         name: tool.name,
@@ -301,10 +399,32 @@ impl AnthropicStreamAccumulator {
                 }
                 if val.pointer("/delta/stop_reason").and_then(Value::as_str) == Some("max_tokens") {
                     self.active_tools.clear();
+                    if let Some(blocks) = &mut self.native_blocks {
+                        blocks.clear();
+                    }
                     out.push(StreamChunk::Truncated("max_tokens".to_string()));
                 }
             }
             "message_stop" => {
+                if let Some(blocks) = &mut self.native_blocks {
+                    let blocks = std::mem::take(blocks);
+                    if blocks.values().any(|block| {
+                        block["type"] == "thinking"
+                            && block["signature"].as_str().is_none_or(str::is_empty)
+                    }) {
+                        return Err(ModelError::Protocol(
+                            "Anthropic thinking block is missing its signature".into(),
+                        ));
+                    }
+                    if blocks.values().any(|block| {
+                        matches!(
+                            block["type"].as_str(),
+                            Some("thinking" | "redacted_thinking")
+                        )
+                    }) {
+                        out.push(StreamChunk::AnthropicBlocks(blocks.into_values().collect()));
+                    }
+                }
                 out.push(StreamChunk::Done(self.usage.clone()));
             }
             _ => {}
@@ -376,12 +496,14 @@ impl ModelProvider for AnthropicProvider {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let mut byte_stream = resp.bytes_stream();
+        let native = self.config.family == crate::adapter::ModelFamily::Anthropic;
 
         tokio::spawn(async move {
             let mut parser = SseParser::default();
-            let mut acc = AnthropicStreamAccumulator::default();
-            let mut done_emitted = false;
-
+            let mut acc = AnthropicStreamAccumulator {
+                native_blocks: native.then(BTreeMap::new),
+                ..Default::default()
+            };
             while let Some(item) = byte_stream.next().await {
                 match item {
                     Ok(bytes) => {
@@ -389,10 +511,8 @@ impl ModelProvider for AnthropicProvider {
                             match acc.feed_event(sse.event.as_deref(), &sse.data) {
                                 Ok(chunks) => {
                                     for c in chunks {
-                                        if matches!(c, StreamChunk::Done(_)) {
-                                            done_emitted = true;
-                                        }
-                                        if tx.send(Ok(c)).is_err() {
+                                        let done = matches!(c, StreamChunk::Done(_));
+                                        if tx.send(Ok(c)).is_err() || done {
                                             return;
                                         }
                                     }
@@ -411,9 +531,30 @@ impl ModelProvider for AnthropicProvider {
                 }
             }
 
-            if !done_emitted {
-                let _ = tx.send(Ok(StreamChunk::Done(acc.usage)));
+            for sse in parser.finish() {
+                match acc.feed_event(sse.event.as_deref(), &sse.data) {
+                    Ok(chunks) => {
+                        for chunk in chunks {
+                            let done = matches!(chunk, StreamChunk::Done(_));
+                            if tx.send(Ok(chunk)).is_err() || done {
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(error));
+                        return;
+                    }
+                }
             }
+            let result = if native {
+                Err(ModelError::Protocol(
+                    "Anthropic stream ended before message_stop".into(),
+                ))
+            } else {
+                Ok(StreamChunk::Done(acc.usage))
+            };
+            let _ = tx.send(result);
         });
 
         Ok(Box::pin(tokio_stream_from_rx(rx)))
@@ -425,15 +566,129 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_stream_keeps_signed_and_redacted_blocks_in_provider_order() {
+        let mut acc = AnthropicStreamAccumulator {
+            native_blocks: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+        for event in [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "exact text"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "a/signature="}}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "redacted_thinking", "data": "opaque/data=="}}),
+            json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "c1", "name": "lookup", "input": {"query": "test"}}}),
+            json!({"type": "content_block_stop", "index": 2}),
+        ] {
+            acc.feed_event(None, &event.to_string()).unwrap();
+        }
+        let out = acc.feed_event(None, r#"{"type":"message_stop"}"#).unwrap();
+        let [StreamChunk::AnthropicBlocks(blocks), StreamChunk::Done(_)] = out.as_slice() else {
+            panic!("expected replay blocks and completion");
+        };
+        assert_eq!(
+            json!(blocks),
+            json!([
+                {"type": "thinking", "thinking": "exact text", "signature": "a/signature="},
+                {"type": "redacted_thinking", "data": "opaque/data=="},
+                {"type": "tool_use", "id": "c1", "name": "lookup", "input": {"query": "test"}}
+            ])
+        );
+    }
+
+    #[test]
+    fn native_tool_request_does_not_replay_unsigned_thinking() {
+        use crate::{ApiProtocol, ModelFamily, ReasoningEffort};
+        use gcode_protocol::{Message, ToolDefinition};
+        let provider = AnthropicProvider::new(ProviderConfig {
+            base_url: "https://api.anthropic.com".into(),
+            api_key: "test-key".into(),
+            model_id: "claude-test".into(),
+            family: ModelFamily::Anthropic,
+            protocol: ApiProtocol::Anthropic,
+        });
+        let request = ModelRequest {
+            model_id: "claude-test".into(),
+            reasoning_effort: Some(ReasoningEffort::High),
+            tools: vec![ToolDefinition {
+                name: "lookup".into(),
+                description: "Look up an entry".into(),
+                parameters: BTreeMap::from([("type".into(), json!("object"))]),
+            }],
+            messages: vec![
+                Message {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    reasoning_content: Some("display text".into()),
+                    anthropic_blocks: Vec::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "tool_1".into(),
+                        name: "lookup".into(),
+                        arguments: json!({}),
+                    }],
+                    tool_call_id: None,
+                    images: vec![],
+                },
+                Message {
+                    role: Role::Tool,
+                    content: "result".into(),
+                    reasoning_content: None,
+                    anthropic_blocks: Vec::new(),
+                    tool_calls: vec![],
+                    tool_call_id: Some("tool_1".into()),
+                    images: vec![],
+                },
+            ],
+        };
+        let payload = provider.build_payload(&request);
+        assert!(payload.get("thinking").is_none());
+        assert_eq!(
+            payload["messages"][0]["content"],
+            json!([
+                { "type": "tool_use", "id": "tool_1", "name": "lookup", "input": {} }
+            ])
+        );
+        assert_eq!(
+            payload["messages"][1]["content"][0]["tool_use_id"],
+            "tool_1"
+        );
+        let initial = ModelRequest {
+            messages: Vec::new(),
+            ..request
+        };
+        assert_eq!(
+            provider.build_payload(&initial)["thinking"]["type"],
+            "enabled"
+        );
+    }
+
+    #[test]
     fn parses_anthropic_thinking_tool_use_and_cache() {
         let mut acc = AnthropicStreamAccumulator::default();
         let events = [
-            ("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":800}}}"#),
-            ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"分析中"}}"#),
-            ("content_block_start", r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"grep"}}"#),
-            ("content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"pattern\":\"main\"}"}}"#),
-            ("content_block_stop", r#"{"type":"content_block_stop","index":1}"#),
-            ("message_delta", r#"{"type":"message_delta","usage":{"output_tokens":42}}"#),
+            (
+                "message_start",
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":800}}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"分析中"}}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"grep"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"pattern\":\"main\"}"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":1}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","usage":{"output_tokens":42}}"#,
+            ),
             ("message_stop", r#"{"type":"message_stop"}"#),
         ];
 

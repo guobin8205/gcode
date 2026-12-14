@@ -58,8 +58,9 @@ impl Tool for TodoTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "todo".to_string(),
-            description: "读取或更新当前会话的任务进度清单（复杂多步任务时用于追踪计划与完成状态）。"
-                .to_string(),
+            description:
+                "读取或更新当前会话的任务进度清单（复杂多步任务时用于追踪计划与完成状态）。"
+                    .to_string(),
             parameters: build_object_schema(
                 vec![
                     (

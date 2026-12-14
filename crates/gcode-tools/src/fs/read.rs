@@ -103,7 +103,10 @@ impl Tool for ReadFileTool {
         let body = format_with_hashlines(&slice, start);
 
         ToolOutput {
-            content: format!("[{} | 第 {start}-{end} 行 / 共 {total} 行]\n{body}", parsed.path),
+            content: format!(
+                "[{} | 第 {start}-{end} 行 / 共 {total} 行]\n{body}",
+                parsed.path
+            ),
             is_error: false,
             images: Vec::new(),
         }

@@ -132,10 +132,10 @@ pub fn micro_compact_messages_chunked(
 /// 根据事件流计算压缩切分点 `first_kept_seq`：
 /// 保留最近 `keep_recent_turns` 个 `TurnStarted` 及其之后的所有事件；
 /// 返回 `Some((first_kept_seq, compacted_events_slice))`，若可压缩历史不足则返回 `None`。
-pub fn find_compaction_split<'a>(
-    events: &'a [SessionEvent],
+pub fn find_compaction_split(
+    events: &[SessionEvent],
     keep_recent_turns: usize,
-) -> Option<(u64, &'a [SessionEvent])> {
+) -> Option<(u64, &[SessionEvent])> {
     // 若之前已做过压缩，只考虑上次压缩之后的活跃区间
     let active_start_idx = events
         .iter()
@@ -306,6 +306,7 @@ mod tests {
                     role: Role::Tool,
                     content: format!("tool-{i}-{big}"),
                     reasoning_content: None,
+                    anthropic_blocks: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some(format!("c{i}")),
                     images: Vec::new(),

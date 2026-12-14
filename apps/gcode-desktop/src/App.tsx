@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   abortTurn,
   actOnMemoryInbox,
@@ -31,6 +31,7 @@ import {
   saveAutomation,
   saveModelProfile,
   sendPrompt,
+  setWorkspaceTrust,
   submitApproval,
   submitQuestion,
   switchModel,
@@ -47,16 +48,10 @@ import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { MessageList } from "./components/MessageList";
 import { Composer } from "./components/Composer";
-import { ChangesPanel } from "./components/ChangesPanel";
-import { AutomationsPanel } from "./components/AutomationsPanel";
-import {
-  MediaPreviewPanel,
-  type MediaPreviewItem,
-  type MediaPreviewTab,
-} from "./components/MediaPreviewPanel";
-import { MemoryInboxPanel } from "./components/MemoryInboxPanel";
+import type { MediaPreviewItem, MediaPreviewTab } from "./components/MediaPreviewPanel";
+import { PanelBoundary } from "./components/ErrorBoundary";
 import { StatusBar } from "./components/StatusBar";
-import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
+import type { SettingsTab } from "./components/SettingsModal";
 import type {
   AppStateSnapshot,
   AutomationTaskDto,
@@ -64,6 +59,22 @@ import type {
   ServerNotification,
   UiPreferences,
 } from "./types";
+
+const ChangesPanel = lazy(() =>
+  import("./components/ChangesPanel").then((module) => ({ default: module.ChangesPanel }))
+);
+const AutomationsPanel = lazy(() =>
+  import("./components/AutomationsPanel").then((module) => ({ default: module.AutomationsPanel }))
+);
+const MediaPreviewPanel = lazy(() =>
+  import("./components/MediaPreviewPanel").then((module) => ({ default: module.MediaPreviewPanel }))
+);
+const MemoryInboxPanel = lazy(() =>
+  import("./components/MemoryInboxPanel").then((module) => ({ default: module.MemoryInboxPanel }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((module) => ({ default: module.SettingsModal }))
+);
 
 function detectRecommendedScale(): number {
   if (typeof window === "undefined") return 100;
@@ -154,6 +165,7 @@ export default function App() {
   const [gitChanges, setGitChanges] = useState<GitChangesResp | null>(null);
   const [changesLoading, setChangesLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsVisited, setSettingsVisited] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [automations, setAutomations] = useState<AutomationTaskDto[]>([]);
@@ -162,6 +174,7 @@ export default function App() {
   const [quotaPopoverOpen, setQuotaPopoverOpen] = useState(false);
   const [prefs, setPrefs] = useState<UiPreferences>(loadPrefs);
   const [toast, setToast] = useState<string | null>(null);
+  const [trustUpdating, setTrustUpdating] = useState(false);
 
   const [streamingText, setStreamingText] = useState("");
   const [streamingReasoning, setStreamingReasoning] = useState("");
@@ -173,6 +186,20 @@ export default function App() {
   >([]);
   const draggingRef = useRef(false);
   const currentSessionIdRef = useRef<string>("");
+  const snapshotRequest = useRef(0);
+  const appliedSnapshot = useRef(0);
+  const streamRevision = useRef(0);
+  const streamBatch = useRef({ text: "", reasoning: "", frame: null as number | null });
+
+  const clearStreamBatch = useCallback(() => {
+    const batch = streamBatch.current;
+    if (batch.frame !== null) window.cancelAnimationFrame(batch.frame);
+    streamBatch.current = { text: "", reasoning: "", frame: null };
+  }, []);
+
+  useEffect(() => {
+    if (settingsOpen) setSettingsVisited(true);
+  }, [settingsOpen]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -316,14 +343,27 @@ export default function App() {
     }
   }, []);
 
-  const refreshState = useCallback(async () => {
+  const refreshSnapshot = useCallback(async (known?: { workspace: string; sessionId: string }) => {
+    const request = ++snapshotRequest.current;
+    const revision = streamRevision.current;
     try {
-      const snap = await fetchAppState();
+      const snap = await fetchAppState(known);
+      if (request <= appliedSnapshot.current) return;
+      appliedSnapshot.current = request;
       const switched = currentSessionIdRef.current !== snap.current_session_id;
       currentSessionIdRef.current = snap.current_session_id;
-      setState(snap);
-      setStreamingText(snap.streaming_text || "");
-      setStreamingReasoning(snap.streaming_reasoning || "");
+      setState((prev) => {
+        if (snap.events_included !== false) return snap;
+        if (prev?.workspace === snap.workspace && prev.current_session_id === snap.current_session_id) {
+          return { ...snap, events: prev.events };
+        }
+        return prev;
+      });
+      if (switched || revision === streamRevision.current) {
+        clearStreamBatch();
+        setStreamingText(snap.streaming_text || "");
+        setStreamingReasoning(snap.streaming_reasoning || "");
+      }
       setActiveTool(
         snap.active_tool
           ? { toolName: snap.active_tool.tool_name, action: snap.active_tool.action }
@@ -336,12 +376,44 @@ export default function App() {
     } catch {
       // 等待 WebSocket 重连后刷新
     }
-  }, [refreshGitChanges]);
+  }, [clearStreamBatch, refreshGitChanges]);
+
+  const refreshState = useCallback(() => refreshSnapshot(), [refreshSnapshot]);
+
+  const updateWorkspaceTrust = async (workspace: string, trusted: boolean, automationId?: string) => {
+    if (trustUpdating) return;
+    if (trusted && !window.confirm(
+      `信任此项目？授权后可加载项目配置的钩子、MCP、验证命令和模型提供商，定时任务可免审批执行命令和写入文件。\n\n${workspace}`
+    )) return;
+
+    setTrustUpdating(true);
+    try {
+      const result = await setWorkspaceTrust(workspace, trusted, automationId);
+      if (!result.ok) throw new Error("服务器未确认保存");
+      appliedSnapshot.current = snapshotRequest.current;
+      setState((prev) =>
+        prev?.workspace === workspace ? { ...prev, project_trusted: trusted } : prev
+      );
+      showToast(trusted
+        ? "已信任项目，会在当前任务结束后加载项目配置。"
+        : "已撤销项目的信任，会在当前任务结束后重新加载项目配置。");
+      void refreshState();
+      void refreshAutomations();
+    } catch (error) {
+      showToast(`保存项目的信任状态失败：${String(error)}`);
+    } finally {
+      setTrustUpdating(false);
+    }
+  };
 
   useEffect(() => {
+    const resetStream = () => {
+      streamRevision.current++;
+      clearStreamBatch();
+      setStreamingText("");
+      setStreamingReasoning("");
+    };
     void refreshState();
-    void refreshAutomations();
-    void refreshQuotas(false);
     const quotaTimer = window.setInterval(() => {
       void refreshQuotas(false);
     }, 120_000);
@@ -366,9 +438,8 @@ export default function App() {
             showToast("有后台会话等待你回答问题");
             void refreshState();
           } else if (
-            notif.type === "event_appended" &&
-            (notif.event.kind.type === "turn_started" ||
-              notif.event.kind.type === "turn_finished")
+            notif.type === "task_finished" ||
+            (notif.type === "event_appended" && notif.event.kind.type === "turn_started")
           ) {
             void refreshState();
           } else if (notif.type === "status_message") {
@@ -378,14 +449,29 @@ export default function App() {
         }
 
         switch (notif.type) {
-          case "stream_delta":
-            if (notif.reasoning_delta) {
-              setStreamingReasoning((prev) => prev + notif.reasoning_delta);
+          case "task_finished":
+            resetStream();
+            setActiveTool(null);
+            if (notif.workspace && notif.session_id && currentSessionIdRef.current === notif.session_id) {
+              void refreshSnapshot({ workspace: notif.workspace, sessionId: notif.session_id });
+            } else {
+              void refreshState();
             }
-            if (notif.text_delta) {
-              setStreamingText((prev) => prev + notif.text_delta);
-            }
+            void refreshQuotas(false);
             break;
+          case "stream_delta": {
+            if (!notif.reasoning_delta && !notif.text_delta) break;
+            streamRevision.current++;
+            const batch = streamBatch.current;
+            batch.reasoning += notif.reasoning_delta ?? "";
+            batch.text += notif.text_delta ?? "";
+            batch.frame ??= window.requestAnimationFrame(() => {
+              streamBatch.current = { text: "", reasoning: "", frame: null };
+              if (batch.reasoning) setStreamingReasoning((prev) => prev + batch.reasoning);
+              if (batch.text) setStreamingText((prev) => prev + batch.text);
+            });
+            break;
+          }
           case "tool_started":
             setActiveTool({ toolName: notif.tool_name, action: notif.action });
             break;
@@ -432,8 +518,7 @@ export default function App() {
             void refreshQuotas(false);
             break;
           case "session_rebuilt":
-            setStreamingText("");
-            setStreamingReasoning("");
+            resetStream();
             setActiveTool(null);
             setPendingMessages([]);
             setState((prev) => (prev ? { ...prev, events: notif.events } : prev));
@@ -444,20 +529,15 @@ export default function App() {
             if (ev.kind.type === "turn_started") {
               setPendingMessages((prev) => (prev.length > 0 ? prev.slice(1) : prev));
             } else if (ev.kind.type === "assistant_message") {
-              setStreamingText("");
-              setStreamingReasoning("");
+              resetStream();
             } else if (ev.kind.type === "tool_result") {
               setActiveTool(null);
             } else if (ev.kind.type === "turn_finished") {
-              setStreamingText("");
-              setStreamingReasoning("");
+              resetStream();
               setActiveTool(null);
-              setPendingMessages([]);
-              void refreshState();
-              void refreshQuotas(false);
             }
             setState((prev) =>
-              prev
+              prev && (prev.events.at(-1)?.seq ?? -1) < ev.seq
                 ? {
                     ...prev,
                     events: [...prev.events, ev],
@@ -484,10 +564,12 @@ export default function App() {
       }
     );
     return () => {
+      appliedSnapshot.current = snapshotRequest.current;
+      clearStreamBatch();
       window.clearInterval(quotaTimer);
       disconnect();
     };
-  }, [refreshState, refreshAutomations, refreshQuotas, showToast]);
+  }, [clearStreamBatch, refreshSnapshot, refreshState, refreshAutomations, refreshQuotas, showToast]);
 
   const currentPreviewKey = state?.current_session_id || "__default__";
   const currentPreviewState = previewBySession[currentPreviewKey] ?? {
@@ -842,54 +924,58 @@ export default function App() {
       )}
 
       {automationsOpen ? (
-        <AutomationsPanel
-          tasks={automations}
-          currentWorkspace={state.workspace}
-          projects={state.projects || []}
-          onSave={async (payload) => {
-            try {
-              await saveAutomation(payload);
-              await refreshAutomations();
-              showToast(payload.id ? "已更新定时任务" : "已创建定时任务");
-            } catch (e) {
-              showToast(`保存失败: ${String(e)}`);
-            }
-          }}
-          onToggle={async (id, enabled) => {
-            try {
-              await toggleAutomation(id, enabled);
-              await refreshAutomations();
-              showToast(enabled ? "已启用定时任务" : "已暂停定时任务");
-            } catch (e) {
-              showToast(`操作失败: ${String(e)}`);
-            }
-          }}
-          onDelete={async (id) => {
-            try {
-              await deleteAutomation(id);
-              await refreshAutomations();
-              showToast("已删除定时任务");
-            } catch (e) {
-              showToast(`删除失败: ${String(e)}`);
-            }
-          }}
-          onRunNow={async (id) => {
-            try {
-              await runAutomationNow(id);
-              await refreshAutomations();
-              await refreshState();
-              showToast("任务已在后台启动");
-            } catch (e) {
-              showToast(`启动失败: ${String(e)}`);
-            }
-          }}
-          onOpenSession={(ws, sid) => {
-            setAutomationsOpen(false);
-            setPendingMessages([]);
-            void openSession(ws, sid).then(refreshState);
-          }}
-          onClose={() => setAutomationsOpen(false)}
-        />
+        <PanelBoundary onClose={() => setAutomationsOpen(false)}>
+          <AutomationsPanel
+            tasks={automations}
+            currentWorkspace={state.workspace}
+            projects={state.projects || []}
+            trustUpdating={trustUpdating}
+            onReviewTrust={(task) => void updateWorkspaceTrust(task.workspace, true, task.id)}
+            onSave={async (payload) => {
+              try {
+                await saveAutomation(payload);
+                await refreshAutomations();
+                showToast(payload.id ? "已更新定时任务" : "已创建定时任务");
+              } catch (e) {
+                showToast(`保存失败: ${String(e)}`);
+              }
+            }}
+            onToggle={async (id, enabled) => {
+              try {
+                await toggleAutomation(id, enabled);
+                await refreshAutomations();
+                showToast(enabled ? "已启用定时任务" : "已暂停定时任务");
+              } catch (e) {
+                showToast(`操作失败: ${String(e)}`);
+              }
+            }}
+            onDelete={async (id) => {
+              try {
+                await deleteAutomation(id);
+                await refreshAutomations();
+                showToast("已删除定时任务");
+              } catch (e) {
+                showToast(`删除失败: ${String(e)}`);
+              }
+            }}
+            onRunNow={async (id) => {
+              try {
+                await runAutomationNow(id);
+                await refreshAutomations();
+                await refreshState();
+                showToast("任务已在后台启动");
+              } catch (e) {
+                showToast(`启动失败: ${String(e)}`);
+              }
+            }}
+            onOpenSession={(ws, sid) => {
+              setAutomationsOpen(false);
+              setPendingMessages([]);
+              void openSession(ws, sid).then(refreshState);
+            }}
+            onClose={() => setAutomationsOpen(false)}
+          />
+        </PanelBoundary>
       ) : (
       <div className="flex flex-1 flex-col min-w-0">
         <TopBar
@@ -923,6 +1009,9 @@ export default function App() {
             void revealInExplorer(state.workspace, false);
           }}
           workspaceName={state.workspace_name}
+          projectTrusted={state.is_no_project ? undefined : state.project_trusted}
+          trustUpdating={trustUpdating}
+          onToggleWorkspaceTrust={() => void updateWorkspaceTrust(state.workspace, !state.project_trusted)}
           sessionTitle={currentSessionTitle}
         />
 
@@ -1004,41 +1093,47 @@ export default function App() {
       )}
 
       {inboxOpen && (
-        <MemoryInboxPanel
-          items={inboxItems}
-          loading={inboxLoading}
-          busyId={inboxBusyId}
-          onAccept={(target) => void handleInboxAction("accept", target)}
-          onDrop={(target) => void handleInboxAction("drop", target)}
-          onClose={() => setInboxOpen(false)}
-        />
+        <PanelBoundary onClose={() => setInboxOpen(false)}>
+          <MemoryInboxPanel
+            items={inboxItems}
+            loading={inboxLoading}
+            busyId={inboxBusyId}
+            onAccept={(target) => void handleInboxAction("accept", target)}
+            onDrop={(target) => void handleInboxAction("drop", target)}
+            onClose={() => setInboxOpen(false)}
+          />
+        </PanelBoundary>
       )}
 
       {activePreviewTab && !changesOpen && !inboxOpen && (
-        <MediaPreviewPanel
-          tabs={currentPreviewState.tabs}
-          activeTabId={activePreviewTab.id}
-          width={mediaPreviewWidth}
-          suspended={settingsOpen || automationsOpen || quotaPopoverOpen}
-          onSelectTab={selectPreviewTab}
-          onCloseTab={closePreviewTab}
-          onOpenTab={openPreviewTab}
-          onUpdateTab={updatePreviewTab}
-          onResizeWidth={handleResizePreviewWidth}
-          onRevealPath={(p) => {
-            void revealInExplorer(p, true);
-          }}
-          onCloseAll={closeAllPreviewTabs}
-        />
+        <PanelBoundary onClose={closeAllPreviewTabs}>
+          <MediaPreviewPanel
+            tabs={currentPreviewState.tabs}
+            activeTabId={activePreviewTab.id}
+            width={mediaPreviewWidth}
+            suspended={settingsOpen || automationsOpen || quotaPopoverOpen}
+            onSelectTab={selectPreviewTab}
+            onCloseTab={closePreviewTab}
+            onOpenTab={openPreviewTab}
+            onUpdateTab={updatePreviewTab}
+            onResizeWidth={handleResizePreviewWidth}
+            onRevealPath={(p) => {
+              void revealInExplorer(p, true);
+            }}
+            onCloseAll={closeAllPreviewTabs}
+          />
+        </PanelBoundary>
       )}
 
       {changesOpen && !inboxOpen && (
-        <ChangesPanel
-          changes={gitChanges}
-          loading={changesLoading}
-          onRefresh={() => void refreshGitChanges()}
-          onClose={() => setChangesOpen(false)}
-        />
+        <PanelBoundary onClose={() => setChangesOpen(false)}>
+          <ChangesPanel
+            changes={gitChanges}
+            loading={changesLoading}
+            onRefresh={() => void refreshGitChanges()}
+            onClose={() => setChangesOpen(false)}
+          />
+        </PanelBoundary>
       )}
       </div>
 
@@ -1087,37 +1182,44 @@ export default function App() {
         </div>
       )}
 
-      <SettingsModal
-        open={settingsOpen}
-        initialTab={settingsTab}
-        state={state}
-        prefs={prefs}
-        onClose={() => setSettingsOpen(false)}
-        onUpdatePrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
-        onSwitchModel={(p, m) => {
-          void switchModel(p, m).then(refreshState);
-        }}
-        onSwitchMode={(m) => {
-          void switchPermissionMode(m).then(refreshState);
-        }}
-        onSaveProfile={async (payload) => {
-          await saveModelProfile(payload);
-          await refreshState();
-          showToast(`已保存模型配置：${payload.name}`);
-        }}
-        onDeleteProfile={async (name) => {
-          await deleteModelProfile(name);
-          await refreshState();
-          showToast(`已删除模型配置：${name}`);
-        }}
-        onToggleExtension={async (kind, name, enabled) => {
-          await toggleExtension(kind, name, enabled);
-          await refreshState();
-          showToast(
-            `${enabled ? "已启用" : "已禁用"}${kind === "skill" ? "技能" : "扩展工具"}：${name}`
-          );
-        }}
-      />
+      {(settingsOpen || settingsVisited) && (
+        <PanelBoundary onClose={() => {
+          setSettingsOpen(false);
+          setSettingsVisited(false);
+        }}>
+          <SettingsModal
+            open={settingsOpen}
+            initialTab={settingsTab}
+            state={state}
+            prefs={prefs}
+            onClose={() => setSettingsOpen(false)}
+            onUpdatePrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
+            onSwitchModel={(p, m) => {
+              void switchModel(p, m).then(refreshState);
+            }}
+            onSwitchMode={(m) => {
+              void switchPermissionMode(m).then(refreshState);
+            }}
+            onSaveProfile={async (payload) => {
+              await saveModelProfile(payload);
+              await refreshState();
+              showToast(`已保存模型配置：${payload.name}`);
+            }}
+            onDeleteProfile={async (name) => {
+              await deleteModelProfile(name);
+              await refreshState();
+              showToast(`已删除模型配置：${name}`);
+            }}
+            onToggleExtension={async (kind, name, enabled) => {
+              await toggleExtension(kind, name, enabled);
+              await refreshState();
+              showToast(
+                `${enabled ? "已启用" : "已禁用"}${kind === "skill" ? "技能" : "扩展工具"}：${name}`
+              );
+            }}
+          />
+        </PanelBoundary>
+      )}
     </div>
   );
 }

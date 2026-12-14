@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +39,18 @@ pub fn mime_type_for_media_ext(ext: &str) -> Option<&'static str> {
     }
 }
 
+/// 解析工作区内的普通媒体文件。调用方负责提供已授权的工作区根目录。
+pub fn resolve_media_path(workspace_root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let resolved = crate::paths::resolve_path_under_root(workspace_root, path)?;
+    let meta = resolved
+        .metadata()
+        .map_err(|e| format!("无法读取媒体文件：{e}"))?;
+    if !meta.is_file() || media_mime_from_path(&resolved).is_none() {
+        return Err(format!("路径不是受支持的媒体文件：{}", resolved.display()));
+    }
+    Ok(resolved)
+}
+
 /// 根据文件路径推断 LLM 图片 MIME。
 pub fn image_mime_from_path(path: &Path) -> Option<&'static str> {
     path.extension()
@@ -54,8 +67,7 @@ pub fn media_mime_from_path(path: &Path) -> Option<&'static str> {
 
 /// 标准 RFC 4648 Base64 编码（零外部依赖）。
 pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < input.len() {
@@ -93,14 +105,11 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Some(Vec::new());
     }
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
@@ -124,18 +133,30 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
 
 /// 按需从磁盘读取图片并编码为 `(raw_base64, data_url)`；文件缺失或超限时返回可读错误。
 pub fn read_image_base64(path: &str, mime_type: &str) -> Result<(String, String), String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取图片 {path}: {e}"))?;
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("路径不是有效文件: {path}"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("无法打开图片 {path}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("无法读取图片 {path}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("路径不是有效文件: {path}"));
     }
-    if meta.len() as usize > MAX_IMAGE_BYTES {
+    if meta.len() > MAX_IMAGE_BYTES as u64 {
         return Err(format!(
             "图片 {path} 过大（{} bytes，上限 {} bytes）",
             meta.len(),
             MAX_IMAGE_BYTES
         ));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("读取图片失败 {path}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取图片失败 {path}: {e}"))?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!("图片 {path} 超出 {MAX_IMAGE_BYTES} bytes 上限"));
+    }
     let b64 = encode_base64(&bytes);
     let data_url = format!("data:{mime_type};base64,{b64}");
     Ok((b64, data_url))

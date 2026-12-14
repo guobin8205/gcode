@@ -76,7 +76,8 @@ fn scan_skills_dir(dir: &Path, out: &mut BTreeMap<String, SkillMeta>) {
             .and_then(|s| s.to_str())
             .unwrap_or("unnamed")
             .to_string();
-        let (name, description, triggers, paths) = parse_skill_frontmatter(&content, &fallback_name);
+        let (name, description, triggers, paths) =
+            parse_skill_frontmatter(&content, &fallback_name);
         out.insert(
             name.clone(),
             SkillMeta {
@@ -267,7 +268,11 @@ pub fn upsert_skill_with_audit(
 
     // 写入审计账本 `.curator_ledger.jsonl`
     let ledger_path = skills_root.join(".curator_ledger.jsonl");
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&ledger_path) {
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ledger_path)
+    {
         let entry = serde_json::json!({
             "timestamp": chrono::Utc::now().to_rfc3339(),
             "skill": safe_name,
@@ -321,10 +326,15 @@ mod tests {
         assert_eq!(hit1.len(), 1);
         assert_eq!(hit1[0].0.name, "add-tool");
 
-        let hit2 = match_skills_for_turn(&skills2, "看看这里", &["crates/gcode-tools/src/lib.rs".into()]);
+        let hit2 = match_skills_for_turn(
+            &skills2,
+            "看看这里",
+            &["crates/gcode-tools/src/lib.rs".into()],
+        );
         assert_eq!(hit2.len(), 1);
 
-        let (_, is_patch2) = upsert_skill_with_audit(&dir, "add-tool", "2. 补充单测", "second").unwrap();
+        let (_, is_patch2) =
+            upsert_skill_with_audit(&dir, "add-tool", "2. 补充单测", "second").unwrap();
         assert!(is_patch2);
         let ledger = fs::read_to_string(dir.join(".gcode/skills/.curator_ledger.jsonl")).unwrap();
         assert!(ledger.contains("\"action\":\"patch\""));

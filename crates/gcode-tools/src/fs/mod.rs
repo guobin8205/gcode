@@ -7,65 +7,92 @@ pub mod view_video;
 pub mod write;
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+use gcode_protocol::paths::{gcode_home_dir, resolve_path_under_root, workspace_state_location};
 
 use serde_json::{Value, json};
 
 /// 将相对或绝对路径安全解析到工作区根目录内，防止路径穿越越界。
 pub fn resolve_workspace_path(workspace_root: &Path, raw_path: &str) -> Result<PathBuf, String> {
-    let candidate = Path::new(raw_path);
-    let joined = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        workspace_root.join(candidate)
-    };
-
-    let root_norm = normalize_lexical(workspace_root);
-    let target_norm = normalize_lexical(&joined);
-    if !target_norm.starts_with(&root_norm) {
-        return Err(format!(
-            "路径越界拒绝访问：{raw_path} 不在工作区 {} 内",
-            workspace_root.display()
-        ));
-    }
-    Ok(target_norm)
+    resolve_path_under_root(workspace_root, Path::new(raw_path))
 }
 
-/// 专供 `read_file` 使用的路径解析：除工作区根目录内文件外，还只读放行全局 `~/.gcode/skills/` 目录以便按需加载全局技能。
-pub fn resolve_readable_path(workspace_root: &Path, raw_path: &str) -> Result<PathBuf, String> {
-    if let Ok(p) = resolve_workspace_path(workspace_root, raw_path) {
-        return Ok(p);
-    }
-    let candidate = Path::new(raw_path);
-    if candidate.is_absolute()
-        && let Some(home) = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-    {
-        let global_skills = normalize_lexical(&home.join(".gcode").join("skills"));
-        let target_norm = normalize_lexical(candidate);
-        if target_norm.starts_with(&global_skills) {
-            return Ok(target_norm);
-        }
-    }
-    Err(format!(
-        "路径越界拒绝访问：{raw_path} 不在工作区 {} 内",
-        workspace_root.display()
-    ))
-}
-
-pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
+pub(crate) fn resolve_writable_path(
+    workspace_root: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let target = resolve_workspace_path(workspace_root, raw_path)?;
+    let root = workspace_root.canonicalize().map_err(|e| e.to_string())?;
+    let guarded = |path: &Path| {
+        path.components().any(|c| {
+            if let std::path::Component::Normal(name) = c {
+                let name = name.to_string_lossy();
+                name.eq_ignore_ascii_case(".gcode") || name.eq_ignore_ascii_case(".git")
+            } else {
+                false
             }
-            other => out.push(other.as_os_str()),
+        })
+    };
+    let relative = target.strip_prefix(root).unwrap_or(&target);
+    let input = Path::new(raw_path);
+    let lexical = input.strip_prefix(workspace_root).unwrap_or(input);
+    if guarded(relative) || guarded(lexical) {
+        return Err("工作区运行配置和 Git 元数据禁止通过文件工具写入".into());
+    }
+    Ok(target)
+}
+
+/// 允许读取当前工作区及其输出日志，并保留全局技能的只读访问。
+pub fn resolve_readable_path(workspace_root: &Path, raw_path: &str) -> Result<PathBuf, String> {
+    let workspace_result = resolve_workspace_path(workspace_root, raw_path);
+    if workspace_result.is_ok() {
+        return workspace_result;
+    }
+    let candidate = Path::new(raw_path);
+    if !candidate.is_absolute() {
+        return workspace_result;
+    }
+
+    if let Some(home) = gcode_home_dir() {
+        let outputs = workspace_state_location(workspace_root).join("outputs");
+        if candidate.extension().is_some_and(|ext| ext == "log")
+            && let Ok(path) = resolve_readonly_subtree(&home, &outputs, candidate)
+            && path.extension().is_some_and(|ext| ext == "log")
+            && path.is_file()
+        {
+            return Ok(path);
+        }
+        if let Ok(path) = resolve_readonly_subtree(&home, &home.join("skills"), candidate) {
+            return Ok(path);
         }
     }
-    out
+    workspace_result
+}
+
+fn resolve_readonly_subtree(
+    anchor: &Path,
+    root: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, String> {
+    let root_absolute = std::path::absolute(root).map_err(|e| e.to_string())?;
+    let anchor_absolute = std::path::absolute(anchor).map_err(|e| e.to_string())?;
+    let suffix = root_absolute
+        .strip_prefix(&anchor_absolute)
+        .map_err(|e| e.to_string())?;
+    let expected = anchor
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join(suffix);
+    let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+    if canonical != expected {
+        return Err("只读目录的位置与配置不符".into());
+    }
+    let relative = candidate
+        .strip_prefix(&root_absolute)
+        .or_else(|_| candidate.strip_prefix(&canonical))
+        .map_err(|e| e.to_string())?;
+    resolve_path_under_root(&canonical, relative)
 }
 
 /// 构造键序固定的 JSON Schema 参数对象，保证 Prefix Cache 字节级稳定。
@@ -87,4 +114,20 @@ pub fn build_object_schema(
         schema.insert("required".to_string(), json!(required));
     }
     schema
+}
+
+#[cfg(test)]
+mod writable_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_edits_cannot_modify_runtime_configuration() {
+        let workspace =
+            std::env::temp_dir().join(format!("gcode_write_scope_{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        assert!(resolve_writable_path(&workspace, "src/lib.rs").is_ok());
+        assert!(resolve_writable_path(&workspace, ".gcode/config.toml").is_err());
+        assert!(resolve_writable_path(&workspace, ".git/config").is_err());
+        std::fs::remove_dir(&workspace).unwrap();
+    }
 }

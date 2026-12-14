@@ -61,6 +61,8 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        anthropic_blocks: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
         usage: TokenUsage,
         /// 生成该消息的模型 ID（支持 `/model` 热切换后的分模型归因统计）。

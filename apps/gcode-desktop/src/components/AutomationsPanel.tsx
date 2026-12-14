@@ -27,6 +27,8 @@ interface AutomationsPanelProps {
   tasks: AutomationTaskDto[];
   currentWorkspace: string;
   projects: ProjectThreadsDto[];
+  trustUpdating: boolean;
+  onReviewTrust: (task: AutomationTaskDto) => void;
   onSave: (payload: UpsertAutomationPayload) => Promise<void>;
   onToggle: (id: string, enabled: boolean) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -88,6 +90,8 @@ export const AutomationsPanel: React.FC<AutomationsPanelProps> = ({
   onToggle,
   onDelete,
   onRunNow,
+  trustUpdating,
+  onReviewTrust,
   onOpenSession,
   onClose,
 }) => {
@@ -200,6 +204,7 @@ export const AutomationsPanel: React.FC<AutomationsPanelProps> = ({
           ) : (
             tasks.map((task) => {
               const isRunning = task.last_status === "running";
+              const trustBlocked = task.workspace_trusted === false;
               const isExpanded = Boolean(expandedRuns[task.id]);
               return (
                 <div
@@ -257,6 +262,15 @@ export const AutomationsPanel: React.FC<AutomationsPanelProps> = ({
                       <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-[var(--text-secondary)]">
                         {task.prompt}
                       </p>
+                      {trustBlocked && (
+                        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                          <span className="text-amber-300">工作区未信任，任务无法运行</span>
+                          <button type="button" disabled={trustUpdating} onClick={() => onReviewTrust(task)}
+                            className="text-[var(--text-primary)] underline underline-offset-2 disabled:opacity-50">
+                            查看并信任
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     {/* 右侧开关与快捷按钮 */}
@@ -279,8 +293,8 @@ export const AutomationsPanel: React.FC<AutomationsPanelProps> = ({
 
                       <button
                         onClick={() => void onRunNow(task.id)}
-                        disabled={isRunning}
-                        title="立即运行一次"
+                        disabled={isRunning || trustBlocked}
+                        title={trustBlocked ? "需先信任工作区" : "立即运行一次"}
                         className="flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2 text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
                       >
                         <Play className="h-3 w-3" />

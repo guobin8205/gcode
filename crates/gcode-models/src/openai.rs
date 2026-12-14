@@ -99,7 +99,8 @@ impl OpenAiCompatibleProvider {
         if let Some(effort) = request.reasoning_effort {
             use crate::adapter::ModelFamily;
             use crate::provider::ReasoningEffort;
-            let family = crate::config::infer_model_family(&request.model_id, &self.config.base_url);
+            let family =
+                crate::config::infer_model_family(&request.model_id, &self.config.base_url);
             match (family, effort) {
                 // Auto：所有模型均不强行附加厂商私有字段，保持最高兼容性
                 (_, ReasoningEffort::Auto) => {}
@@ -135,7 +136,7 @@ impl OpenAiCompatibleProvider {
                     body["thinking"] = json!({ "type": "enabled" });
                 }
                 // Anthropic / Generic 走 Chat Completions 兼容网关时保守处理，避免触发未知字段 400
-                (ModelFamily::Anthropic | ModelFamily::Generic, _) => {}
+                (ModelFamily::Anthropic | ModelFamily::Gemini | ModelFamily::Generic, _) => {}
             }
         }
 
@@ -235,22 +236,32 @@ struct PartialToolCall {
 pub struct OpenAiStreamAccumulator {
     pending_tools: BTreeMap<usize, PartialToolCall>,
     latest_usage: TokenUsage,
+    choice_finished: bool,
+    done: bool,
 }
 
 impl OpenAiStreamAccumulator {
     pub fn feed_data(&mut self, data: &str) -> Result<Vec<StreamChunk>, ModelError> {
-        if data == "[DONE]" {
-            return Ok(self.flush());
+        if self.done {
+            return Ok(Vec::new());
+        }
+        if data.trim() == "[DONE]" {
+            return self.complete();
         }
 
-        let chunk: OpenAiChunk =
-            serde_json::from_str(data).map_err(|e| ModelError::Protocol(format!("SSE JSON 解析失败: {e}")))?;
+        let chunk: OpenAiChunk = serde_json::from_str(data)
+            .map_err(|e| ModelError::Protocol(format!("SSE JSON 解析失败: {e}")))?;
         let mut out = Vec::new();
 
         if let Some(usage) = chunk.usage {
             let cache_hit = usage
                 .prompt_cache_hit_tokens
-                .or_else(|| usage.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens))
+                .or_else(|| {
+                    usage
+                        .prompt_tokens_details
+                        .as_ref()
+                        .and_then(|d| d.cached_tokens)
+                })
                 .unwrap_or(0);
             let cache_miss = usage
                 .prompt_cache_miss_tokens
@@ -264,6 +275,9 @@ impl OpenAiStreamAccumulator {
         }
 
         for choice in chunk.choices {
+            if self.choice_finished {
+                return Err(ModelError::Protocol("收到结束标记后的 choice".into()));
+            }
             if let Some(delta) = choice.delta {
                 if let Some(reasoning) = delta.reasoning_content.or(delta.reasoning)
                     && !reasoning.is_empty()
@@ -275,56 +289,124 @@ impl OpenAiStreamAccumulator {
                 {
                     out.push(StreamChunk::TextDelta(content));
                 }
-                for tc in delta.tool_calls {
-                    let entry = self.pending_tools.entry(tc.index.unwrap_or(0)).or_default();
-                    if let Some(id) = tc.id {
-                        entry.id = id;
-                    }
-                    if let Some(func) = tc.function {
-                        if let Some(name) = func.name {
-                            entry.name.push_str(&name);
+                let calls = delta.tool_calls;
+                for tc in &calls {
+                    let index = self.tool_index(tc, &calls)?;
+                    let entry = self.pending_tools.entry(index).or_default();
+                    if let Some(id) = &tc.id {
+                        if !entry.id.is_empty() && entry.id != *id {
+                            return Err(ModelError::Protocol("工具调用索引对应多个 ID".into()));
                         }
-                        if let Some(args) = func.arguments {
-                            entry.arguments_buf.push_str(&args);
+                        entry.id.clone_from(id);
+                    }
+                    if let Some(func) = &tc.function {
+                        if let Some(name) = &func.name {
+                            entry.name.push_str(name);
+                        }
+                        if let Some(args) = &func.arguments {
+                            entry.arguments_buf.push_str(args);
                         }
                     }
                 }
             }
 
-            match choice.finish_reason.as_deref() {
-                Some("tool_calls") => {
-                    out.extend(self.drain_tools());
+            if let Some(reason) = choice.finish_reason {
+                self.choice_finished = true;
+                match reason.as_str() {
+                    "tool_calls" => out.extend(self.drain_tools()?),
+                    "length" | "content_filter" => {
+                        self.pending_tools.clear();
+                        out.push(StreamChunk::Truncated(reason));
+                    }
+                    _ => {}
                 }
-                Some("length") => {
-                    // 输出被截断时，未闭合的工具参数 JSON 可能残缺，直接丢弃并显式上报截断事件
-                    self.pending_tools.clear();
-                    out.push(StreamChunk::Truncated("length".to_string()));
-                }
-                _ => {}
             }
         }
 
         Ok(out)
     }
 
-    pub fn flush(&mut self) -> Vec<StreamChunk> {
-        let mut out = self.drain_tools();
-        out.push(StreamChunk::Done(self.latest_usage.clone()));
-        out
+    fn tool_index(
+        &self,
+        call: &OpenAiToolCallDelta,
+        frame: &[OpenAiToolCallDelta],
+    ) -> Result<usize, ModelError> {
+        let known_index = call
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                self.pending_tools
+                    .iter()
+                    .find_map(|(&index, tool)| (tool.id == id).then_some(index))
+            });
+        if let Some(index) = call.index {
+            if known_index.is_some_and(|known| known != index) {
+                return Err(ModelError::Protocol("工具调用 ID 对应多个索引".into()));
+            }
+            return Ok(index);
+        }
+        if let Some(index) = known_index {
+            return Ok(index);
+        }
+        if let Some(id) = call.id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(index) = frame.iter().find_map(|part| {
+                (part.id.as_deref() == Some(id))
+                    .then_some(part.index)
+                    .flatten()
+            }) {
+                return Ok(index);
+            }
+            return Ok((0..)
+                .find(|index| {
+                    !self.pending_tools.contains_key(index)
+                        && !frame.iter().any(|call| call.index == Some(*index))
+                })
+                .expect("a finite frame cannot occupy every tool index"));
+        }
+        if frame.len() == 1 && self.pending_tools.len() <= 1 {
+            return Ok(self
+                .pending_tools
+                .first_key_value()
+                .map_or(0, |(&index, _)| index));
+        }
+        Err(ModelError::Protocol(
+            "缺少索引和 ID 的工具分片归属不明确".into(),
+        ))
     }
 
-    fn drain_tools(&mut self) -> Vec<StreamChunk> {
+    pub fn flush(&mut self) -> Result<Vec<StreamChunk>, ModelError> {
+        if !self.done && !self.choice_finished {
+            return Err(ModelError::Protocol("OpenAI 流在结束标记前关闭".into()));
+        }
+        self.complete()
+    }
+
+    fn complete(&mut self) -> Result<Vec<StreamChunk>, ModelError> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        self.done = true;
+        if !std::mem::take(&mut self.pending_tools).is_empty() {
+            return Err(ModelError::Protocol("流结束时仍有未完成的工具调用".into()));
+        }
+        Ok(vec![StreamChunk::Done(self.latest_usage.clone())])
+    }
+
+    fn drain_tools(&mut self) -> Result<Vec<StreamChunk>, ModelError> {
         let pending = std::mem::take(&mut self.pending_tools);
         pending
             .into_values()
-            .filter(|t| !t.name.is_empty())
             .map(|t| {
+                if t.id.is_empty() || t.name.is_empty() {
+                    return Err(ModelError::Protocol("工具调用缺少 ID 或名称".into()));
+                }
                 let arguments = crate::json_repair::parse_tool_arguments(&t.arguments_buf);
-                StreamChunk::ToolCallCompleted(ToolCall {
+                Ok(StreamChunk::ToolCallCompleted(ToolCall {
                     id: t.id,
                     name: t.name,
                     arguments,
-                })
+                }))
             })
             .collect()
     }
@@ -416,62 +498,63 @@ impl ModelProvider for OpenAiCompatibleProvider {
         }
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut byte_stream = resp.bytes_stream();
-
-        tokio::spawn(async move {
-            let mut parser = SseParser::default();
-            let mut acc = OpenAiStreamAccumulator::default();
-            let mut done_emitted = false;
-
-            while let Some(item) = byte_stream.next().await {
-                match item {
-                    Ok(bytes) => {
-                        for sse in parser.push(&bytes) {
-                            match acc.feed_data(&sse.data) {
-                                Ok(chunks) => {
-                                    for c in chunks {
-                                        if matches!(c, StreamChunk::Done(_)) {
-                                            done_emitted = true;
-                                        }
-                                        if tx.send(Ok(c)).is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(Err(e));
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(ModelError::Transport(e.to_string())));
-                        return;
-                    }
-                }
-            }
-
-            if !done_emitted {
-                for sse in parser.finish() {
-                    if let Ok(chunks) = acc.feed_data(&sse.data) {
-                        for c in chunks {
-                            if matches!(c, StreamChunk::Done(_)) {
-                                done_emitted = true;
-                            }
-                            let _ = tx.send(Ok(c));
-                        }
-                    }
-                }
-                if !done_emitted {
-                    for c in acc.flush() {
-                        let _ = tx.send(Ok(c));
-                    }
-                }
-            }
-        });
+        tokio::spawn(forward_sse(resp.bytes_stream(), tx));
 
         Ok(Box::pin(tokio_stream_from_rx(rx)))
+    }
+}
+
+async fn forward_sse(
+    byte_stream: impl futures::Stream<Item = reqwest::Result<bytes::Bytes>>,
+    tx: mpsc::UnboundedSender<Result<StreamChunk, ModelError>>,
+) {
+    futures::pin_mut!(byte_stream);
+    let mut parser = SseParser::default();
+    let mut acc = OpenAiStreamAccumulator::default();
+
+    loop {
+        let item = tokio::select! {
+            _ = tx.closed() => return,
+            item = byte_stream.next() => item,
+        };
+        let eof = item.is_none();
+        let events = match item {
+            Some(Ok(bytes)) => parser.push(&bytes),
+            Some(Err(error)) => {
+                let _ = tx.send(Err(ModelError::Transport(error.to_string())));
+                return;
+            }
+            None => parser.finish(),
+        };
+        for event in events {
+            match acc.feed_data(&event.data) {
+                Ok(chunks) => {
+                    for chunk in chunks {
+                        let done = matches!(chunk, StreamChunk::Done(_));
+                        if tx.send(Ok(chunk)).is_err() || done {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                    return;
+                }
+            }
+        }
+        if eof {
+            match acc.flush() {
+                Ok(chunks) => {
+                    for chunk in chunks {
+                        let _ = tx.send(Ok(chunk));
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                }
+            }
+            return;
+        }
     }
 }
 
@@ -486,6 +569,96 @@ pub(crate) fn tokio_stream_from_rx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closes_at_done_even_when_transport_stays_open() {
+        let bytes = bytes::Bytes::from_static(b"data: [DONE]\n\ndata: invalid json\n\n");
+        let stream = futures::stream::once(async { Ok(bytes) }).chain(futures::stream::pending());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), forward_sse(stream, tx))
+            .await
+            .expect("forwarder should stop at [DONE]");
+        assert!(matches!(rx.recv().await, Some(Ok(StreamChunk::Done(_)))));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn checks_final_sse_event_at_eof() {
+        for (data, should_finish) in [
+            (
+                &b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}"[..],
+                true,
+            ),
+            (&b"data: {\"choices\":["[..], false),
+            (&b"data: {\"choices\":[]}"[..], false),
+        ] {
+            let stream = futures::stream::iter([Ok(bytes::Bytes::from_static(data))]);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            forward_sse(stream, tx).await;
+
+            let item = rx.recv().await;
+            if should_finish {
+                assert!(matches!(item, Some(Ok(StreamChunk::Done(_)))));
+            } else {
+                assert!(matches!(item, Some(Err(ModelError::Protocol(_)))));
+            }
+            assert!(rx.recv().await.is_none());
+        }
+    }
+
+    #[test]
+    fn resolves_anonymous_fragment_only_for_a_single_pending_tool() {
+        let mut acc = OpenAiStreamAccumulator::default();
+        acc.feed_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":3,"id":"a","function":{"name":"first"}}]}}]}"#).unwrap();
+        let chunks = acc.feed_data(r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"value\":1}"}}]},"finish_reason":"tool_calls"}]}"#).unwrap();
+        assert!(matches!(&chunks[..], [StreamChunk::ToolCallCompleted(tool)]
+            if tool.id == "a" && tool.arguments["value"] == 1));
+
+        let mut acc = OpenAiStreamAccumulator::default();
+        acc.feed_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a"},{"index":1,"id":"b"}]}}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            acc.feed_data(
+                r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}"#
+            ),
+            Err(ModelError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn separates_unindexed_tools_by_id() {
+        let mut acc = OpenAiStreamAccumulator::default();
+        acc.feed_data(r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"first"}},{"id":"b","function":{"name":"second"}}]}}]}"#).unwrap();
+        let chunks = acc.feed_data(r#"{"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"arguments":"{\"value\":2}"}},{"id":"a","function":{"arguments":"{\"value\":1}"}}]},"finish_reason":"tool_calls"}]}"#).unwrap();
+        assert!(matches!(&chunks[..], [
+            StreamChunk::ToolCallCompleted(a), StreamChunk::ToolCallCompleted(b)
+        ] if a.name == "first" && a.arguments["value"] == 1
+            && b.name == "second" && b.arguments["value"] == 2));
+    }
+
+    #[test]
+    fn done_never_completes_pending_tools() {
+        let mut acc = OpenAiStreamAccumulator::default();
+        acc.feed_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"first"}}]}}]}"#).unwrap();
+        assert!(matches!(
+            acc.feed_data("[DONE]"),
+            Err(ModelError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn ignores_frames_after_done() {
+        let mut acc = OpenAiStreamAccumulator::default();
+        assert!(matches!(
+            &acc.feed_data("[DONE]").unwrap()[..],
+            [StreamChunk::Done(_)]
+        ));
+        assert!(acc.feed_data("[DONE]").unwrap().is_empty());
+        assert!(acc.feed_data("invalid json").unwrap().is_empty());
+    }
 
     #[test]
     fn accumulates_deepseek_reasoning_tool_calls_and_cache_usage() {
