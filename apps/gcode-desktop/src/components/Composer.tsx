@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   Square,
@@ -13,6 +13,8 @@ import {
   ImagePlus,
   X,
   Loader2,
+  Sparkles,
+  Terminal,
 } from "lucide-react";
 import { buildMediaUrl, uploadImageAttachment } from "../api";
 import type {
@@ -20,6 +22,7 @@ import type {
   PendingApprovalDto,
   PendingQuestionDto,
   ProfileItemDto,
+  SkillItemDto,
 } from "../types";
 
 interface ComposerProps {
@@ -34,6 +37,7 @@ interface ComposerProps {
   profileItems: ProfileItemDto[];
   permissionMode: string;
   reasoningEffort: string;
+  skills?: SkillItemDto[];
   onSwitchModel: (profile: string, modelId?: string) => void;
   onSwitchMode: (mode: string) => void;
   onSwitchReasoning: (effort: string) => void;
@@ -58,6 +62,81 @@ const PERMISSION_OPTIONS = [
   { id: "ask", label: "Ask", desc: "每次工具调用均需确认" },
 ];
 
+interface SlashCommandItem {
+  command: string;
+  description: string;
+  kind: "skill" | "builtin";
+  badge: string;
+  trailingSpace: boolean;
+  triggers?: string[];
+}
+
+const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
+  {
+    command: "handoff",
+    description: "生成当前会话交接摘要并开启新会话（可附带接续任务）",
+    kind: "builtin",
+    badge: "内置",
+    trailingSpace: true,
+  },
+  {
+    command: "remember",
+    description: "写入长期记忆或项目规范（例如 /remember -p 不要改某文件）",
+    kind: "builtin",
+    badge: "内置",
+    trailingSpace: true,
+  },
+  {
+    command: "forget",
+    description: "按 ID 删除指定记忆条目（例如 /forget m-1234）",
+    kind: "builtin",
+    badge: "内置",
+    trailingSpace: true,
+  },
+  {
+    command: "memory",
+    description: "查看当前已生效的长期记忆列表",
+    kind: "builtin",
+    badge: "内置",
+    trailingSpace: false,
+  },
+  {
+    command: "memory review",
+    description: "审查待确认的候选记忆收件箱",
+    kind: "builtin",
+    badge: "内置",
+    trailingSpace: false,
+  },
+  {
+    command: "memory tidy",
+    description: "整理并去重长期记忆",
+    kind: "builtin",
+    badge: "内置",
+    trailingSpace: false,
+  },
+  {
+    command: "learn",
+    description: "从当前会话提炼可复用技能或工作流规范",
+    kind: "builtin",
+    badge: "内置",
+    trailingSpace: true,
+  },
+  {
+    command: "reflect",
+    description: "复盘本会话经验教训并生成改进建议",
+    kind: "builtin",
+    badge: "内置",
+    trailingSpace: false,
+  },
+  {
+    command: "stats models",
+    description: "查看各模型调用次数与成功率统计",
+    kind: "builtin",
+    badge: "内置",
+    trailingSpace: false,
+  },
+];
+
 type OpenPopover = "model" | "reasoning" | "mode" | null;
 
 export const Composer: React.FC<ComposerProps> = ({
@@ -72,6 +151,7 @@ export const Composer: React.FC<ComposerProps> = ({
   profileItems,
   permissionMode,
   reasoningEffort,
+  skills = [],
   onSwitchModel,
   onSwitchMode,
   onSwitchReasoning,
@@ -86,9 +166,93 @@ export const Composer: React.FC<ComposerProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<OpenPopover>(null);
   const [customAnswer, setCustomAnswer] = useState("");
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const slashListRef = useRef<HTMLDivElement | null>(null);
+
+  const allSlashCommands = useMemo<SlashCommandItem[]>(() => {
+    const skillItems: SlashCommandItem[] = skills
+      .filter((s) => s.enabled !== false && s.name.trim().length > 0)
+      .map((s) => ({
+        command: s.name.trim(),
+        description: s.description || "按需加载的技能指令",
+        kind: "skill",
+        badge: s.source === "project" ? "项目技能" : "技能",
+        trailingSpace: true,
+        triggers: s.triggers,
+      }));
+    return [...skillItems, ...BUILTIN_SLASH_COMMANDS];
+  }, [skills]);
+
+  const slashQuery = useMemo<string | null>(() => {
+    if (slashDismissed || text.includes("\n")) return null;
+    const trimmedStart = text.trimStart();
+    if (!trimmedStart.startsWith("/")) return null;
+    return trimmedStart.slice(1);
+  }, [text, slashDismissed]);
+
+  const slashMatches = useMemo<SlashCommandItem[]>(() => {
+    if (slashQuery === null) return [];
+    const q = slashQuery.toLowerCase();
+    if (q.length === 0) return allSlashCommands;
+    const hasSpace = q.includes(" ");
+    const scored: { item: SlashCommandItem; score: number }[] = [];
+    for (const item of allSlashCommands) {
+      const cmd = item.command.toLowerCase();
+      if (hasSpace) {
+        if (cmd.startsWith(q) && cmd !== q) {
+          scored.push({ item, score: 0 });
+        }
+        continue;
+      }
+      if (cmd === q) {
+        scored.push({ item, score: 0 });
+      } else if (cmd.startsWith(q)) {
+        scored.push({ item, score: 1 });
+      } else if (cmd.includes(q)) {
+        scored.push({ item, score: 2 });
+      } else if (
+        item.description.toLowerCase().includes(q) ||
+        item.triggers?.some((t) => t.toLowerCase().includes(q))
+      ) {
+        scored.push({ item, score: 3 });
+      }
+    }
+    scored.sort((a, b) => a.score - b.score);
+    return scored.map((s) => s.item);
+  }, [slashQuery, allSlashCommands]);
+
+  const showSlashMenu = slashQuery !== null && slashMatches.length > 0;
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashQuery, slashMatches.length]);
+
+  useEffect(() => {
+    if (!showSlashMenu || !slashListRef.current) return;
+    const active = slashListRef.current.querySelector<HTMLElement>(
+      `[data-slash-idx="${slashIndex}"]`
+    );
+    active?.scrollIntoView({ block: "nearest" });
+  }, [slashIndex, showSlashMenu]);
+
+  const applySlashCommand = (item: SlashCommandItem) => {
+    const next = `/${item.command}${item.trailingSpace ? " " : ""}`;
+    setText(next);
+    setSlashDismissed(!item.trailingSpace);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(next.length, next.length);
+        el.style.height = "auto";
+        el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+      }
+    });
+  };
 
   useEffect(() => {
     setCustomAnswer("");
@@ -177,6 +341,40 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (showSlashMenu) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashIndex((i) => (i + 1) % slashMatches.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashIndex((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (
+        e.key === "Tab" ||
+        (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey)
+      ) {
+        const picked = slashMatches[slashIndex];
+        if (picked) {
+          // 如果用户已经完整打出了精确命令（如 `/reflect`）且按 Enter，直接发送而非再次补全
+          const exactTyped =
+            e.key === "Enter" &&
+            text.trim().toLowerCase() === `/${picked.command.toLowerCase()}`;
+          if (!exactTyped) {
+            e.preventDefault();
+            applySlashCommand(picked);
+            return;
+          }
+        }
+      }
+    }
     const mod = e.ctrlKey || e.metaKey;
     if (sendOnEnter) {
       if (e.key === "Enter" && !e.shiftKey) {
@@ -191,6 +389,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const handleInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setText(e.target.value);
+    setSlashDismissed(false);
     const el = e.target;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
@@ -320,12 +519,67 @@ export const Composer: React.FC<ComposerProps> = ({
           }}
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
-          className={`rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition focus-within:border-[var(--text-muted)] ${
+          className={`relative rounded-xl border bg-[var(--bg-elevated)] px-3.5 py-2.5 transition focus-within:border-[var(--text-muted)] ${
             dragOver
               ? "border-sky-400/70 ring-1 ring-sky-400/40"
               : "border-[var(--border-strong)]"
           }`}
         >
+          {/* 斜杠命令自动补全浮层（技能 + 内置快捷命令） */}
+          {showSlashMenu && (
+            <div className="absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] shadow-2xl">
+              <div
+                ref={slashListRef}
+                className="max-h-72 overflow-y-auto p-1.5"
+              >
+                {slashMatches.map((item, idx) => {
+                  const active = idx === slashIndex;
+                  return (
+                    <button
+                      key={`${item.kind}-${item.command}`}
+                      type="button"
+                      data-slash-idx={idx}
+                      onMouseEnter={() => setSlashIndex(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applySlashCommand(item);
+                      }}
+                      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition ${
+                        active
+                          ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60"
+                      }`}
+                    >
+                      {item.kind === "skill" ? (
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                      ) : (
+                        <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      )}
+                      <span className="shrink-0 font-mono text-sm font-medium text-[var(--text-primary)]">
+                        /{item.command}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          item.kind === "skill"
+                            ? "bg-sky-500/15 text-sky-300"
+                            : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-xs text-[var(--text-muted)]">
+                        {item.description}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-1.5 text-[11px] text-[var(--text-muted)] select-none">
+                <span>↑↓ 选择 · Tab / Enter 补全 · Esc 关闭</span>
+                <span>{slashMatches.length} 项可用</span>
+              </div>
+            </div>
+          )}
           {/* 已附带的截图缩略图（支持 Ctrl+V 贴图、拖拽或选图） */}
           {(attachedImages.length > 0 || uploadingImage) && (
             <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -384,8 +638,8 @@ export const Composer: React.FC<ComposerProps> = ({
               isRunning
                 ? "执行中… Enter 加入队列，Ctrl+Enter 立即打断"
                 : sendOnEnter
-                  ? "输入任务指令… (Enter 发送，Shift+Enter 换行，Ctrl+V 可粘贴截图)"
-                  : "输入任务指令… (Ctrl+Enter 发送，Enter 换行，Ctrl+V 可粘贴截图)"
+                  ? "输入任务指令或 / 查看命令… (Enter 发送，Shift+Enter 换行，Ctrl+V 可粘贴截图)"
+                  : "输入任务指令或 / 查看命令… (Ctrl+Enter 发送，Enter 换行，Ctrl+V 可粘贴截图)"
             }
             className="chat-user-text max-h-44 w-full resize-none bg-transparent py-1 text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none select-text"
           />

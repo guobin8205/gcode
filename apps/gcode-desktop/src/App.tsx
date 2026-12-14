@@ -1065,6 +1065,7 @@ export default function App() {
           }
           permissionMode={state.permission_mode}
           reasoningEffort={state.reasoning_effort || "auto"}
+          skills={state.skills || []}
           onSwitchModel={(p, m) => {
             void switchModel(p, m).then(refreshState);
           }}

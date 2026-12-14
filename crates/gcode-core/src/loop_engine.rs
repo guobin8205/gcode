@@ -292,10 +292,8 @@ impl AgentRuntime {
             .await;
             if let Err(error) = checkpoint {
                 let _ = tx.send(ServerNotification::StatusMessage {
-                    message: format!("无法记录回滚基线：{error:#}"),
+                    message: format!("无法记录本轮回滚基线（本轮对话已完成，仅跳过回滚点）：{error:#}"),
                 });
-                result?;
-                return Err(error);
             }
         }
         result
@@ -434,7 +432,21 @@ impl AgentRuntime {
             None
         } else {
             let root = self.workspace_root.clone();
-            tokio::task::spawn_blocking(move || capture_tree_snapshot(&root)).await??
+            match tokio::task::spawn_blocking(move || capture_tree_snapshot(&root)).await {
+                Ok(Ok(hash)) => hash,
+                Ok(Err(error)) => {
+                    let _ = tx.send(ServerNotification::StatusMessage {
+                        message: format!("已跳过本轮 Git 回滚快照（不影响对话）：{error:#}"),
+                    });
+                    None
+                }
+                Err(error) => {
+                    let _ = tx.send(ServerNotification::StatusMessage {
+                        message: format!("已跳过本轮 Git 回滚快照（不影响对话）：{error}"),
+                    });
+                    None
+                }
+            }
         };
         if cancel.is_cancelled() {
             return Ok(());

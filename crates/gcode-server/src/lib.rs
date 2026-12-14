@@ -1113,7 +1113,6 @@ pub async fn start_server(
         .default_mode
         .as_deref()
         .and_then(PermissionMode::parse)
-        .filter(|mode| *mode != PermissionMode::Yolo)
         .unwrap_or_default();
     let initial_effort = gcode_cfg
         .default_reasoning_effort
@@ -1724,9 +1723,7 @@ async fn post_mode(
 ) -> impl IntoResponse {
     if let Some(m) = PermissionMode::parse(&req.mode) {
         *state.global_mode.write().unwrap() = m;
-        if m != PermissionMode::Yolo {
-            persist_global_preferences(None, None, Some(m.label().to_string()), None);
-        }
+        persist_global_preferences(None, None, Some(m.label().to_string()), None);
         for actor in state.sessions.read().await.values() {
             if actor.follows_global_mode {
                 actor.policy.set_mode(m);
