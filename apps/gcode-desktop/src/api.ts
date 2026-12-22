@@ -53,6 +53,27 @@ export async function pickWorkspaceFolder(): Promise<string | null> {
   }
 }
 
+/** 发送系统原生桌面通知（Windows Toast / 浏览器 Notification 回退）。 */
+export async function sendDesktopNotification(title: string, body: string): Promise<void> {
+  if (!title.trim() && !body.trim()) return;
+  if (isTauriEnv()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("send_desktop_notification", { title, body });
+    } catch {
+      // 忽略通知发送失败，不影响主流程
+    }
+    return;
+  }
+  if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+    try {
+      new Notification(title, { body });
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export async function windowMinimize(): Promise<void> {
   if (!isTauriEnv()) return;
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -373,6 +394,34 @@ export interface WebPreviewDto {
   title: string;
   markdown: string;
   truncated: boolean;
+}
+
+export interface PickedElementDto {
+  url: string;
+  tag: string;
+  selector: string;
+  text: string;
+  html: string;
+  width: number;
+  height: number;
+  styles: Record<string, string>;
+}
+
+export interface PollWebPickResp {
+  status: "waiting" | "picked" | "cancelled";
+  element?: PickedElementDto;
+}
+
+export async function setEmbeddedWebPicker(tabId: string, enabled: boolean): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("set_embedded_web_picker", { tabId, enabled });
+}
+
+export async function pollEmbeddedWebPick(tabId: string): Promise<PollWebPickResp> {
+  if (!isTauriEnv()) return { status: "waiting" };
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<PollWebPickResp>("poll_embedded_web_pick", { tabId });
 }
 
 export async function fetchWebPreview(url: string): Promise<WebPreviewDto> {

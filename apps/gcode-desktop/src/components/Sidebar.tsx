@@ -23,9 +23,14 @@ import {
   Trash2,
   MessageSquare,
   CalendarClock,
+  BellRing,
+  AlertTriangle,
+  ShieldAlert,
+  HelpCircle,
 } from "lucide-react";
 import { isTauriEnv, pickWorkspaceFolder } from "../api";
 import type {
+  AutomationTaskDto,
   ProjectThreadsDto,
   RecentThreadDto,
   RunningSessionDto,
@@ -45,6 +50,7 @@ interface SidebarProps {
   automationsCount: number;
   automationsRunningCount: number;
   automationsOpen: boolean;
+  automations?: AutomationTaskDto[];
   onOpenAutomations: () => void;
   onNewSession: (workspace?: string) => void;
   onOpenSession: (workspace: string, sessionId: string) => void;
@@ -100,6 +106,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   automationsCount,
   automationsRunningCount,
   automationsOpen,
+  automations = [],
   onOpenAutomations,
   onNewSession,
   onOpenSession,
@@ -186,6 +193,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }
   const getRunningInfo = (ws: string, sid: string) =>
     runningByKey.get(`${ws.toLowerCase()}::${sid}`);
+
+  const pendingAttentionSessions = runningSessions.filter((r) => r.has_pending_input);
+  const failedAutomations = automations.filter(
+    (a) => a.enabled && a.last_status === "failed"
+  );
+  const attentionCount = pendingAttentionSessions.length + failedAutomations.length;
+
+  const lookupSessionDisplay = (ws: string, sid: string) => {
+    const wsLower = ws.toLowerCase();
+    for (const proj of effectiveProjects) {
+      if (proj.path.toLowerCase() === wsLower) {
+        const found = proj.sessions.find((s) => s.session_id === sid);
+        if (found) {
+          return {
+            projectName: proj.name,
+            title: (found.title || found.preview || sid).trim(),
+          };
+        }
+        return { projectName: proj.name, title: sid };
+      }
+    }
+    const recent = effectiveRecent.find(
+      (r) => r.workspace.toLowerCase() === wsLower && r.session_id === sid
+    );
+    if (recent) {
+      return {
+        projectName: recent.workspace_name,
+        title: (recent.title || recent.preview || sid).trim(),
+      };
+    }
+    const fallbackName = ws.split(/[\\/]/).filter(Boolean).pop() || ws;
+    return { projectName: fallbackName, title: sid };
+  };
 
   const handleAddProject = async () => {
     if (isTauriEnv()) {
@@ -325,6 +365,73 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <X className="h-4 w-4" />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* 待你处理（Needs You）：汇总等待审批/提问的会话与失败定时任务，一键直达 */}
+      {attentionCount > 0 && (
+        <div className="mx-2 mt-2 rounded-lg border border-amber-500/35 bg-amber-500/8 p-2 space-y-1.5">
+          <div className="flex items-center justify-between px-1">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300">
+              <BellRing className="h-3.5 w-3.5 animate-pulse" />
+              <span>待你处理</span>
+            </div>
+            <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+              {attentionCount}
+            </span>
+          </div>
+          <div className="space-y-1">
+            {pendingAttentionSessions.map((item) => {
+              const info = lookupSessionDisplay(item.workspace, item.session_id);
+              const isApproval = item.pending_kind === "approval";
+              return (
+                <button
+                  key={`${item.workspace}::${item.session_id}`}
+                  onClick={() => onOpenSession(item.workspace, item.session_id)}
+                  className="flex w-full items-start gap-2 rounded-md border border-amber-500/20 bg-[var(--bg-elevated)]/85 px-2 py-1.5 text-left transition hover:border-amber-400/50 hover:bg-[var(--bg-hover)]"
+                  title={`${info.projectName} · ${info.title}`}
+                >
+                  {isApproval ? (
+                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  ) : (
+                    <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                        {info.title}
+                      </span>
+                      <span className="shrink-0 rounded bg-[var(--bg-surface)] px-1 text-[10px] text-[var(--text-muted)]">
+                        {info.projectName}
+                      </span>
+                    </div>
+                    <div className="truncate text-[11px] text-amber-300/90">
+                      {item.pending_summary ||
+                        (isApproval ? "等待工具权限确认" : "等待你的回复")}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+            {failedAutomations.map((task) => (
+              <button
+                key={task.id}
+                onClick={onOpenAutomations}
+                className="flex w-full items-start gap-2 rounded-md border border-red-500/25 bg-[var(--bg-elevated)]/85 px-2 py-1.5 text-left transition hover:border-red-400/50 hover:bg-[var(--bg-hover)]"
+                title={task.recent_runs?.[0]?.error || "定时任务执行失败"}
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs font-medium text-[var(--text-primary)]">
+                    {task.name}
+                  </div>
+                  <div className="truncate text-[11px] text-red-300/90">
+                    定时任务上次执行失败，点击查看
+                  </div>
+                </div>
+              </button>
+            ))}
           </div>
         </div>
       )}

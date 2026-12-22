@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Radio, Hand, Eye, RefreshCw, Link2, AlertCircle } from "lucide-react";
+import { Radio, Hand, Eye, RefreshCw, Link2, AlertCircle, Crosshair } from "lucide-react";
+import type { PickedElementDto } from "../api";
 
 const LAST_LIVE_URL_KEY = "gcode:lastLiveUrl";
 const DEFAULT_LIVE_URL = "http://127.0.0.1:18765/live.mjpeg";
@@ -61,6 +62,7 @@ interface LivePreviewViewProps {
   initialUrl: string;
   inputUrl?: string;
   onUrlChange?: (nextUrl: string) => void;
+  onPickElement?: (element: PickedElementDto) => void;
 }
 
 /**
@@ -73,12 +75,14 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
   initialUrl,
   inputUrl,
   onUrlChange,
+  onPickElement,
 }) => {
   const resolvedInit = normalizeLiveUrl(initialUrl || loadLastLiveUrl());
   const [urlInput, setUrlInput] = useState<string>(resolvedInit);
   const [activeUrl, setActiveUrl] = useState<string>(resolvedInit);
   const [showUrlBar, setShowUrlBar] = useState<boolean>(false);
   const [interactive, setInteractive] = useState<boolean>(false);
+  const [picking, setPicking] = useState<boolean>(false);
   const [connected, setConnected] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [retryToken, setRetryToken] = useState<number>(1);
@@ -120,6 +124,11 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
 
   const resolvedMetaUrl = useMemo(
     () => (activeUrl ? deriveEndpoint(activeUrl, "/live.meta") : ""),
+    [activeUrl]
+  );
+
+  const resolvedPickUrl = useMemo(
+    () => (activeUrl ? deriveEndpoint(activeUrl, "/live.pick") : ""),
     [activeUrl]
   );
 
@@ -288,8 +297,119 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
     [resolvedInputUrl]
   );
 
+  const pickAtPoint = useCallback(
+    async (nx: number, ny: number) => {
+      const img = imgRef.current;
+      const w = meta?.width || img?.naturalWidth || 0;
+      const h = meta?.height || img?.naturalHeight || 0;
+      const px = w > 0 ? Math.round(nx * w) : 0;
+      const py = h > 0 ? Math.round(ny * h) : 0;
+
+      const buildFallback = (): PickedElementDto => ({
+        url: activeUrl,
+        tag: "live-point",
+        selector: w > 0 ? `@(${px}, ${py})` : `@(${(nx * 100).toFixed(1)}%, ${(ny * 100).toFixed(1)}%)`,
+        text: `画面坐标 (${px}, ${py})`,
+        width: w,
+        height: h,
+        html: JSON.stringify({ x: px, y: py, nx, ny, frameWidth: w, frameHeight: h }, null, 2),
+        styles: {
+          coord: `(${px}, ${py})`,
+          normalized: `(${(nx * 100).toFixed(1)}%, ${(ny * 100).toFixed(1)}%)`,
+        },
+      });
+
+      setLastAction(`拾取 (${px}, ${py})…`);
+      if (!resolvedPickUrl || !isLocalHttpUrl(resolvedPickUrl)) {
+        onPickElement?.(buildFallback());
+        setPicking(false);
+        return;
+      }
+
+      try {
+        const ctrl = new AbortController();
+        const tid = window.setTimeout(() => ctrl.abort(), 3000);
+        const resp = await fetch(resolvedPickUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ nx, ny, x: px, y: py, width: w, height: h }),
+          signal: ctrl.signal,
+        });
+        window.clearTimeout(tid);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = (await resp.json()) as Record<string, unknown>;
+        const el = ((data.element as Record<string, unknown> | undefined) ?? data) as Record<
+          string,
+          unknown
+        >;
+        if (data.ok === false || (!el.selector && !el.name && !el.cname && !el.tag && !el.path)) {
+          throw new Error("未命中节点");
+        }
+        const tag = String(el.tag || el.cname || el.type || "Node");
+        const selector = String(
+          el.selector ||
+            [el.cname, el.member || el.name].filter(Boolean).join(".") ||
+            el.path ||
+            tag
+        );
+        const text = String(el.text || "");
+        const ew = Number(el.width ?? el.w ?? 0) || 0;
+        const eh = Number(el.height ?? el.h ?? 0) || 0;
+        const styles: Record<string, string> = {};
+        if (el.x !== undefined && el.y !== undefined) {
+          styles.pos = `(${el.x}, ${el.y})`;
+        } else {
+          styles.pos = `(${px}, ${py})`;
+        }
+        if (el.z !== undefined || el.zOrder !== undefined) {
+          styles.zOrder = String(el.z ?? el.zOrder);
+        }
+        if (el.member) styles.member = String(el.member);
+        if (el.img) styles.img = String(el.img);
+        if (el.path) styles.path = String(el.path);
+        if (el.styles && typeof el.styles === "object") {
+          for (const [k, v] of Object.entries(el.styles as Record<string, unknown>)) {
+            if (v !== undefined && v !== null) styles[k] = String(v);
+          }
+        }
+        if (el.meta && typeof el.meta === "object") {
+          for (const [k, v] of Object.entries(el.meta as Record<string, unknown>)) {
+            if (v !== undefined && v !== null) styles[k] = String(v);
+          }
+        }
+        const picked: PickedElementDto = {
+          url: activeUrl,
+          tag,
+          selector,
+          text,
+          width: Math.round(ew),
+          height: Math.round(eh),
+          html: typeof el.html === "string" ? el.html : JSON.stringify(el, null, 2),
+          styles,
+        };
+        setLastAction(`已拾取 ${selector}`);
+        onPickElement?.(picked);
+      } catch {
+        setLastAction(`服务端未实现 /live.pick，已拾取坐标 (${px}, ${py})`);
+        onPickElement?.(buildFallback());
+      } finally {
+        setPicking(false);
+      }
+    },
+    [activeUrl, meta, onPickElement, resolvedPickUrl]
+  );
+
   const onPointerDown = (e: React.PointerEvent<HTMLImageElement>) => {
-    if (!interactive || e.button !== 0) return;
+    if (e.button !== 0) return;
+    if (picking) {
+      const pos = computeNormalized(e.clientX, e.clientY);
+      if (!pos) return;
+      e.preventDefault();
+      pushRipple(pos.localX, pos.localY, "drag");
+      void pickAtPoint(pos.nx, pos.ny);
+      return;
+    }
+    if (!interactive) return;
     const pos = computeNormalized(e.clientX, e.clientY);
     if (!pos) return;
     e.preventDefault();
@@ -365,9 +485,41 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {onPickElement && (
+            <button
+              type="button"
+              onClick={() => {
+                setPicking((v) => {
+                  const next = !v;
+                  if (next) setInteractive(false);
+                  return next;
+                });
+              }}
+              title={
+                picking
+                  ? "取消元素拾取"
+                  : "拾取画面元素（调用 /live.pick 获取节点信息，未实现时自动拾取坐标）"
+              }
+              className={`flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition ${
+                picking
+                  ? "border-sky-400/70 bg-sky-500/20 text-sky-300"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              }`}
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              <span>{picking ? "拾取中…" : "拾取元素"}</span>
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => setInteractive((v) => !v)}
+            onClick={() => {
+              setInteractive((v) => {
+                const next = !v;
+                if (next) setPicking(false);
+                return next;
+              });
+            }}
             title={interactive ? "点击切回仅观看模式" : "点击开启人机共享操作（可点/拖画面）"}
             className={`flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition ${
               interactive
@@ -428,7 +580,11 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
       {/* 画面主容器（无内边距，横向/纵向撑满保持比例） */}
       <div
         className={`relative flex flex-1 min-h-0 items-center justify-center overflow-hidden bg-black ${
-          interactive ? "ring-2 ring-inset ring-emerald-500/60" : ""
+          picking
+            ? "ring-2 ring-inset ring-sky-400/70"
+            : interactive
+              ? "ring-2 ring-inset ring-emerald-500/60"
+              : ""
         }`}
       >
         {!streamSrc ? (
@@ -456,7 +612,7 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
               onPointerDown={onPointerDown}
               onPointerUp={onPointerUp}
               className={`h-full w-full object-contain select-none ${
-                interactive ? "cursor-crosshair" : "cursor-default"
+                picking || interactive ? "cursor-crosshair" : "cursor-default"
               }`}
             />
 
@@ -489,10 +645,23 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
               connected ? "bg-emerald-400" : "bg-amber-400 animate-pulse"
             }`}
           />
-          <span>{connected ? (interactive ? "LIVE · 人机共享" : "LIVE · 仅观看") : "等待 CLI 重连…"}</span>
+          <span>
+            {connected
+              ? picking
+                ? "LIVE · 拾取元素"
+                : interactive
+                  ? "LIVE · 人机共享"
+                  : "LIVE · 仅观看"
+              : "等待 CLI 重连…"}
+          </span>
         </span>
         <span className="truncate text-[var(--text-secondary)]">
-          {lastAction || (interactive ? "点击或拖拽画面直接操作" : "")}
+          {lastAction ||
+            (picking
+              ? "点击画面任意元素提取节点信息"
+              : interactive
+                ? "点击或拖拽画面直接操作"
+                : "")}
         </span>
       </div>
     </div>

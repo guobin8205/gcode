@@ -21,6 +21,7 @@ import {
   forkTurn,
   type GitChangesResp,
   type MemoryInboxItemDto,
+  type PickedElementDto,
   openSession,
   pickWorkspaceFolder,
   pinSession,
@@ -30,6 +31,7 @@ import {
   runAutomationNow,
   saveAutomation,
   saveModelProfile,
+  sendDesktopNotification,
   sendPrompt,
   setWorkspaceTrust,
   submitApproval,
@@ -51,6 +53,7 @@ import { Composer } from "./components/Composer";
 import type { MediaPreviewItem, MediaPreviewTab } from "./components/MediaPreviewPanel";
 import { PanelBoundary } from "./components/ErrorBoundary";
 import { StatusBar } from "./components/StatusBar";
+import { QuickOpenModal, type QuickOpenAction } from "./components/QuickOpenModal";
 import type { SettingsTab } from "./components/SettingsModal";
 import type {
   AppStateSnapshot,
@@ -168,6 +171,13 @@ export default function App() {
   const [settingsVisited, setSettingsVisited] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [automationsOpen, setAutomationsOpen] = useState(false);
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [composerDraft, setComposerDraft] = useState<{
+    id: number;
+    text: string;
+    mode?: "append" | "replace";
+  } | null>(null);
+  const [pickedElements, setPickedElements] = useState<PickedElementDto[]>([]);
   const [automations, setAutomations] = useState<AutomationTaskDto[]>([]);
   const [quotas, setQuotas] = useState<QuotaItemDto[]>([]);
   const [quotasLoading, setQuotasLoading] = useState(false);
@@ -257,6 +267,9 @@ export default function App() {
         e.preventDefault();
         setSettingsTab("general");
         setSettingsOpen((v) => !v);
+      } else if (mod && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setQuickOpen((v) => !v);
       } else if (mod && e.key.toLowerCase() === "n") {
         e.preventDefault();
         void createNewSession().then(refreshState);
@@ -280,6 +293,8 @@ export default function App() {
           showToast("界面缩放已重置为 100%");
           return { ...prev, uiScale: 100 };
         });
+      } else if (e.key === "Escape" && quickOpen) {
+        setQuickOpen(false);
       } else if (e.key === "Escape" && settingsOpen) {
         setSettingsOpen(false);
       }
@@ -290,7 +305,7 @@ export default function App() {
       window.removeEventListener("contextmenu", onContextMenu);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [settingsOpen]);
+  }, [settingsOpen, quickOpen]);
 
   // 侧边栏拖拽调宽
   useEffect(() => {
@@ -322,9 +337,33 @@ export default function App() {
     }
   }, []);
 
+  const prevAutomationStatusRef = useRef<Map<string, string | null>>(new Map());
+
   const refreshAutomations = useCallback(async () => {
     try {
       const list = await fetchAutomations();
+      const prevMap = prevAutomationStatusRef.current;
+      if (prevMap.size > 0) {
+        for (const task of list) {
+          const prevStatus = prevMap.get(task.id);
+          if (prevStatus === "running" && task.last_status === "success") {
+            void sendDesktopNotification(
+              `gcode 定时任务已完成 · ${task.name}`,
+              task.recent_runs?.[0]?.summary?.slice(0, 100) || "点击回到 gcode 查看结果"
+            );
+          } else if (prevStatus === "running" && task.last_status === "failed") {
+            void sendDesktopNotification(
+              `gcode 定时任务失败 · ${task.name}`,
+              task.recent_runs?.[0]?.error?.slice(0, 100) || "请打开定时任务面板查看详情"
+            );
+          }
+        }
+      }
+      const nextMap = new Map<string, string | null>();
+      for (const task of list) {
+        nextMap.set(task.id, task.last_status ?? null);
+      }
+      prevAutomationStatusRef.current = nextMap;
       setAutomations(list);
     } catch {
       // ignore
@@ -433,14 +472,28 @@ export default function App() {
         if (isOtherSession) {
           if (notif.type === "approval_required") {
             showToast("有后台会话等待工具权限确认");
+            void sendDesktopNotification(
+              "gcode · 需要权限确认",
+              `后台会话请求执行 ${notif.tool_name}`
+            );
             void refreshState();
           } else if (notif.type === "question_required") {
             showToast("有后台会话等待你回答问题");
+            void sendDesktopNotification(
+              "gcode · 等待你的回复",
+              notif.question.slice(0, 100)
+            );
             void refreshState();
           } else if (
             notif.type === "task_finished" ||
             (notif.type === "event_appended" && notif.event.kind.type === "turn_started")
           ) {
+            if (notif.type === "task_finished") {
+              void sendDesktopNotification(
+                "gcode · 后台任务已完成",
+                "点击回到 gcode 查看执行结果"
+              );
+            }
             void refreshState();
           } else if (notif.type === "status_message") {
             showToast(notif.message);
@@ -452,6 +505,9 @@ export default function App() {
           case "task_finished":
             resetStream();
             setActiveTool(null);
+            if (!document.hasFocus()) {
+              void sendDesktopNotification("gcode · 任务已完成", "回到 gcode 查看最新回复");
+            }
             if (notif.workspace && notif.session_id && currentSessionIdRef.current === notif.session_id) {
               void refreshSnapshot({ workspace: notif.workspace, sessionId: notif.session_id });
             } else {
@@ -476,6 +532,12 @@ export default function App() {
             setActiveTool({ toolName: notif.tool_name, action: notif.action });
             break;
           case "approval_required":
+            if (!document.hasFocus()) {
+              void sendDesktopNotification(
+                "gcode · 需要权限确认",
+                `当前会话请求执行 ${notif.tool_name}`
+              );
+            }
             setState((prev) =>
               prev
                 ? {
@@ -490,6 +552,12 @@ export default function App() {
             );
             break;
           case "question_required":
+            if (!document.hasFocus()) {
+              void sendDesktopNotification(
+                "gcode · 等待你的回复",
+                notif.question.slice(0, 100)
+              );
+            }
             setState((prev) =>
               prev
                 ? {
@@ -845,6 +913,7 @@ export default function App() {
               automations.filter((t) => t.last_status === "running").length
             }
             automationsOpen={automationsOpen}
+            automations={automations}
             onOpenAutomations={() => {
               setAutomationsOpen(true);
               void refreshAutomations();
@@ -1066,6 +1135,12 @@ export default function App() {
           permissionMode={state.permission_mode}
           reasoningEffort={state.reasoning_effort || "auto"}
           skills={state.skills || []}
+          externalDraft={composerDraft}
+          pickedElements={pickedElements}
+          onRemovePickedElement={(idx) =>
+            setPickedElements((prev) => prev.filter((_, i) => i !== idx))
+          }
+          onClearPickedElements={() => setPickedElements([])}
           onSwitchModel={(p, m) => {
             void switchModel(p, m).then(refreshState);
           }}
@@ -1112,7 +1187,7 @@ export default function App() {
             tabs={currentPreviewState.tabs}
             activeTabId={activePreviewTab.id}
             width={mediaPreviewWidth}
-            suspended={settingsOpen || automationsOpen || quotaPopoverOpen}
+            suspended={settingsOpen || automationsOpen || quotaPopoverOpen || quickOpen}
             onSelectTab={selectPreviewTab}
             onCloseTab={closePreviewTab}
             onOpenTab={openPreviewTab}
@@ -1120,6 +1195,10 @@ export default function App() {
             onResizeWidth={handleResizePreviewWidth}
             onRevealPath={(p) => {
               void revealInExplorer(p, true);
+            }}
+            onPickElement={(el) => {
+              setPickedElements((prev) => [...prev, el]);
+              showToast(`已拾取 <${el.tag}> 元素卡片（同时已复制）`);
             }}
             onCloseAll={closeAllPreviewTabs}
           />
@@ -1133,6 +1212,10 @@ export default function App() {
             loading={changesLoading}
             onRefresh={() => void refreshGitChanges()}
             onClose={() => setChangesOpen(false)}
+            onSendFeedback={(feedback) => {
+              void handleSend(feedback, false);
+              showToast("已将 Diff 批注发送给当前会话");
+            }}
           />
         </PanelBoundary>
       )}
@@ -1174,6 +1257,60 @@ export default function App() {
         onOpenAppearance={() => {
           setSettingsTab("general");
           setSettingsOpen(true);
+        }}
+      />
+
+      <QuickOpenModal
+        open={quickOpen}
+        projects={state.projects || []}
+        recentThreads={state.recent_threads || []}
+        skills={state.skills || []}
+        automations={automations}
+        onClose={() => setQuickOpen(false)}
+        onSelect={(action: QuickOpenAction) => {
+          switch (action.type) {
+            case "open_session":
+              setAutomationsOpen(false);
+              setPendingMessages([]);
+              void openSession(action.workspace, action.sessionId).then(refreshState);
+              break;
+            case "switch_workspace":
+              setAutomationsOpen(false);
+              setPendingMessages([]);
+              void switchWorkspace(action.path).then(refreshState);
+              break;
+            case "insert_skill":
+              setAutomationsOpen(false);
+              setComposerDraft({
+                id: Date.now(),
+                text: `/${action.name} `,
+                mode: "replace",
+              });
+              break;
+            case "open_automations":
+              setAutomationsOpen(true);
+              void refreshAutomations();
+              break;
+            case "new_session":
+              setAutomationsOpen(false);
+              setPendingMessages([]);
+              void createNewSession().then(refreshState);
+              break;
+            case "toggle_changes":
+              setChangesOpen((v) => !v);
+              void refreshGitChanges();
+              break;
+            case "open_inbox":
+              void openMemoryInboxPanel();
+              break;
+            case "open_settings":
+              setSettingsTab("general");
+              setSettingsOpen(true);
+              break;
+            case "compact":
+              void compactContext().then(refreshState);
+              break;
+          }
         }}
       />
 

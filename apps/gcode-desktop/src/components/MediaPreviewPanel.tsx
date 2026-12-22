@@ -20,6 +20,7 @@ import {
   Globe,
   ExternalLink,
   RefreshCw,
+  Crosshair,
 } from "lucide-react";
 import {
   extractEmbeddedWebReader,
@@ -28,10 +29,13 @@ import {
   hideEmbeddedWeb,
   isTauriEnv,
   openExternalUrl,
+  pollEmbeddedWebPick,
   reloadEmbeddedWeb,
   resizeEmbeddedWeb,
+  setEmbeddedWebPicker,
   showEmbeddedWeb,
   type FilePreviewDto,
+  type PickedElementDto,
   type WebPreviewDto,
 } from "../api";
 import { LivePreviewView } from "./LivePreviewView";
@@ -62,6 +66,7 @@ interface MediaPreviewPanelProps {
   onUpdateTab?: (id: string, patch: Partial<MediaPreviewItem>) => void;
   onResizeWidth: (next: number) => void;
   onRevealPath?: (path: string) => void;
+  onPickElement?: (element: PickedElementDto) => void;
   onCloseAll: () => void;
 }
 
@@ -102,6 +107,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
   onUpdateTab,
   onResizeWidth,
   onRevealPath,
+  onPickElement,
   onCloseAll,
 }) => {
   const item = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
@@ -120,6 +126,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
     isTauriEnv() ? "browser" : "reader"
   );
   const [embeddedError, setEmbeddedError] = useState<string | null>(null);
+  const [pickerActive, setPickerActive] = useState(false);
   const [mdRawMode, setMdRawMode] = useState(false);
   const targetLineRef = useRef<HTMLDivElement | null>(null);
   const webHostRef = useRef<HTMLDivElement | null>(null);
@@ -187,6 +194,55 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
       window.removeEventListener("resize", syncResize);
     };
   }, [useEmbeddedBrowser, suspended, item.id, item.src, width]);
+
+  // Design Mode：轮询 WebView2 元素拾取结果
+  useEffect(() => {
+    if (!pickerActive || !useEmbeddedBrowser || suspended) return;
+    let cancelled = false;
+    const formatPicked = (el: PickedElementDto) => {
+      const styleEntries = Object.entries(el.styles || {})
+        .filter(([, v]) => v && v !== "none" && v !== "0px" && v !== "rgba(0, 0, 0, 0)")
+        .map(([k, v]) => `${k}: ${v}`)
+        .join("; ");
+      const lines = [
+        `[页面元素 · ${el.url}]`,
+        `- 选择器：\`${el.selector || el.tag}\`（${el.width}×${el.height}）`,
+      ];
+      if (el.text) lines.push(`- 文本：${el.text.replace(/\s+/g, " ").slice(0, 180)}`);
+      if (styleEntries) lines.push(`- 样式：\`${styleEntries}\``);
+      lines.push("```html", el.html, "```");
+      return lines.join("\n");
+    };
+    const timer = window.setInterval(() => {
+      void pollEmbeddedWebPick(item.id)
+        .then((res) => {
+          if (cancelled) return;
+          if (res.status === "picked" && res.element) {
+            setPickerActive(false);
+            const md = formatPicked(res.element);
+            void navigator.clipboard?.writeText(md).catch(() => {});
+            onPickElement?.(res.element);
+          } else if (res.status === "cancelled") {
+            setPickerActive(false);
+          }
+        })
+        .catch(() => {
+          // 忽略页面跳转中的瞬时轮询错误
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [pickerActive, useEmbeddedBrowser, suspended, item.id, onPickElement]);
+
+  // 切换标签或模式时关闭拾取态
+  useEffect(() => {
+    if (pickerActive && (!useEmbeddedBrowser || suspended)) {
+      setPickerActive(false);
+      void setEmbeddedWebPicker(item.id, false).catch(() => {});
+    }
+  }, [pickerActive, useEmbeddedBrowser, suspended, item.id]);
 
   // 切换不同媒体或文件时重置状态并加载文本/阅读版网页内容
   useEffect(() => {
@@ -462,6 +518,31 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
 
           {isWebKind && (
             <>
+              {useEmbeddedBrowser && onPickElement && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !pickerActive;
+                    setPickerActive(next);
+                    void setEmbeddedWebPicker(item.id, next).catch(() => {
+                      setPickerActive(false);
+                    });
+                  }}
+                  title={
+                    pickerActive
+                      ? "退出元素拾取模式（或在网页内按 Esc）"
+                      : "Design Mode：点击网页任意元素提取 DOM/样式并插入对话框"
+                  }
+                  className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition ${
+                    pickerActive
+                      ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/50"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Crosshair className="h-3.5 w-3.5" />
+                  <span>{pickerActive ? "拾取中…" : "拾取元素"}</span>
+                </button>
+              )}
               {isTauriEnv() && (
                 <button
                   type="button"
@@ -572,6 +653,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
             onUrlChange={(nextUrl) =>
               onUpdateTab?.(item.id, { src: nextUrl, label: nextUrl || "Live 实时预览" })
             }
+            onPickElement={onPickElement}
           />
         ) : item.kind === "web" ? (
           useEmbeddedBrowser ? (

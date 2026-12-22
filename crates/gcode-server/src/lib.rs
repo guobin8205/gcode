@@ -125,6 +125,8 @@ pub struct RunningSessionDto {
     pub workspace: String,
     pub session_id: String,
     pub has_pending_input: bool,
+    pub pending_kind: Option<String>,
+    pub pending_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -409,11 +411,9 @@ async fn spawn_session_actor(
 
     let mode = mode_override.unwrap_or_else(|| *state.global_mode.read().unwrap());
     runtime.policy.set_mode(mode);
-    if mode_override.is_some() {
-        runtime.max_steps_per_turn = match runtime.max_steps_per_turn {
-            0 => 32,
-            configured => configured.min(32),
-        };
+    if mode_override.is_some() && runtime.max_steps_per_turn == 0 {
+        // 无人值守定时任务保留防失控兜底上限（128 步），同时尊重用户在 config.toml 显式配置的 max_steps_per_turn
+        runtime.max_steps_per_turn = 128;
     }
     runtime.reasoning_effort = state.global_effort.clone();
 
@@ -1223,11 +1223,23 @@ async fn get_state(
                     || live.pending_approval.is_some()
                     || live.pending_question.is_some())
             {
+                let (pending_kind, pending_summary) = if let Some(ref appr) = live.pending_approval {
+                    (
+                        Some("approval".to_string()),
+                        Some(format!("权限确认 · {}", appr.tool_name)),
+                    )
+                } else if let Some(ref q) = live.pending_question {
+                    let preview: String = q.question.chars().take(60).collect();
+                    (Some("question".to_string()), Some(preview))
+                } else {
+                    (None, None)
+                };
                 running_sessions.push(RunningSessionDto {
                     workspace: ws.display().to_string(),
                     session_id: sid.clone(),
-                    has_pending_input: live.pending_approval.is_some()
-                        || live.pending_question.is_some(),
+                    has_pending_input: pending_kind.is_some(),
+                    pending_kind,
+                    pending_summary,
                 });
             }
         }

@@ -15,8 +15,14 @@ import {
   Loader2,
   Sparkles,
   Terminal,
+  Crosshair,
+  ChevronRight,
 } from "lucide-react";
-import { buildMediaUrl, uploadImageAttachment } from "../api";
+import {
+  buildMediaUrl,
+  uploadImageAttachment,
+  type PickedElementDto,
+} from "../api";
 import type {
   ImageAttachment,
   PendingApprovalDto,
@@ -38,6 +44,10 @@ interface ComposerProps {
   permissionMode: string;
   reasoningEffort: string;
   skills?: SkillItemDto[];
+  externalDraft?: { id: number; text: string; mode?: "append" | "replace" } | null;
+  pickedElements?: PickedElementDto[];
+  onRemovePickedElement?: (index: number) => void;
+  onClearPickedElements?: () => void;
   onSwitchModel: (profile: string, modelId?: string) => void;
   onSwitchMode: (mode: string) => void;
   onSwitchReasoning: (effort: string) => void;
@@ -152,6 +162,10 @@ export const Composer: React.FC<ComposerProps> = ({
   permissionMode,
   reasoningEffort,
   skills = [],
+  externalDraft = null,
+  pickedElements = [],
+  onRemovePickedElement,
+  onClearPickedElements,
   onSwitchModel,
   onSwitchMode,
   onSwitchReasoning,
@@ -168,6 +182,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [customAnswer, setCustomAnswer] = useState("");
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [expandedElementIdx, setExpandedElementIdx] = useState<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -258,6 +273,26 @@ export const Composer: React.FC<ComposerProps> = ({
     setCustomAnswer("");
   }, [pendingQuestion?.call_id]);
 
+  useEffect(() => {
+    if (!externalDraft || !externalDraft.text) return;
+    setText((prev) => {
+      if (externalDraft.mode === "replace" || !prev.trim()) {
+        return externalDraft.text;
+      }
+      return `${prev.trimEnd()}\n\n${externalDraft.text}`;
+    });
+    setSlashDismissed(true);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.style.height = "auto";
+        el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+      }
+    });
+  }, [externalDraft]);
+
   const readAndUploadImages = async (files: File[]) => {
     const imgs = files.filter((f) => f.type.startsWith("image/"));
     if (imgs.length === 0) return;
@@ -329,12 +364,39 @@ export const Composer: React.FC<ComposerProps> = ({
     };
   }, [openMenu]);
 
+  const formatPickedElementsMarkdown = (elements: PickedElementDto[]) =>
+    elements
+      .map((el) => {
+        const styleEntries = Object.entries(el.styles || {})
+          .filter(([, v]) => v && v !== "none" && v !== "0px" && v !== "rgba(0, 0, 0, 0)")
+          .map(([k, v]) => `${k}: ${v}`)
+          .join("; ");
+        const lines = [
+          `[页面元素 · ${el.url}]`,
+          `- 选择器：\`${el.selector || el.tag}\`（${el.width}×${el.height}）`,
+        ];
+        if (el.text) lines.push(`- 文本：${el.text.replace(/\s+/g, " ").slice(0, 180)}`);
+        if (styleEntries) lines.push(`- 样式：\`${styleEntries}\``);
+        lines.push("```html", el.html, "```");
+        return lines.join("\n");
+      })
+      .join("\n\n");
+
   const handleSubmit = (interrupt = false) => {
     const trimmed = text.trim();
-    if (!trimmed && attachedImages.length === 0) return;
-    onSend(trimmed, interrupt, attachedImages.length > 0 ? attachedImages : undefined);
+    if (!trimmed && attachedImages.length === 0 && pickedElements.length === 0) return;
+    let finalPrompt = trimmed;
+    if (pickedElements.length > 0) {
+      const block = formatPickedElementsMarkdown(pickedElements);
+      finalPrompt = trimmed
+        ? `${trimmed}\n\n${block}`
+        : `请分析以下页面元素：\n\n${block}`;
+    }
+    onSend(finalPrompt, interrupt, attachedImages.length > 0 ? attachedImages : undefined);
     setText("");
     setAttachedImages([]);
+    setExpandedElementIdx(null);
+    onClearPickedElements?.();
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
@@ -580,6 +642,111 @@ export const Composer: React.FC<ComposerProps> = ({
               </div>
             </div>
           )}
+          {/* 已拾取的网页元素可视化卡片（点击可展开查看样式与 HTML） */}
+          {pickedElements.length > 0 && (
+            <div className="mb-2 space-y-1.5">
+              {pickedElements.map((el, idx) => {
+                const expanded = expandedElementIdx === idx;
+                let host = "";
+                try {
+                  host = new URL(el.url).host;
+                } catch {
+                  host = el.url;
+                }
+                const bgColor = el.styles?.backgroundColor;
+                const textColor = el.styles?.color;
+                const showBg =
+                  bgColor && bgColor !== "rgba(0, 0, 0, 0)" && bgColor !== "transparent";
+                const snippet = el.text ? el.text.replace(/\s+/g, " ").slice(0, 48) : "";
+                return (
+                  <div
+                    key={`${el.selector}-${idx}`}
+                    className="rounded-lg border border-sky-500/35 bg-sky-500/8 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedElementIdx(expanded ? null : idx)}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                        title="点击展开 / 收起元素样式与 HTML"
+                      >
+                        {expanded ? (
+                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                        )}
+                        <Crosshair className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                        <span className="max-w-[220px] truncate rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-sky-300">
+                          {el.selector || el.tag}
+                        </span>
+                        <span className="shrink-0 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                          {el.width}×{el.height}
+                        </span>
+                        {showBg && (
+                          <span
+                            className="h-3 w-3 shrink-0 rounded-full border border-white/30"
+                            style={{ backgroundColor: bgColor }}
+                            title={`background: ${bgColor}`}
+                          />
+                        )}
+                        {textColor && (
+                          <span
+                            className="h-3 w-3 shrink-0 rounded-full border border-white/30"
+                            style={{ backgroundColor: textColor }}
+                            title={`color: ${textColor}`}
+                          />
+                        )}
+                        {snippet && (
+                          <span className="min-w-0 truncate text-[11px] text-[var(--text-secondary)]">
+                            “{snippet}”
+                          </span>
+                        )}
+                        {host && (
+                          <span className="ml-auto hidden shrink-0 text-[10px] text-[var(--text-muted)] sm:inline">
+                            {host}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (expandedElementIdx === idx) setExpandedElementIdx(null);
+                          onRemovePickedElement?.(idx);
+                        }}
+                        title="移除此元素"
+                        className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-red-400"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    {expanded && (
+                      <div className="mt-2 space-y-1.5 border-t border-sky-500/20 pt-2">
+                        <div className="flex flex-wrap gap-1.5">
+                          {Object.entries(el.styles || {})
+                            .filter(
+                              ([, v]) =>
+                                v && v !== "none" && v !== "0px" && v !== "rgba(0, 0, 0, 0)"
+                            )
+                            .map(([k, v]) => (
+                              <span
+                                key={k}
+                                className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]"
+                              >
+                                {k}: {v}
+                              </span>
+                            ))}
+                        </div>
+                        <pre className="max-h-28 overflow-auto rounded border border-[var(--border-subtle)] bg-[var(--code-bg)] p-2 font-mono text-[11px] text-[var(--text-secondary)] select-text">
+                          {el.html}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* 已附带的截图缩略图（支持 Ctrl+V 贴图、拖拽或选图） */}
           {(attachedImages.length > 0 || uploadingImage) && (
             <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -856,7 +1023,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               {isRunning && (
                 <>
-                  {(text.trim() || attachedImages.length > 0) && (
+                  {(text.trim() || attachedImages.length > 0 || pickedElements.length > 0) && (
                     <button
                       onClick={() => handleSubmit(true)}
                       title="打断当前任务并立即执行"
@@ -879,7 +1046,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               <button
                 onClick={() => handleSubmit(false)}
-                disabled={!text.trim() && attachedImages.length === 0}
+                disabled={!text.trim() && attachedImages.length === 0 && pickedElements.length === 0}
                 className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--text-primary)] text-[var(--bg-primary)] transition hover:opacity-90 disabled:bg-[var(--bg-hover)] disabled:text-[var(--text-muted)]"
                 title="发送"
               >

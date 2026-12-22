@@ -570,7 +570,7 @@ impl AgentRuntime {
                     Some(step_id),
                     EventKind::Error {
                         message: format!(
-                            "当前轮次已达到你在 config.toml 中配置的最大推理步数上限（{} 步），已安全终止。如需继续，请发送“继续”。",
+                            "当前轮次已达到最大推理步数上限（{} 步，可在 config.toml 的 max_steps_per_turn 调整），已安全终止。如需继续，请发送“继续”。",
                             self.max_steps_per_turn
                         ),
                     },

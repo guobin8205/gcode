@@ -132,6 +132,8 @@ export interface RunningSessionDto {
   workspace: string;
   session_id: string;
   has_pending_input: boolean;
+  pending_kind?: "approval" | "question" | null;
+  pending_summary?: string | null;
 }
 
 export interface QuotaLimitDto {
