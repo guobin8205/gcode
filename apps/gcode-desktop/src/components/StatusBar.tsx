@@ -214,12 +214,15 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 <div className="py-4 text-center text-xs text-[var(--text-muted)]">
                   {quotasLoading
                     ? "正在查询各模型额度与余额…"
-                    : "暂无可查询的额度信息（支持 智谱/Z.ai、DeepSeek、Kimi）"}
+                    : "暂无可查询的额度信息（支持 智谱/Z.ai、DeepSeek、Kimi、Antigravity、Codex）"}
                 </div>
               ) : (
-                <div className="space-y-2.5">
+                <div className="max-h-[70vh] space-y-2.5 overflow-y-auto pr-0.5">
                   {quotas.map((item) => {
                     const isCur = item.profile === currentProfile;
+                    const isCliTool =
+                      item.provider_kind === "antigravity" ||
+                      item.provider_kind === "codex";
                     return (
                       <div
                         key={item.profile}
@@ -235,6 +238,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                             {isCur && (
                               <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
                                 当前
+                              </span>
+                            )}
+                            {isCliTool && (
+                              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                                外援 CLI
                               </span>
                             )}
                           </span>

@@ -49,6 +49,15 @@ interface Ripple {
   kind: "tap" | "drag";
 }
 
+interface HighlightOverlay {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  label: string;
+  locked?: boolean;
+}
+
 interface LiveMeta {
   ok: boolean;
   width?: number;
@@ -89,10 +98,15 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
   const [meta, setMeta] = useState<LiveMeta | null>(null);
   const [lastAction, setLastAction] = useState<string>("");
   const [ripples, setRipples] = useState<Ripple[]>([]);
+  const [highlight, setHighlight] = useState<HighlightOverlay | null>(null);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const wasDownRef = useRef<boolean>(false);
   const connectedAtRef = useRef<number>(0);
+  const hoverInFlightRef = useRef<boolean>(false);
+  const lastHoverAtRef = useRef<number>(0);
+  const hoverSeqRef = useRef<number>(0);
+  const lockTimerRef = useRef<number | null>(null);
   const dragStartRef = useRef<{
     nx: number;
     ny: number;
@@ -235,7 +249,7 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
     };
   }, [resolvedMetaUrl, forceReconnect]);
 
-  const computeNormalized = useCallback((clientX: number, clientY: number) => {
+  const getRenderBox = useCallback(() => {
     const img = imgRef.current;
     if (!img) return null;
     const rect = img.getBoundingClientRect();
@@ -259,16 +273,108 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
       renderH = renderW / imgRatio;
       offsetY = (rect.height - renderH) / 2;
     }
+    return { rect, renderW, renderH, offsetX, offsetY };
+  }, []);
 
-    const relX = clientX - rect.left - offsetX;
-    const relY = clientY - rect.top - offsetY;
-    if (relX < 0 || relX > renderW || relY < 0 || relY > renderH) return null;
+  const computeNormalized = useCallback(
+    (clientX: number, clientY: number) => {
+      const box = getRenderBox();
+      if (!box) return null;
+      const { rect, renderW, renderH, offsetX, offsetY } = box;
+      const relX = clientX - rect.left - offsetX;
+      const relY = clientY - rect.top - offsetY;
+      if (relX < 0 || relX > renderW || relY < 0 || relY > renderH) return null;
 
-    return {
-      nx: +(relX / renderW).toFixed(4),
-      ny: +(relY / renderH).toFixed(4),
-      localX: clientX - rect.left,
-      localY: clientY - rect.top,
+      return {
+        nx: +(relX / renderW).toFixed(4),
+        ny: +(relY / renderH).toFixed(4),
+        localX: clientX - rect.left,
+        localY: clientY - rect.top,
+      };
+    },
+    [getRenderBox]
+  );
+
+  const buildHighlightFromElement = useCallback(
+    (el: Record<string, unknown>, locked: boolean): HighlightOverlay | null => {
+      const box = getRenderBox();
+      if (!box) return null;
+      const { renderW, renderH, offsetX, offsetY } = box;
+
+      const fw = meta?.width || imgRef.current?.naturalWidth || 0;
+      const fh = meta?.height || imgRef.current?.naturalHeight || 0;
+
+      let nbx = typeof el.nbx === "number" ? el.nbx : NaN;
+      let nby = typeof el.nby === "number" ? el.nby : NaN;
+      let nbw = typeof el.nbw === "number" ? el.nbw : NaN;
+      let nbh = typeof el.nbh === "number" ? el.nbh : NaN;
+
+      if (Number.isNaN(nbx) || Number.isNaN(nbw)) {
+        const bw = Number(el.bw ?? el.width ?? el.w ?? 0);
+        const bh = Number(el.bh ?? el.height ?? el.h ?? 0);
+        const bx =
+          el.bx !== undefined
+            ? Number(el.bx)
+            : el.x !== undefined
+              ? Number(el.x) - bw / 2
+              : NaN;
+        const by =
+          el.by !== undefined
+            ? Number(el.by)
+            : el.y !== undefined
+              ? Number(el.y) - bh / 2
+              : NaN;
+        if (fw > 0 && fh > 0 && bw > 0 && bh > 0 && !Number.isNaN(bx) && !Number.isNaN(by)) {
+          nbx = bx / fw;
+          nby = by / fh;
+          nbw = bw / fw;
+          nbh = bh / fh;
+        }
+      }
+
+      if (
+        Number.isNaN(nbx) ||
+        Number.isNaN(nby) ||
+        Number.isNaN(nbw) ||
+        Number.isNaN(nbh) ||
+        nbw <= 0 ||
+        nbh <= 0
+      ) {
+        return null;
+      }
+
+      const clampedL = Math.max(0, Math.min(1, nbx));
+      const clampedT = Math.max(0, Math.min(1, nby));
+      const clampedR = Math.max(clampedL, Math.min(1, nbx + nbw));
+      const clampedB = Math.max(clampedT, Math.min(1, nby + nbh));
+
+      const selector = String(
+        el.selector || [el.cname, el.member || el.name].filter(Boolean).join(".") || el.tag || "Node"
+      );
+      const wLabel = Math.round(Number(el.width ?? el.bw ?? 0));
+      const hLabel = Math.round(Number(el.height ?? el.bh ?? 0));
+      return {
+        left: offsetX + clampedL * renderW,
+        top: offsetY + clampedT * renderH,
+        width: Math.max(6, (clampedR - clampedL) * renderW),
+        height: Math.max(6, (clampedB - clampedT) * renderH),
+        label: wLabel > 0 && hLabel > 0 ? `${selector} (${wLabel}×${hLabel})` : selector,
+        locked,
+      };
+    },
+    [getRenderBox, meta]
+  );
+
+  useEffect(() => {
+    if (!picking) {
+      hoverSeqRef.current++;
+      setHighlight((prev) => (prev?.locked ? prev : null));
+    }
+  }, [picking]);
+
+  useEffect(() => {
+    return () => {
+      if (lockTimerRef.current !== null) window.clearTimeout(lockTimerRef.current);
     };
   }, []);
 
@@ -387,6 +493,14 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
           html: typeof el.html === "string" ? el.html : JSON.stringify(el, null, 2),
           styles,
         };
+        const lockedOverlay = buildHighlightFromElement(el, true);
+        if (lockedOverlay) {
+          setHighlight(lockedOverlay);
+          if (lockTimerRef.current !== null) window.clearTimeout(lockTimerRef.current);
+          lockTimerRef.current = window.setTimeout(() => {
+            setHighlight((cur) => (cur?.locked ? null : cur));
+          }, 1800);
+        }
         setLastAction(`已拾取 ${selector}`);
         onPickElement?.(picked);
       } catch {
@@ -396,8 +510,61 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
         setPicking(false);
       }
     },
-    [activeUrl, meta, onPickElement, resolvedPickUrl]
+    [activeUrl, buildHighlightFromElement, meta, onPickElement, resolvedPickUrl]
   );
+
+  const onPointerMove = (e: React.PointerEvent<HTMLImageElement>) => {
+    if (!picking || !resolvedPickUrl || !isLocalHttpUrl(resolvedPickUrl)) return;
+    const now = performance.now();
+    if (hoverInFlightRef.current || now - lastHoverAtRef.current < 120) return;
+    const pos = computeNormalized(e.clientX, e.clientY);
+    if (!pos) {
+      setHighlight((prev) => (prev?.locked ? prev : null));
+      return;
+    }
+    lastHoverAtRef.current = now;
+    hoverInFlightRef.current = true;
+    const seq = ++hoverSeqRef.current;
+
+    const img = imgRef.current;
+    const w = meta?.width || img?.naturalWidth || 0;
+    const h = meta?.height || img?.naturalHeight || 0;
+    const px = w > 0 ? Math.round(pos.nx * w) : 0;
+    const py = h > 0 ? Math.round(pos.ny * h) : 0;
+
+    void fetch(resolvedPickUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nx: pos.nx, ny: pos.ny, x: px, y: py, width: w, height: h }),
+    })
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data: Record<string, unknown> | null) => {
+        if (!data || seq !== hoverSeqRef.current) return;
+        const el = ((data.element as Record<string, unknown> | undefined) ?? data) as Record<
+          string,
+          unknown
+        >;
+        if (data.ok === false) {
+          setHighlight((prev) => (prev?.locked ? prev : null));
+          return;
+        }
+        const ov = buildHighlightFromElement(el, false);
+        if (ov) setHighlight(ov);
+      })
+      .catch(() => {
+        // 忽略悬停探测失败
+      })
+      .finally(() => {
+        hoverInFlightRef.current = false;
+      });
+  };
+
+  const onPointerLeave = () => {
+    if (picking) {
+      hoverSeqRef.current++;
+      setHighlight((prev) => (prev?.locked ? prev : null));
+    }
+  };
 
   const onPointerDown = (e: React.PointerEvent<HTMLImageElement>) => {
     if (e.button !== 0) return;
@@ -610,11 +777,42 @@ export const LivePreviewView: React.FC<LivePreviewViewProps> = ({
                 setErrorMsg("画面流已断开，自动重连中…");
               }}
               onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerLeave={onPointerLeave}
               onPointerUp={onPointerUp}
               className={`h-full w-full object-contain select-none ${
                 picking || interactive ? "cursor-crosshair" : "cursor-default"
               }`}
             />
+
+            {/* 拾取元素悬停 / 选中高亮框（对齐真实游戏节点包围盒） */}
+            {highlight && (
+              <div
+                style={{
+                  left: highlight.left,
+                  top: highlight.top,
+                  width: highlight.width,
+                  height: highlight.height,
+                }}
+                className={`pointer-events-none absolute rounded-[3px] border-2 transition-[left,top,width,height] duration-75 ${
+                  highlight.locked
+                    ? "border-emerald-400 bg-emerald-400/20 shadow-[0_0_0_1px_rgba(16,185,129,0.5)]"
+                    : "border-sky-400 bg-sky-400/15"
+                }`}
+              >
+                <span
+                  className={`absolute left-0 max-w-[260px] truncate rounded px-1.5 py-0.5 font-mono text-[10.5px] leading-tight shadow ${
+                    highlight.top < 24 ? "top-1" : "-top-6"
+                  } ${
+                    highlight.locked
+                      ? "border border-emerald-400/60 bg-slate-950/90 text-emerald-300"
+                      : "border border-sky-400/60 bg-slate-950/90 text-sky-300"
+                  }`}
+                >
+                  {highlight.label}
+                </span>
+              </div>
+            )}
 
             {/* 点击/拖拽落点视觉反馈 */}
             {ripples.map((r) => (
