@@ -9,6 +9,8 @@ pub(super) fn router(state: Arc<ServerState>, access_token: String) -> Router {
         )
         .route("/api/state", get(get_state))
         .route("/api/quota", get(get_quota))
+        .route("/api/feishu", get(get_feishu_status).post(post_feishu_config))
+        .route("/api/feishu/test", post(post_feishu_test))
         .route("/api/prompt", post(post_prompt))
         .route("/api/abort", post(post_abort))
         .route("/api/approval", post(post_approval))

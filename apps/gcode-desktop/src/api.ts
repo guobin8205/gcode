@@ -497,6 +497,45 @@ export const toggleAutomation = (id: string, enabled: boolean) =>
     enabled,
   });
 
+export interface FeishuStatusDto {
+  enabled: boolean;
+  domain: string;
+  app_id: string;
+  has_secret: boolean;
+  default_workspace: string;
+  notify_chat_id: string;
+  notify_automations: boolean;
+  allowed_open_ids: string[];
+  connected: boolean;
+  status_text: string;
+  last_error?: string | null;
+  last_event_at_ms?: number | null;
+}
+
+export interface UpdateFeishuPayload {
+  enabled: boolean;
+  domain: string;
+  app_id: string;
+  app_secret?: string;
+  default_workspace: string;
+  notify_chat_id: string;
+  notify_automations: boolean;
+  allowed_open_ids: string[];
+}
+
+export async function fetchFeishuStatus(): Promise<FeishuStatusDto> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/api/feishu`, { headers: authHeaders() });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export const saveFeishuConfig = (payload: UpdateFeishuPayload) =>
+  postJson<FeishuStatusDto>("/api/feishu", payload);
+
+export const testFeishuConnection = () =>
+  postJson<{ ok: boolean; message?: string; error?: string }>("/api/feishu/test");
+
 export const deleteAutomation = (id: string) =>
   postJson<{ ok: boolean; removed: boolean }>("/api/automations/delete", { id });
 

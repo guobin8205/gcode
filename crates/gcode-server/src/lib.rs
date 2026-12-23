@@ -1,5 +1,6 @@
 pub use gcode_core::init_diagnostics;
 pub use gcode_tools::automation as automations;
+pub mod feishu;
 pub mod quota;
 pub mod web_preview;
 
@@ -292,6 +293,7 @@ struct ServerState {
     automations: Arc<AutomationStore>,
     automation_lease: Option<std::fs::File>,
     quota_cache: Arc<quota::QuotaCache>,
+    feishu: Arc<feishu::FeishuBridge>,
 }
 
 fn broadcast_session_notif(
@@ -1020,6 +1022,9 @@ async fn trigger_automation_run(
                 };
                 match run_result {
                     Ok(Ok(summary)) => {
+                        let notify_body = summary
+                            .clone()
+                            .unwrap_or_else(|| "定时任务已执行完成。".to_string());
                         bg_state.automations.mark_run_finished(
                             &bg_task.id,
                             &bg_run_id,
@@ -1031,6 +1036,10 @@ async fn trigger_automation_run(
                             &bg_state.broadcast_tx,
                             format!("定时任务「{}」执行完成", bg_task.name),
                         );
+                        bg_state
+                            .feishu
+                            .notify_automation_finished(&bg_task.name, true, &notify_body)
+                            .await;
                     }
                     Ok(Err(err)) => {
                         bg_state.automations.mark_run_finished(
@@ -1044,6 +1053,10 @@ async fn trigger_automation_run(
                             &bg_state.broadcast_tx,
                             format!("定时任务「{}」执行失败: {err}", bg_task.name),
                         );
+                        bg_state
+                            .feishu
+                            .notify_automation_finished(&bg_task.name, false, &err)
+                            .await;
                     }
                     Err(_) => {
                         bg_state.automations.mark_run_finished(
@@ -1053,6 +1066,10 @@ async fn trigger_automation_run(
                             None,
                             Some("任务执行通道异常中断".to_string()),
                         );
+                        bg_state
+                            .feishu
+                            .notify_automation_finished(&bg_task.name, false, "任务执行通道异常中断")
+                            .await;
                     }
                 }
             }
@@ -1141,6 +1158,7 @@ pub async fn start_server(
         automations,
         automation_lease,
         quota_cache: Arc::new(quota::QuotaCache::new()),
+        feishu: feishu::FeishuBridge::new(),
     });
 
     let (initial_actor, initial_sid) = spawn_session_actor(
@@ -1160,6 +1178,8 @@ pub async fn start_server(
             .await
             .insert((workspace.clone(), initial_sid), initial_actor);
     }
+
+    state.feishu.start_if_enabled(state.clone()).await;
 
     // 后台定时任务调度循环：每 15 秒扫描一次到点任务
     let sched_state = state.clone();
@@ -1352,6 +1372,39 @@ async fn get_quota(
     let ws = state.active_view.read().await.workspace.clone();
     let items = state.quota_cache.get_or_refresh(&ws, q.force).await;
     Json(serde_json::json!({ "items": items }))
+}
+
+async fn get_feishu_status(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    Json(state.feishu.status_dto().await)
+}
+
+async fn post_feishu_config(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<feishu::UpdateFeishuReq>,
+) -> impl IntoResponse {
+    match state.feishu.update_config(req, state.clone()).await {
+        Ok(dto) => (StatusCode::OK, Json(serde_json::json!(dto))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_feishu_test(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    match state.feishu.test_connection().await {
+        Ok(message) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "message": message })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_automations(State(state): State<Arc<ServerState>>) -> impl IntoResponse {

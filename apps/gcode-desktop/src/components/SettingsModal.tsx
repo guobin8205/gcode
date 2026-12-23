@@ -13,8 +13,16 @@ import {
   Plus,
   Pencil,
   Trash2,
+  Send,
+  RefreshCw,
 } from "lucide-react";
-import type { SaveProfilePayload } from "../api";
+import {
+  fetchFeishuStatus,
+  saveFeishuConfig,
+  testFeishuConnection,
+  type FeishuStatusDto,
+  type SaveProfilePayload,
+} from "../api";
 import type { AppStateSnapshot, ProfileItemDto, ThemeId, UiPreferences } from "../types";
 
 const THEME_PRESETS: {
@@ -31,7 +39,7 @@ const THEME_PRESETS: {
   { id: "warm", name: "Warm 暖纸宣", desc: "米白护眼阅读", swatches: ["#faf8f4", "#ebe6de", "#26221c"] },
 ];
 
-export type SettingsTab = "general" | "models" | "permissions" | "tools";
+export type SettingsTab = "general" | "models" | "permissions" | "tools" | "feishu";
 
 interface SettingsModalProps {
   open: boolean;
@@ -106,6 +114,107 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [fError, setFError] = useState<string | null>(null);
   const [addingModelFor, setAddingModelFor] = useState<string | null>(null);
   const [newModelDraft, setNewModelDraft] = useState("");
+
+  // 飞书双向管道配置与状态
+  const [feishuStatus, setFeishuStatus] = useState<FeishuStatusDto | null>(null);
+  const [fsEnabled, setFsEnabled] = useState(false);
+  const [fsDomain, setFsDomain] = useState<"feishu" | "lark">("feishu");
+  const [fsAppId, setFsAppId] = useState("");
+  const [fsAppSecret, setFsAppSecret] = useState("");
+  const [fsWorkspace, setFsWorkspace] = useState("");
+  const [fsNotifyChatId, setFsNotifyChatId] = useState("");
+  const [fsNotifyAuto, setFsNotifyAuto] = useState(true);
+  const [fsAllowedOpenIds, setFsAllowedOpenIds] = useState("");
+  const [fsLoading, setFsLoading] = useState(false);
+  const [fsSaving, setFsSaving] = useState(false);
+  const [fsTesting, setFsTesting] = useState(false);
+  const [fsFeedback, setFsFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [fsGuideOpen, setFsGuideOpen] = useState(false);
+
+  const loadFeishu = React.useCallback(async () => {
+    setFsLoading(true);
+    try {
+      const dto = await fetchFeishuStatus();
+      setFeishuStatus(dto);
+      setFsEnabled(dto.enabled);
+      setFsDomain(dto.domain === "lark" ? "lark" : "feishu");
+      setFsAppId(dto.app_id || "");
+      setFsAppSecret("");
+      setFsWorkspace(dto.default_workspace || state.workspace || "");
+      setFsNotifyChatId(dto.notify_chat_id || "");
+      setFsNotifyAuto(dto.notify_automations);
+      setFsAllowedOpenIds((dto.allowed_open_ids || []).join(", "));
+    } catch (err) {
+      setFsFeedback({
+        ok: false,
+        text: `读取飞书配置失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setFsLoading(false);
+    }
+  }, [state.workspace]);
+
+  React.useEffect(() => {
+    if (open && tab === "feishu") {
+      void loadFeishu();
+    }
+  }, [open, tab, loadFeishu]);
+
+  const handleSaveFeishu = async () => {
+    setFsSaving(true);
+    setFsFeedback(null);
+    try {
+      const allowed = fsAllowedOpenIds
+        .split(/[,\n\r]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const dto = await saveFeishuConfig({
+        enabled: fsEnabled,
+        domain: fsDomain,
+        app_id: fsAppId.trim(),
+        app_secret: fsAppSecret.trim() || undefined,
+        default_workspace: fsWorkspace.trim(),
+        notify_chat_id: fsNotifyChatId.trim(),
+        notify_automations: fsNotifyAuto,
+        allowed_open_ids: allowed,
+      });
+      setFeishuStatus(dto);
+      setFsAppSecret("");
+      setFsFeedback({
+        ok: true,
+        text: dto.enabled
+          ? "已保存并启动飞书长连接，可点右上角刷新查看实时在线状态。"
+          : "已保存（飞书管道已关闭）。",
+      });
+      window.setTimeout(() => void loadFeishu(), 1800);
+    } catch (err) {
+      setFsFeedback({
+        ok: false,
+        text: `保存失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setFsSaving(false);
+    }
+  };
+
+  const handleTestFeishu = async () => {
+    setFsTesting(true);
+    setFsFeedback(null);
+    try {
+      const res = await testFeishuConnection();
+      setFsFeedback({
+        ok: Boolean(res.ok),
+        text: res.message || res.error || (res.ok ? "测试成功" : "测试失败"),
+      });
+    } catch (err) {
+      setFsFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setFsTesting(false);
+    }
+  };
 
   const openAddForm = () => {
     setEditingOldName(null);
@@ -273,6 +382,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       id: "tools",
       label: `技能与扩展 (${allSkills.length + externalTools.length})`,
       icon: <Wrench className="h-4 w-4" />,
+    },
+    {
+      id: "feishu",
+      label: "飞书管道",
+      icon: <Send className="h-4 w-4" />,
     },
   ];
 
@@ -939,6 +1053,231 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+
+            {tab === "feishu" && (
+              <div className="space-y-4">
+                {/* 实时状态卡片 */}
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                        feishuStatus?.connected
+                          ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
+                          : fsEnabled
+                            ? "bg-amber-400 animate-pulse"
+                            : "bg-neutral-500"
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        {feishuStatus?.status_text || (fsLoading ? "正在读取状态…" : "未启用")}
+                      </div>
+                      {feishuStatus?.last_error && (
+                        <div className="mt-0.5 truncate text-[11px] text-red-400">
+                          {feishuStatus.last_error}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadFeishu()}
+                    disabled={fsLoading}
+                    className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${fsLoading ? "animate-spin" : ""}`} />
+                    <span>刷新状态</span>
+                  </button>
+                </div>
+
+                {/* 开关与平台 */}
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5">
+                    <div>
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        启用飞书长连接管道
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        无需公网 IP，双向收发任务
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={fsEnabled}
+                      onChange={(e) => setFsEnabled(e.target.checked)}
+                      className="h-4 w-4 accent-sky-400"
+                    />
+                  </label>
+
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2">
+                    <div className="text-[11px] text-[var(--text-muted)]">开放平台区域</div>
+                    <select
+                      value={fsDomain}
+                      onChange={(e) => setFsDomain(e.target.value === "lark" ? "lark" : "feishu")}
+                      className="mt-1 w-full bg-transparent text-xs font-medium text-[var(--text-primary)] outline-none"
+                    >
+                      <option value="feishu" className="bg-[var(--bg-elevated)]">
+                        飞书中国版 (open.feishu.cn)
+                      </option>
+                      <option value="lark" className="bg-[var(--bg-elevated)]">
+                        Lark 国际版 (open.larksuite.com)
+                      </option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* App ID / App Secret */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-xs font-medium text-[var(--text-secondary)]">
+                      App ID
+                    </label>
+                    <input
+                      type="text"
+                      value={fsAppId}
+                      onChange={(e) => setFsAppId(e.target.value)}
+                      placeholder="cli_a1b2c3d4e5..."
+                      className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium text-[var(--text-secondary)]">
+                      App Secret
+                    </label>
+                    <input
+                      type="password"
+                      value={fsAppSecret}
+                      onChange={(e) => setFsAppSecret(e.target.value)}
+                      placeholder={
+                        feishuStatus?.has_secret
+                          ? "已保存（留空则保持不变）"
+                          : "填写自建应用 App Secret"
+                      }
+                      className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    />
+                  </div>
+                </div>
+
+                {/* 默认工作区 & 推送目标 chat_id */}
+                <div className="space-y-3">
+                  <div>
+                    <label className="text-xs font-medium text-[var(--text-secondary)]">
+                      飞书任务默认工作区（可在飞书内用 <code className="font-mono">/ws 路径</code> 随时切换）
+                    </label>
+                    <input
+                      type="text"
+                      value={fsWorkspace}
+                      onChange={(e) => setFsWorkspace(e.target.value)}
+                      placeholder={state.workspace}
+                      className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-xs font-medium text-[var(--text-secondary)]">
+                        定时任务推送目标 chat_id（可选）
+                      </label>
+                      <input
+                        type="text"
+                        value={fsNotifyChatId}
+                        onChange={(e) => setFsNotifyChatId(e.target.value)}
+                        placeholder="留空：首条私聊消息后自动记住"
+                        className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-medium text-[var(--text-secondary)]">
+                        允许的飞书用户 open_id 白名单（逗号分隔，留空不限）
+                      </label>
+                      <input
+                        type="text"
+                        value={fsAllowedOpenIds}
+                        onChange={(e) => setFsAllowedOpenIds(e.target.value)}
+                        placeholder="ou_xxx, ou_yyy"
+                        className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={fsNotifyAuto}
+                      onChange={(e) => setFsNotifyAuto(e.target.checked)}
+                      className="h-4 w-4 accent-sky-400"
+                    />
+                    <span>定时任务（如每日信息日报）完成或失败时自动推送摘要到飞书</span>
+                  </label>
+                </div>
+
+                {fsFeedback && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      fsFeedback.ok
+                        ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                        : "border-red-500/35 bg-red-500/10 text-red-300"
+                    }`}
+                  >
+                    {fsFeedback.text}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setFsGuideOpen((v) => !v)}
+                    className="flex items-center gap-1 text-xs text-sky-400 hover:underline"
+                  >
+                    {fsGuideOpen ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    <span>3 分钟飞书开放平台配置步骤</span>
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleTestFeishu()}
+                      disabled={fsTesting}
+                      className="rounded-lg border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      {fsTesting ? "测试中…" : "测试连接"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveFeishu()}
+                      disabled={fsSaving}
+                      className="rounded-lg bg-[var(--text-primary)] px-4 py-1.5 text-xs font-medium text-[var(--bg-primary)] transition hover:opacity-90 disabled:opacity-50"
+                    >
+                      {fsSaving ? "保存中…" : "保存并应用"}
+                    </button>
+                  </div>
+                </div>
+
+                {fsGuideOpen && (
+                  <ol className="list-decimal space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 p-3.5 pl-7 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                    <li>
+                      登录 <span className="font-mono text-[var(--text-primary)]">open.feishu.cn</span> 创建「企业自建应用」，在「应用能力」中开启「机器人」。
+                    </li>
+                    <li>
+                      在「权限管理」中开通 <code className="font-mono">im:message</code>、<code className="font-mono">im:message.p2p_msg:readonly</code>、<code className="font-mono">im:message.group_at_msg:readonly</code>、<code className="font-mono">im:message:send_as_bot</code>。
+                    </li>
+                    <li>
+                      在「凭证与基础信息」复制 <b>App ID</b> 和 <b>App Secret</b> 填到上方，点击「保存并应用」先建立长连接。
+                    </li>
+                    <li>
+                      在飞书后台「事件与回调 → 事件配置」选择 <b>使用长连接接收事件</b>，添加事件 <code className="font-mono">im.message.receive_v1</code>，最后创建版本并发布生效。
+                    </li>
+                    <li>
+                      在飞书私聊机器人发一条 <code className="font-mono">/status</code> 即可自动记住推送 <code className="font-mono">chat_id</code> 并查看你的 <code className="font-mono">open_id</code>。
+                    </li>
+                  </ol>
+                )}
               </div>
             )}
           </div>
