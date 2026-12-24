@@ -83,6 +83,34 @@ interface SlashCommandItem {
 
 const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
   {
+    command: "orchestrate",
+    description: "按编排设置默认主控（agy/codex）启动多 Agent 编排，绕过弱模型",
+    kind: "builtin",
+    badge: "编排",
+    trailingSpace: true,
+  },
+  {
+    command: "orchestrate:agy",
+    description: "指定 Antigravity (agy) 担任主控启动多 Agent 编排",
+    kind: "builtin",
+    badge: "编排",
+    trailingSpace: true,
+  },
+  {
+    command: "orchestrate:codex",
+    description: "指定 Codex (gpt-6-luna) 担任主控启动多 Agent 编排",
+    kind: "builtin",
+    badge: "编排",
+    trailingSpace: true,
+  },
+  {
+    command: "orchestrate:exit",
+    description: "退出当前会话的外置主控模式，切回普通会话模型",
+    kind: "builtin",
+    badge: "编排",
+    trailingSpace: false,
+  },
+  {
     command: "handoff",
     description: "生成当前会话交接摘要并开启新会话（可附带接续任务）",
     kind: "builtin",

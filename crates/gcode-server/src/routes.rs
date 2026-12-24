@@ -58,6 +58,12 @@ pub(super) fn router(state: Arc<ServerState>, access_token: String) -> Router {
         .route("/api/memory/inbox/action", post(post_memory_inbox_action))
         .route("/api/git/changes", get(get_git_changes))
         .route("/api/runs", get(get_runs))
+        .route("/api/runs/create", post(post_create_run))
+        .route("/api/runs/{run_id}/tasks", post(post_add_run_tasks))
+        .route(
+            "/api/runs/{run_id}/tasks/{task_id}/spawn",
+            post(post_spawn_run_task),
+        )
         .route(
             "/api/runs/{run_id}/tasks/{task_id}/log",
             get(get_run_task_log),
@@ -79,6 +85,14 @@ pub(super) fn router(state: Arc<ServerState>, access_token: String) -> Router {
             post(post_run_task_merge),
         )
         .route("/api/runs/{run_id}/cleanup", post(post_run_cleanup))
+        .route(
+            "/api/orchestration/config",
+            get(get_orchestration_config).post(post_orchestration_config),
+        )
+        .route(
+            "/api/orchestration/coordinator/exit",
+            post(post_exit_coordinator),
+        )
         .route("/api/browser/frame", get(get_browser_frame))
         .route("/api/browser/input", post(post_browser_input))
         .route("/ws", get(ws_handler))

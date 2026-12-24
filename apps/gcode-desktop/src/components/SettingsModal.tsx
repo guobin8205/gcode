@@ -15,15 +15,24 @@ import {
   Trash2,
   Send,
   RefreshCw,
+  Layers,
 } from "lucide-react";
 import {
   fetchFeishuStatus,
+  fetchOrchestrationConfig,
   saveFeishuConfig,
+  saveOrchestrationConfig,
   testFeishuConnection,
   type FeishuStatusDto,
   type SaveProfilePayload,
 } from "../api";
-import type { AppStateSnapshot, ProfileItemDto, ThemeId, UiPreferences } from "../types";
+import type {
+  AppStateSnapshot,
+  OrchestrationConfigDto,
+  ProfileItemDto,
+  ThemeId,
+  UiPreferences,
+} from "../types";
 
 const THEME_PRESETS: {
   id: ThemeId;
@@ -39,7 +48,13 @@ const THEME_PRESETS: {
   { id: "warm", name: "Warm 暖纸宣", desc: "米白护眼阅读", swatches: ["#faf8f4", "#ebe6de", "#26221c"] },
 ];
 
-export type SettingsTab = "general" | "models" | "permissions" | "tools" | "feishu";
+export type SettingsTab =
+  | "general"
+  | "models"
+  | "permissions"
+  | "tools"
+  | "orchestration"
+  | "feishu";
 
 interface SettingsModalProps {
   open: boolean;
@@ -117,6 +132,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // 飞书双向管道配置与状态
   const [feishuStatus, setFeishuStatus] = useState<FeishuStatusDto | null>(null);
+  const [orchCfg, setOrchCfg] = useState<OrchestrationConfigDto>({
+    coordinator_backend: "agy",
+    default_worker_backend: "auto",
+    reviewer_backend: "codex",
+    max_concurrent_workers: 3,
+    escalation_policy: "coordinator_first",
+    default_worktree: true,
+    low_quota_threshold: 15,
+  });
+  const [orchSaving, setOrchSaving] = useState(false);
+  const [orchNotice, setOrchNotice] = useState<string | null>(null);
   const [fsEnabled, setFsEnabled] = useState(false);
   const [fsDomain, setFsDomain] = useState<"feishu" | "lark">("feishu");
   const [fsAppId, setFsAppId] = useState("");
@@ -158,7 +184,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (open && tab === "feishu") {
       void loadFeishu();
     }
+    if (open && tab === "orchestration") {
+      setOrchNotice(null);
+      void fetchOrchestrationConfig()
+        .then(setOrchCfg)
+        .catch(() => {});
+    }
   }, [open, tab, loadFeishu]);
+
+  const handleSaveOrch = async () => {
+    setOrchSaving(true);
+    setOrchNotice(null);
+    try {
+      const saved = await saveOrchestrationConfig(orchCfg);
+      setOrchCfg(saved);
+      setOrchNotice("已保存编排配置（立即生效）");
+    } catch (e) {
+      setOrchNotice(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setOrchSaving(false);
+    }
+  };
 
   const handleSaveFeishu = async () => {
     setFsSaving(true);
@@ -382,6 +428,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       id: "tools",
       label: `技能与扩展 (${allSkills.length + externalTools.length})`,
       icon: <Wrench className="h-4 w-4" />,
+    },
+    {
+      id: "orchestration",
+      label: "编排模式",
+      icon: <Layers className="h-4 w-4" />,
     },
     {
       id: "feishu",
@@ -1278,6 +1329,161 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </li>
                   </ol>
                 )}
+              </div>
+            )}
+
+            {tab === "orchestration" && (
+              <div className="space-y-4">
+                <div>
+                  <div className="text-sm font-semibold text-[var(--text-primary)]">
+                    多 Agent 编排配置
+                  </div>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                    配置 <code className="font-mono">/orchestrate</code> 的默认主控引擎、子 Worker 分配、并发上限与决策升级规则（保存于 <code className="font-mono">~/.gcode/orchestration.json</code>）。
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      默认主控引擎（直接与你沟通）
+                    </label>
+                    <select
+                      value={orchCfg.coordinator_backend}
+                      onChange={(e) =>
+                        setOrchCfg((p) => ({ ...p, coordinator_backend: e.target.value }))
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    >
+                      <option value="agy">Antigravity (agy · 推荐，绕过弱模型)</option>
+                      <option value="codex">Codex (gpt-6-luna · 绕过弱模型)</option>
+                      <option value="session">跟随当前会话模型</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      默认子 Worker 后端
+                    </label>
+                    <select
+                      value={orchCfg.default_worker_backend}
+                      onChange={(e) =>
+                        setOrchCfg((p) => ({ ...p, default_worker_backend: e.target.value }))
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    >
+                      <option value="auto">自动（agy → codex → gcode）</option>
+                      <option value="agy">固定 Antigravity (agy)</option>
+                      <option value="codex">固定 Codex (codex)</option>
+                      <option value="gcode">固定内部 gcode</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      默认终审审查者
+                    </label>
+                    <select
+                      value={orchCfg.reviewer_backend}
+                      onChange={(e) =>
+                        setOrchCfg((p) => ({ ...p, reviewer_backend: e.target.value }))
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    >
+                      <option value="codex">Codex（推荐，交叉审查）</option>
+                      <option value="agy">Antigravity (agy)</option>
+                      <option value="none">关闭自动终审</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      子 Worker 决策升级策略
+                    </label>
+                    <select
+                      value={orchCfg.escalation_policy}
+                      onChange={(e) =>
+                        setOrchCfg((p) => ({ ...p, escalation_policy: e.target.value }))
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    >
+                      <option value="coordinator_first">
+                        先由主控内部拍板（推荐，不打扰你）
+                      </option>
+                      <option value="always_ask_user">子 Worker 遇到歧义即弹窗提醒</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      最大并发 Worker 数（1~6）
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={6}
+                      value={orchCfg.max_concurrent_workers}
+                      onChange={(e) =>
+                        setOrchCfg((p) => ({
+                          ...p,
+                          max_concurrent_workers: Math.max(
+                            1,
+                            Math.min(6, Number(e.target.value) || 3)
+                          ),
+                        }))
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      低额度预警阈值（剩余 %）
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={90}
+                      value={orchCfg.low_quota_threshold}
+                      onChange={(e) =>
+                        setOrchCfg((p) => ({
+                          ...p,
+                          low_quota_threshold: Math.max(
+                            0,
+                            Math.min(90, Number(e.target.value) || 0)
+                          ),
+                        }))
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-strong)]"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3.5 py-2.5 text-xs text-[var(--text-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={orchCfg.default_worktree}
+                    onChange={(e) =>
+                      setOrchCfg((p) => ({ ...p, default_worktree: e.target.checked }))
+                    }
+                    className="h-4 w-4 accent-sky-500"
+                  />
+                  <span>写代码类子任务默认开启独立 Git Worktree 隔离（防并行改乱文件）</span>
+                </label>
+
+                <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
+                  <span className="text-xs text-[var(--text-muted)]">
+                    {orchNotice || "临时覆盖：聊天框输入 /orchestrate:agy 或 /orchestrate:codex"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={orchSaving}
+                    onClick={() => void handleSaveOrch()}
+                    className="rounded-lg bg-[var(--text-primary)] px-4 py-1.5 text-xs font-medium text-[var(--bg-primary)] transition hover:opacity-90 disabled:opacity-50"
+                  >
+                    {orchSaving ? "保存中…" : "保存编排配置"}
+                  </button>
+                </div>
               </div>
             )}
           </div>

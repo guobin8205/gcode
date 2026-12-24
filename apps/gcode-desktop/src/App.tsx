@@ -14,6 +14,7 @@ import {
   deleteModelProfile,
   deleteSession,
   duplicateSession,
+  exitCoordinatorMode,
   exportSessionMarkdown,
   fetchAppState,
   fetchAutomations,
@@ -1317,6 +1318,42 @@ export default function App() {
           );
           return (
             <>
+              {state.coordinator_backend && (
+                <div className="flex items-center justify-between gap-2 border-b border-indigo-500/30 bg-indigo-500/10 px-3.5 py-1.5 text-xs text-indigo-200">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span className="rounded bg-indigo-500/25 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-indigo-200">
+                      主控 · {state.coordinator_backend}
+                    </span>
+                    <span className="truncate opacity-90">
+                      当前由强模型主控直接接管主对话并指挥所有子 Worker（子任务决策自动内部消化）
+                    </span>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsTab("orchestration");
+                        setSettingsOpen(true);
+                      }}
+                      className="rounded border border-indigo-400/30 px-2 py-0.5 text-[11px] hover:bg-indigo-500/20"
+                    >
+                      编排设置
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void exitCoordinatorMode().then(() => {
+                          showToast("已退出外置主控模式");
+                          void refreshState();
+                        });
+                      }}
+                      className="rounded border border-indigo-400/30 px-2 py-0.5 text-[11px] hover:bg-indigo-500/20"
+                    >
+                      退出主控
+                    </button>
+                  </div>
+                </div>
+              )}
               {currentSessionRuns.length > 0 && (
                 <OrchestrationStatusStrip
                   runs={currentSessionRuns}

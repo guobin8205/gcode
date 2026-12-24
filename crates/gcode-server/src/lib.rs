@@ -178,6 +178,7 @@ pub struct AppStateSnapshot {
     pub pending_question: Option<PendingQuestionDto>,
     pub inbox_count: usize,
     pub reflect_due_count: usize,
+    pub coordinator_backend: Option<String>,
 }
 
 enum SessionTask {
@@ -187,6 +188,12 @@ enum SessionTask {
         images: Vec<ImageAttachment>,
         cancel: CancellationToken,
         done_tx: Option<oneshot::Sender<std::result::Result<Option<String>, String>>>,
+    },
+    ExternalCoordinatorPrompt {
+        turn_id: u64,
+        backend: orchestration::WorkerBackend,
+        prompt: String,
+        cancel: CancellationToken,
     },
     Compact {
         turn_id: u64,
@@ -687,6 +694,93 @@ async fn spawn_session_actor(
                         });
                         let _ = tx.send(outcome);
                     }
+                }
+                SessionTask::ExternalCoordinatorPrompt {
+                    turn_id,
+                    backend,
+                    prompt,
+                    cancel,
+                } => {
+                    let sid = worker_actor.session_id.read().await.clone();
+                    if let Ok(ev) = runtime.store.append(
+                        turn_id,
+                        None,
+                        EventKind::TurnStarted {
+                            user_input: prompt.clone(),
+                            git_tree_hash: None,
+                            images: Vec::new(),
+                        },
+                    ) {
+                        let _ = worker_notif_tx
+                            .send(ServerNotification::EventAppended { event: ev });
+                    }
+                    let res = worker_state
+                        .orchestrator
+                        .run_coordinator_cli_turn(
+                            &runtime.workspace_root,
+                            &sid,
+                            turn_id,
+                            backend,
+                            &prompt,
+                            &worker_notif_tx,
+                            cancel.clone(),
+                        )
+                        .await;
+                    match res {
+                        Ok(reply) => {
+                            let content = if reply.trim().is_empty() {
+                                format!("（{} 主控已完成本轮调度）", backend.label())
+                            } else {
+                                reply
+                            };
+                            if let Ok(ev) = runtime.store.append(
+                                turn_id,
+                                Some(1),
+                                EventKind::AssistantMessage {
+                                    content,
+                                    reasoning_content: None,
+                                    anthropic_blocks: Vec::new(),
+                                    tool_calls: Vec::new(),
+                                    usage: TokenUsage::default(),
+                                    model_id: Some(format!("{} (主控)", backend.label())),
+                                },
+                            ) {
+                                let _ = worker_notif_tx
+                                    .send(ServerNotification::EventAppended { event: ev });
+                            }
+                            if let Ok(ev) = runtime.store.append(
+                                turn_id,
+                                None,
+                                EventKind::TurnFinished { aborted: false },
+                            ) {
+                                let _ = worker_notif_tx
+                                    .send(ServerNotification::EventAppended { event: ev });
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(ev) = runtime.store.append(
+                                turn_id,
+                                None,
+                                EventKind::Error {
+                                    message: e.to_string(),
+                                },
+                            ) {
+                                let _ = worker_notif_tx
+                                    .send(ServerNotification::EventAppended { event: ev });
+                            }
+                            if let Ok(ev) = runtime.store.append(
+                                turn_id,
+                                None,
+                                EventKind::TurnFinished {
+                                    aborted: cancel.is_cancelled(),
+                                },
+                            ) {
+                                let _ = worker_notif_tx
+                                    .send(ServerNotification::EventAppended { event: ev });
+                            }
+                        }
+                    }
+                    let _ = worker_notif_tx.send(ServerNotification::TaskFinished);
                 }
                 SessionTask::Compact { turn_id, cancel } => {
                     match runtime.compact(turn_id, 2, cancel, &worker_notif_tx).await {
@@ -1212,10 +1306,12 @@ pub async fn start_server(
         }
     };
 
-    let app = routes::router(state, access_token);
-
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    state
+        .orchestrator
+        .set_server_endpoint(format!("http://{local_addr}"), access_token.clone());
+    let app = routes::router(state, access_token);
     let handle = tokio::spawn(async move {
         tokio::select! {
             _ = axum::serve(listener, app) => {}
@@ -1329,6 +1425,10 @@ async fn get_state(
             .unwrap_or_else(|| ws_path.display().to_string())
     };
 
+    let coord_backend = state
+        .orchestrator
+        .get_coordinator_binding(&av.workspace, &av.session_id)
+        .map(|b| b.backend.label().to_string());
     let snap = AppStateSnapshot {
         workspace,
         workspace_name,
@@ -1369,6 +1469,7 @@ async fn get_state(
         } else {
             0
         },
+        coordinator_backend: coord_backend,
     };
     Json(snap).into_response()
 }
@@ -1661,6 +1762,108 @@ async fn post_prompt(
             );
         }
         return (StatusCode::OK, Json(serde_json::json!({ "handoff": true })));
+    }
+
+    if trimmed == "/orchestrate:exit" || trimmed == "/orchestrate exit" {
+        let sid = actor.session_id.read().await.clone();
+        state
+            .orchestrator
+            .clear_coordinator_binding(&actor.workspace, &sid);
+        broadcast_global_status(&state.broadcast_tx, "已退出外置主控模式，恢复当前会话模型".into());
+        return (StatusCode::OK, Json(serde_json::json!({ "ok": true })));
+    }
+
+    // 解析 `/orchestrate` / `/orchestrate:agy` / `/orchestrate:codex` 并根据编排配置路由到强模型主控（绕过 GLM）
+    let sid = actor.session_id.read().await.clone();
+    let mut external_backend: Option<orchestration::WorkerBackend> = None;
+    let mut effective_prompt = trimmed.clone();
+
+    if let Some(rest) = trimmed
+        .strip_prefix("/orchestrate:codex")
+        .map(str::trim)
+        .filter(|_| {
+            trimmed == "/orchestrate:codex" || trimmed.starts_with("/orchestrate:codex ")
+        })
+    {
+        external_backend = Some(orchestration::WorkerBackend::Codex);
+        effective_prompt = if rest.is_empty() {
+            "请查看当前项目并准备编排任务。".to_string()
+        } else {
+            rest.to_string()
+        };
+    } else if let Some(rest) = trimmed
+        .strip_prefix("/orchestrate:agy")
+        .map(str::trim)
+        .filter(|_| trimmed == "/orchestrate:agy" || trimmed.starts_with("/orchestrate:agy "))
+    {
+        external_backend = Some(orchestration::WorkerBackend::Agy);
+        effective_prompt = if rest.is_empty() {
+            "请查看当前项目并准备编排任务。".to_string()
+        } else {
+            rest.to_string()
+        };
+    } else if trimmed == "/orchestrate" || trimmed.starts_with("/orchestrate ") {
+        let rest = trimmed.strip_prefix("/orchestrate").unwrap_or("").trim();
+        let cfg = state.orchestrator.get_config();
+        match cfg.coordinator_backend.as_str() {
+            "agy" => {
+                external_backend = Some(orchestration::WorkerBackend::Agy);
+                if !rest.is_empty() {
+                    effective_prompt = rest.to_string();
+                }
+            }
+            "codex" => {
+                external_backend = Some(orchestration::WorkerBackend::Codex);
+                if !rest.is_empty() {
+                    effective_prompt = rest.to_string();
+                }
+            }
+            _ => {}
+        }
+    } else if let Some(binding) = state.orchestrator.get_coordinator_binding(&actor.workspace, &sid) {
+        external_backend = Some(binding.backend);
+    }
+
+    if let Some(backend) = external_backend {
+        if state
+            .orchestrator
+            .get_coordinator_binding(&actor.workspace, &sid)
+            .map(|b| b.backend != backend)
+            .unwrap_or(true)
+        {
+            let _ = state.orchestrator.set_coordinator_binding(
+                &actor.workspace,
+                &sid,
+                &orchestration::CoordinatorBinding {
+                    backend,
+                    cli_session_id: None,
+                },
+            );
+        }
+        let mut turn_id = 0;
+        let cancel = CancellationToken::new();
+        if let Err(status) = actor
+            .enqueue(cancel.clone(), req.interrupt, |turn| {
+                *turn += 1;
+                turn_id = *turn;
+                SessionTask::ExternalCoordinatorPrompt {
+                    turn_id,
+                    backend,
+                    prompt: effective_prompt,
+                    cancel,
+                }
+            })
+            .await
+        {
+            return (
+                status,
+                Json(serde_json::json!({ "error": "无法将主控任务加入会话队列" })),
+            );
+        }
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "turn_id": turn_id, "coordinator": backend.label() })),
+        );
     }
 
     let mut turn_id = 0;
@@ -2685,6 +2888,92 @@ fn hidden_git_cmd() -> std::process::Command {
 #[derive(Deserialize)]
 struct WorkerSteerReq {
     message: String,
+}
+
+#[derive(Deserialize)]
+struct CreateRunApiReq {
+    goal: String,
+    tasks: Vec<orchestration::CreateTaskSpec>,
+}
+
+#[derive(Deserialize)]
+struct AddRunTasksApiReq {
+    tasks: Vec<orchestration::CreateTaskSpec>,
+}
+
+async fn get_orchestration_config(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    Json(state.orchestrator.get_config())
+}
+
+async fn post_orchestration_config(
+    State(state): State<Arc<ServerState>>,
+    Json(cfg): Json<orchestration::OrchestrationConfig>,
+) -> impl IntoResponse {
+    match state.orchestrator.save_config(cfg) {
+        Ok(saved) => (StatusCode::OK, Json(serde_json::to_value(saved).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn post_exit_coordinator(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let av = state.active_view.read().await.clone();
+    state
+        .orchestrator
+        .clear_coordinator_binding(&av.workspace, &av.session_id);
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn post_create_run(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<CreateRunApiReq>,
+) -> impl IntoResponse {
+    let av = state.active_view.read().await.clone();
+    match state
+        .orchestrator
+        .create_run(&av.workspace, &av.session_id, req.goal, req.tasks)
+    {
+        Ok(run) => (StatusCode::OK, Json(serde_json::to_value(run).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn post_add_run_tasks(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+    Json(req): Json<AddRunTasksApiReq>,
+) -> impl IntoResponse {
+    let ws = state.active_view.read().await.workspace.clone();
+    match state.orchestrator.add_tasks(&ws, &run_id, req.tasks) {
+        Ok(run) => (StatusCode::OK, Json(serde_json::to_value(run).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn post_spawn_run_task(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path((run_id, task_id)): axum::extract::Path<(String, String)>,
+) -> impl IntoResponse {
+    let ws = state.active_view.read().await.workspace.clone();
+    match state
+        .orchestrator
+        .launch_worker(ws, run_id, task_id, None, None)
+        .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn get_runs(State(state): State<Arc<ServerState>>) -> impl IntoResponse {

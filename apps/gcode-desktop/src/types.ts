@@ -231,6 +231,17 @@ export interface AppStateSnapshot {
   pending_question: PendingQuestionDto | null;
   inbox_count?: number;
   reflect_due_count?: number;
+  coordinator_backend?: string | null;
+}
+
+export interface OrchestrationConfigDto {
+  coordinator_backend: "agy" | "codex" | "session" | string;
+  default_worker_backend: "auto" | "agy" | "codex" | "gcode" | string;
+  reviewer_backend: "codex" | "agy" | "none" | string;
+  max_concurrent_workers: number;
+  escalation_policy: "coordinator_first" | "always_ask_user" | string;
+  default_worktree: boolean;
+  low_quota_threshold: number;
 }
 
 export type ServerNotification =

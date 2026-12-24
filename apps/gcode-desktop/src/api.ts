@@ -2,6 +2,7 @@ import type {
   AppStateSnapshot,
   AutomationTaskDto,
   ImageAttachment,
+  OrchestrationConfigDto,
   QuotaItemDto,
   RunRecordDto,
   ServerNotification,
@@ -593,6 +594,19 @@ export const cleanupRunWorktrees = (runId: string) =>
   postJson<{ ok: boolean; cleaned: number }>(
     `/api/runs/${encodeURIComponent(runId)}/cleanup`
   );
+
+export async function fetchOrchestrationConfig(): Promise<OrchestrationConfigDto> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/api/orchestration/config`, { headers: authHeaders() });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export const saveOrchestrationConfig = (cfg: OrchestrationConfigDto) =>
+  postJson<OrchestrationConfigDto>("/api/orchestration/config", cfg);
+
+export const exitCoordinatorMode = () =>
+  postJson<{ ok: boolean }>("/api/orchestration/coordinator/exit");
 
 export interface BrowserFrameDto {
   data: string | null;
