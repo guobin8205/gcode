@@ -57,6 +57,30 @@ pub(super) fn router(state: Arc<ServerState>, access_token: String) -> Router {
         .route("/api/memory/inbox", get(get_memory_inbox))
         .route("/api/memory/inbox/action", post(post_memory_inbox_action))
         .route("/api/git/changes", get(get_git_changes))
+        .route("/api/runs", get(get_runs))
+        .route(
+            "/api/runs/{run_id}/tasks/{task_id}/log",
+            get(get_run_task_log),
+        )
+        .route(
+            "/api/runs/{run_id}/tasks/{task_id}/diff",
+            get(get_run_task_diff),
+        )
+        .route(
+            "/api/runs/{run_id}/tasks/{task_id}/steer",
+            post(post_run_task_steer),
+        )
+        .route(
+            "/api/runs/{run_id}/tasks/{task_id}/cancel",
+            post(post_run_task_cancel),
+        )
+        .route(
+            "/api/runs/{run_id}/tasks/{task_id}/merge",
+            post(post_run_task_merge),
+        )
+        .route("/api/runs/{run_id}/cleanup", post(post_run_cleanup))
+        .route("/api/browser/frame", get(get_browser_frame))
+        .route("/api/browser/input", post(post_browser_input))
         .route("/ws", get(ws_handler))
         .layer(axum::middleware::from_fn_with_state(
             access_token,

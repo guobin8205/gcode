@@ -14,8 +14,8 @@ pub struct SkillMeta {
     pub paths: Vec<String>,
 }
 
-/// 扫描全局 `~/.gcode/skills` 与当前项目技能目录（兼容项目级 `.claude/skills`，不扫描全局 `~/.claude/skills`）：
-/// 优先级从低到高：`~/.gcode/skills` < `<ws>/.claude/skills` < `<ws>/.gcode/skills`；
+/// 扫描全局 `~/.gcode/skills` 与当前项目技能目录（不扫描全局 `~/.claude/skills`）：
+/// 优先级从低到高：`~/.gcode/skills` < `<ws>/.claude/skills` < `<ws>/.gcode/skills` < `<ws>/.agents/skills` < `<ws>/.agent/skills`；
 /// 结果按名称字典序稳定排序以保障 Prefix Cache。
 pub fn discover_skills(workspace_root: &Path) -> Vec<SkillMeta> {
     let mut map: BTreeMap<String, SkillMeta> = BTreeMap::new();
@@ -28,9 +28,11 @@ pub fn discover_skills(workspace_root: &Path) -> Vec<SkillMeta> {
         scan_skills_dir(&home.join(".gcode").join("skills"), &mut map);
     }
 
-    // 2. 再加载项目级技能（兼容项目内 .claude/skills，.gcode/skills 优先级最高）
+    // 2. 再加载项目级技能（优先级：.claude/skills < .gcode/skills < .agents/skills < .agent/skills）
     scan_skills_dir(&workspace_root.join(".claude").join("skills"), &mut map);
     scan_skills_dir(&workspace_root.join(".gcode").join("skills"), &mut map);
+    scan_skills_dir(&workspace_root.join(".agents").join("skills"), &mut map);
+    scan_skills_dir(&workspace_root.join(".agent").join("skills"), &mut map);
 
     map.into_values().collect()
 }

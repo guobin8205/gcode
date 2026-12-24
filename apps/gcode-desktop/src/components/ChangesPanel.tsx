@@ -18,6 +18,8 @@ interface ChangesPanelProps {
   onRefresh: () => void;
   onClose: () => void;
   onSendFeedback?: (prompt: string) => void;
+  targetLabel?: string | null;
+  onResetTarget?: () => void;
 }
 
 interface ParsedDiffLine {
@@ -153,6 +155,8 @@ export const ChangesPanel: React.FC<ChangesPanelProps> = ({
   onRefresh,
   onClose,
   onSendFeedback,
+  targetLabel,
+  onResetTarget,
 }) => {
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
@@ -277,6 +281,22 @@ export const ChangesPanel: React.FC<ChangesPanelProps> = ({
       </div>
 
       {/* 内容区 */}
+      {targetLabel && (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-sky-500/10 px-3 py-1.5 text-xs text-sky-200">
+          <span className="truncate">
+            正在审查 <strong>{targetLabel}</strong>（行级批注将直接打回给该 Worker）
+          </span>
+          {onResetTarget && (
+            <button
+              type="button"
+              onClick={onResetTarget}
+              className="shrink-0 rounded border border-sky-400/30 px-1.5 py-0.5 text-[11px] hover:bg-sky-500/20"
+            >
+              切回主工作区
+            </button>
+          )}
+        </div>
+      )}
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
         {!changes || !changes.is_git_repo ? (
           <div className="py-10 text-center text-xs text-[var(--text-muted)]">

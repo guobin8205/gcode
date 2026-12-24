@@ -3,6 +3,7 @@ import type {
   AutomationTaskDto,
   ImageAttachment,
   QuotaItemDto,
+  RunRecordDto,
   ServerNotification,
 } from "./types";
 
@@ -541,6 +542,77 @@ export const deleteAutomation = (id: string) =>
 
 export const runAutomationNow = (id: string) =>
   postJson<{ ok: boolean; session_id: string }>("/api/automations/run", { id });
+
+export async function fetchRuns(): Promise<RunRecordDto[]> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/api/runs`, { headers: authHeaders() });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as { runs?: RunRecordDto[] };
+  return data.runs || [];
+}
+
+export async function fetchRunTaskLog(runId: string, taskId: string): Promise<string> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(
+    `${base}/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/log`,
+    { headers: authHeaders() }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data.log || "";
+}
+
+export async function fetchRunTaskDiff(runId: string, taskId: string): Promise<GitChangesResp> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(
+    `${base}/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/diff`,
+    { headers: authHeaders() }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data as GitChangesResp;
+}
+
+export const steerRunTask = (runId: string, taskId: string, message: string) =>
+  postJson<{ ok: boolean }>(
+    `/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/steer`,
+    { message }
+  );
+
+export const cancelRunTask = (runId: string, taskId: string) =>
+  postJson<{ ok: boolean; stopped: boolean }>(
+    `/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/cancel`
+  );
+
+export const mergeRunTask = (runId: string, taskId: string) =>
+  postJson<{ ok: boolean; message?: string; merged_branch?: string }>(
+    `/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/merge`
+  );
+
+export const cleanupRunWorktrees = (runId: string) =>
+  postJson<{ ok: boolean; cleaned: number }>(
+    `/api/runs/${encodeURIComponent(runId)}/cleanup`
+  );
+
+export interface BrowserFrameDto {
+  data: string | null;
+  width?: number;
+  height?: number;
+}
+
+export async function fetchBrowserFrame(): Promise<BrowserFrameDto> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/api/browser/frame`, { headers: authHeaders() });
+  if (!res.ok) return { data: null };
+  return res.json();
+}
+
+export const sendBrowserInput = (payload: {
+  action: "click" | "key" | "reload" | "close";
+  x?: number;
+  y?: number;
+  key?: string;
+}) => postJson<{ ok?: boolean }>("/api/browser/input", payload);
 
 export function connectEventSocket(
   onNotification: (notif: ServerNotification) => void,

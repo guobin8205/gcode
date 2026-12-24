@@ -11,6 +11,7 @@
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.gcode\skills" | Out-Null
 Copy-Item -Recurse -Force ".\examples\skills\agy" "$env:USERPROFILE\.gcode\skills\agy"
 Copy-Item -Recurse -Force ".\examples\skills\codex" "$env:USERPROFILE\.gcode\skills\codex"
+Copy-Item -Recurse -Force ".\examples\skills\orchestrate" "$env:USERPROFILE\.gcode\skills\orchestrate"
 ```
 
 ### macOS / Linux
@@ -18,6 +19,7 @@ Copy-Item -Recurse -Force ".\examples\skills\codex" "$env:USERPROFILE\.gcode\ski
 mkdir -p ~/.gcode/skills
 cp -r ./examples/skills/agy ~/.gcode/skills/agy
 cp -r ./examples/skills/codex ~/.gcode/skills/codex
+cp -r ./examples/skills/orchestrate ~/.gcode/skills/orchestrate
 ```
 
-复制完成后无需重启 `gcode`，在输入框输入 `/` 即可看到 `/agy` 和 `/codex` 自动补全。
+复制完成后无需重启 `gcode`，在输入框输入 `/` 即可看到 `/agy`、`/codex` 和 `/orchestrate` 自动补全。

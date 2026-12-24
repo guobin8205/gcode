@@ -13,6 +13,7 @@ import {
   ZoomIn,
   ZoomOut,
   Maximize2,
+  Minimize2,
   Loader2,
   Code,
   Eye,
@@ -32,6 +33,7 @@ import {
   pollEmbeddedWebPick,
   reloadEmbeddedWeb,
   resizeEmbeddedWeb,
+  sendBrowserInput,
   setEmbeddedWebPicker,
   showEmbeddedWeb,
   type FilePreviewDto,
@@ -59,6 +61,7 @@ interface MediaPreviewPanelProps {
   tabs: MediaPreviewTab[];
   activeTabId: string;
   width: number;
+  agentBrowserFrame?: { data: string; width: number; height: number } | null;
   suspended?: boolean;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
@@ -100,6 +103,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
   tabs,
   activeTabId,
   width,
+  agentBrowserFrame = null,
   suspended = false,
   onSelectTab,
   onCloseTab,
@@ -114,6 +118,7 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
   const [copied, setCopied] = useState(false);
   const [zoom, setZoom] = useState<number>(1);
   const [dragging, setDragging] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
 
   const [fileData, setFileData] = useState<FilePreviewDto | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
@@ -133,7 +138,9 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
 
   const isTextKind = item.kind === "markdown" || item.kind === "code";
   const isWebKind = item.kind === "web";
-  const useEmbeddedBrowser = isWebKind && webMode === "browser" && isTauriEnv();
+  const isAgentScreencast = isWebKind && webMode === "browser" && item.id === "agent_browser";
+  const useEmbeddedBrowser =
+    isWebKind && webMode === "browser" && isTauriEnv() && !isAgentScreencast;
 
   // 卸载面板时确保隐藏原生 WebView2 子视图
   useEffect(() => {
@@ -395,20 +402,26 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
 
   return (
     <aside
-      style={{ width }}
-      className="relative flex h-full shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none"
+      style={fullscreen ? undefined : { width }}
+      className={
+        fullscreen
+          ? "fixed inset-0 z-40 flex h-full w-full flex-col bg-[var(--bg-sidebar)] select-none"
+          : "relative flex h-full shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none"
+      }
     >
       {/* 左侧拖拽调宽热区 */}
-      <div
-        onMouseDown={(e) => {
-          e.preventDefault();
-          setDragging(true);
-        }}
-        title="左右拖拽调整预览栏宽度"
-        className={`absolute bottom-0 left-0 top-0 z-10 w-1 cursor-col-resize transition hover:bg-sky-400/50 ${
-          dragging ? "bg-sky-400/70" : ""
-        }`}
-      />
+      {!fullscreen && (
+        <div
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          title="左右拖拽调整预览栏宽度"
+          className={`absolute bottom-0 left-0 top-0 z-10 w-1 cursor-col-resize transition hover:bg-sky-400/50 ${
+            dragging ? "bg-sky-400/70" : ""
+          }`}
+        />
+      )}
 
       {/* 多选项卡 Tab 栏 */}
       {tabs.length > 0 && (
@@ -518,6 +531,24 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
 
           {isWebKind && (
             <>
+              <button
+                type="button"
+                onClick={() => setFullscreen((v) => !v)}
+                title={fullscreen ? "退出全屏预览" : "全屏展开预览"}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                {fullscreen ? (
+                  <>
+                    <Minimize2 className="h-3.5 w-3.5" />
+                    <span>退出全屏</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="h-3.5 w-3.5" />
+                    <span>全屏</span>
+                  </>
+                )}
+              </button>
               {useEmbeddedBrowser && onPickElement && (
                 <button
                   type="button"
@@ -572,7 +603,9 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (useEmbeddedBrowser) {
+                  if (isAgentScreencast) {
+                    void sendBrowserInput({ action: "reload" });
+                  } else if (useEmbeddedBrowser) {
                     void reloadEmbeddedWeb(item.id, item.src);
                   } else {
                     setWebReloadTick((n) => n + 1);
@@ -656,7 +689,33 @@ export const MediaPreviewPanel: React.FC<MediaPreviewPanelProps> = ({
             onPickElement={onPickElement}
           />
         ) : item.kind === "web" ? (
-          useEmbeddedBrowser ? (
+          isAgentScreencast ? (
+            <div className="flex flex-1 min-h-0 w-full items-center justify-center bg-[#0f1116] overflow-hidden p-2">
+              {agentBrowserFrame?.data ? (
+                <img
+                  src={`data:image/jpeg;base64,${agentBrowserFrame.data}`}
+                  alt={item.label}
+                  draggable={false}
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) return;
+                    const nx = (e.clientX - rect.left) / rect.width;
+                    const ny = (e.clientY - rect.top) / rect.height;
+                    const x = Math.round(nx * agentBrowserFrame.width);
+                    const y = Math.round(ny * agentBrowserFrame.height);
+                    void sendBrowserInput({ action: "click", x, y });
+                  }}
+                  className="max-h-full max-w-full object-contain select-none cursor-pointer shadow-2xl"
+                  title={`点击画面可直接交互 (${agentBrowserFrame.width}×${agentBrowserFrame.height})`}
+                />
+              ) : (
+                <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>正在连接 H5 实时推流画面…</span>
+                </div>
+              )}
+            </div>
+          ) : useEmbeddedBrowser ? (
             <div
               ref={webHostRef}
               className="flex flex-1 min-h-0 w-full flex-col items-center justify-center bg-[var(--code-bg)]"

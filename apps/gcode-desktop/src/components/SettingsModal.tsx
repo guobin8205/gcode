@@ -905,7 +905,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       技能 (Skills · {filteredSkills.length})
                     </span>
                     <span className="text-[11px] text-[var(--text-muted)]">
-                      来源：.gcode/skills 与 .claude/skills · 支持 /learn 沉淀
+                      来源：.agent/skills &gt; .gcode/skills &gt; .claude/skills · 支持 /learn 沉淀
                     </span>
                   </div>
 

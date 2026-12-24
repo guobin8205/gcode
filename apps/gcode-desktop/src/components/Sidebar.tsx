@@ -33,9 +33,11 @@ import type {
   AutomationTaskDto,
   ProjectThreadsDto,
   RecentThreadDto,
+  RunRecordDto,
   RunningSessionDto,
   SessionItemDto,
 } from "../types";
+import { workerStatusMeta } from "./OrchestrationPanel";
 
 interface SidebarProps {
   width: number;
@@ -51,6 +53,9 @@ interface SidebarProps {
   automationsRunningCount: number;
   automationsOpen: boolean;
   automations?: AutomationTaskDto[];
+  runs?: RunRecordDto[];
+  activeWorker?: { runId: string; taskId: string } | null;
+  onSelectWorker?: (runId: string, taskId: string) => void;
   onOpenAutomations: () => void;
   onNewSession: (workspace?: string) => void;
   onOpenSession: (workspace: string, sessionId: string) => void;
@@ -93,6 +98,11 @@ function formatRelativeTime(ms: number, nowMs: number): string {
   return `${years}年前`;
 }
 
+const INITIAL_PROJECTS = 6;
+const INITIAL_SESSIONS_PER_PROJECT = 5;
+const INITIAL_RECENT_THREADS = 8;
+const LOAD_MORE_STEP = 10;
+
 export const Sidebar: React.FC<SidebarProps> = ({
   width,
   workspace,
@@ -107,6 +117,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   automationsRunningCount,
   automationsOpen,
   automations = [],
+  runs = [],
+  activeWorker = null,
+  onSelectWorker,
   onOpenAutomations,
   onNewSession,
   onOpenSession,
@@ -125,6 +138,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [addingProject, setAddingProject] = useState(false);
   const [wsDraft, setWsDraft] = useState("");
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [projectLimit, setProjectLimit] = useState(INITIAL_PROJECTS);
+  const [sessionLimits, setSessionLimits] = useState<Record<string, number>>({});
+  const [recentLimit, setRecentLimit] = useState(INITIAL_RECENT_THREADS);
 
   // 右键菜单与内联重命名状态
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
@@ -439,78 +455,112 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* 列表主区 */}
       <div className="flex-1 overflow-y-auto px-2 pt-2 pb-2 space-y-1">
         {view === "projects" ? (
-          effectiveProjects.map((proj) => {
-            const isCurrentProj = proj.path === workspace;
-            const collapsed = Boolean(collapsedProjects[proj.path]);
+          (() => {
+            const visibleProjects = effectiveProjects.slice(0, projectLimit);
+            if (
+              effectiveProjects.length > projectLimit &&
+              !visibleProjects.some((p) => p.path === workspace)
+            ) {
+              const cur = effectiveProjects.find((p) => p.path === workspace);
+              if (cur) visibleProjects.push(cur);
+            }
+            const hiddenProjCount = Math.max(0, effectiveProjects.length - visibleProjects.length);
             return (
-              <div key={proj.path} className="space-y-0.5">
-                <div className="group flex items-center justify-between rounded-md px-1.5 py-1.5 transition hover:bg-[var(--bg-elevated)]">
-                  <button
-                    onClick={() => toggleProject(proj.path)}
-                    title={proj.path}
-                    className="flex flex-1 items-center gap-1.5 min-w-0 text-left"
-                  >
-                    {collapsed ? (
-                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                    )}
-                    {proj.name === "无项目" ? (
-                      <MessageSquare className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
-                    ) : collapsed ? (
-                      <Folder className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
-                    ) : (
-                      <FolderOpen className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
-                    )}
-                    <span
-                      className={`truncate text-base ${
-                        isCurrentProj
-                          ? "font-semibold text-[var(--text-primary)]"
-                          : "font-medium text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      {proj.name}
-                    </span>
-                  </button>
+              <>
+                {visibleProjects.map((proj) => {
+                  const isCurrentProj = proj.path === workspace;
+                  const collapsed = Boolean(collapsedProjects[proj.path]);
+                  const sessLimit = sessionLimits[proj.path] ?? INITIAL_SESSIONS_PER_PROJECT;
+                  const visibleSessions = proj.sessions.slice(0, sessLimit);
+                  if (
+                    isCurrentProj &&
+                    proj.sessions.length > sessLimit &&
+                    !visibleSessions.some((s) => s.session_id === currentSessionId)
+                  ) {
+                    const activeItem = proj.sessions.find(
+                      (s) => s.session_id === currentSessionId
+                    );
+                    if (activeItem) visibleSessions.push(activeItem);
+                  }
+                  const hiddenSessCount = Math.max(
+                    0,
+                    proj.sessions.length - visibleSessions.length
+                  );
+                  return (
+                    <div key={proj.path} className="space-y-0.5">
+                      <div className="group flex items-center justify-between rounded-md px-1.5 py-1.5 transition hover:bg-[var(--bg-elevated)]">
+                        <button
+                          onClick={() => toggleProject(proj.path)}
+                          title={proj.path}
+                          className="flex flex-1 items-center gap-1.5 min-w-0 text-left"
+                        >
+                          {collapsed ? (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                          )}
+                          {proj.name === "无项目" ? (
+                            <MessageSquare className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+                          ) : collapsed ? (
+                            <Folder className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
+                          ) : (
+                            <FolderOpen className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
+                          )}
+                          <span
+                            className={`truncate text-base ${
+                              isCurrentProj
+                                ? "font-semibold text-[var(--text-primary)]"
+                                : "font-medium text-[var(--text-secondary)]"
+                            }`}
+                          >
+                            {proj.name}
+                          </span>
+                        </button>
 
-                  <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onNewSession(proj.path);
-                      }}
-                      title={`在 ${proj.name} 中新建对话`}
-                      className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
-                    {!isCurrentProj && proj.name !== "无项目" && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onRemoveProject(proj.path);
-                        }}
-                        title="从列表中移除该项目（不删除文件）"
-                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-red-400"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {!collapsed && (
-                  <div className="ml-3.5 border-l border-[var(--border-subtle)] pl-2 space-y-0.5">
-                    {proj.sessions.length === 0 ? (
-                      <div className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
-                        暂无对话
+                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onNewSession(proj.path);
+                            }}
+                            title={`在 ${proj.name} 中新建对话`}
+                            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                          {!isCurrentProj && proj.name !== "无项目" && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRemoveProject(proj.path);
+                              }}
+                              title="从列表中移除该项目（不删除文件）"
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-red-400"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    ) : (
-                      proj.sessions.map((s) => {
+
+                      {!collapsed && (
+                        <div className="ml-3.5 border-l border-[var(--border-subtle)] pl-2 space-y-0.5">
+                          {proj.sessions.length === 0 ? (
+                            <div className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
+                              暂无对话
+                            </div>
+                          ) : (
+                            <>
+                              {visibleSessions.map((s) => {
                         const active =
                           !automationsOpen &&
+                          !activeWorker &&
                           isCurrentProj &&
                           s.session_id === currentSessionId;
+                        const sessionRuns = isCurrentProj
+                          ? runs.filter((r) => r.coordinator_session_id === s.session_id)
+                          : [];
+                        const latestRun = sessionRuns[0];
                         const runInfo = getRunningInfo(proj.path, s.session_id);
                         const displayTitle = s.title || s.preview || "新对话";
                         const itemKey = `${proj.path}::${s.session_id}`;
@@ -539,71 +589,176 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         }
 
                         return (
-                          <button
-                            key={s.session_id}
-                            onClick={() => onOpenSession(proj.path, s.session_id)}
-                            onContextMenu={(e) =>
-                              openContextMenu(
-                                e,
-                                proj.path,
-                                s.session_id,
-                                displayTitle,
-                                Boolean(s.pinned)
-                              )
-                            }
-                            className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition ${
-                              active
-                                ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
-                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-                            }`}
-                          >
-                            <span className="flex items-center gap-1.5 min-w-0">
-                              {runInfo && (
-                                <span
-                                  title={
-                                    runInfo.has_pending_input
-                                      ? "等待确认或回答"
-                                      : "后台运行中"
-                                  }
-                                  className={`h-2 w-2 shrink-0 rounded-full animate-pulse ${
-                                    runInfo.has_pending_input
-                                      ? "bg-amber-400"
-                                      : "bg-emerald-400"
-                                  }`}
-                                />
-                              )}
-                              {s.pinned && (
-                                <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                              )}
-                              <span className="truncate text-[15px]">{displayTitle}</span>
-                            </span>
-                            <span
-                              title={
-                                s.updated_at_ms
-                                  ? `${new Date(s.updated_at_ms).toLocaleString()} · ${s.turns} 轮`
-                                  : `${s.turns} 轮`
+                          <div key={s.session_id} className="space-y-0.5">
+                            <button
+                              onClick={() => onOpenSession(proj.path, s.session_id)}
+                              onContextMenu={(e) =>
+                                openContextMenu(
+                                  e,
+                                  proj.path,
+                                  s.session_id,
+                                  displayTitle,
+                                  Boolean(s.pinned)
+                                )
                               }
-                              className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums"
+                              className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition ${
+                                active
+                                  ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
+                                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                              }`}
                             >
-                              {s.updated_at_ms
-                                ? formatRelativeTime(s.updated_at_ms, nowMs)
-                                : `${s.turns} 轮`}
-                            </span>
-                          </button>
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                {runInfo && (
+                                  <span
+                                    title={
+                                      runInfo.has_pending_input
+                                        ? "等待确认或回答"
+                                        : "后台运行中"
+                                    }
+                                    className={`h-2 w-2 shrink-0 rounded-full animate-pulse ${
+                                      runInfo.has_pending_input
+                                        ? "bg-amber-400"
+                                        : "bg-emerald-400"
+                                    }`}
+                                  />
+                                )}
+                                {s.pinned && (
+                                  <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                                )}
+                                <span className="truncate text-[15px]">{displayTitle}</span>
+                              </span>
+                              <span
+                                title={
+                                  s.updated_at_ms
+                                    ? `${new Date(s.updated_at_ms).toLocaleString()} · ${s.turns} 轮`
+                                    : `${s.turns} 轮`
+                                }
+                                className="shrink-0 text-xs text-[var(--text-muted)] tabular-nums"
+                              >
+                                {s.updated_at_ms
+                                  ? formatRelativeTime(s.updated_at_ms, nowMs)
+                                  : `${s.turns} 轮`}
+                              </span>
+                            </button>
+
+                            {latestRun && latestRun.tasks.length > 0 && onSelectWorker && (
+                              <div className="ml-3 border-l border-[var(--border-subtle)] pl-2 space-y-0.5 py-0.5">
+                                {latestRun.tasks.map((task) => {
+                                  const meta = workerStatusMeta(task.status);
+                                  const isWorkerActive =
+                                    !automationsOpen &&
+                                    activeWorker?.runId === latestRun.run_id &&
+                                    activeWorker?.taskId === task.id;
+                                  return (
+                                    <button
+                                      key={task.id}
+                                      type="button"
+                                      onClick={() => onSelectWorker(latestRun.run_id, task.id)}
+                                      className={`flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1 text-left text-xs transition ${
+                                        isWorkerActive
+                                          ? "bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
+                                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                                      }`}
+                                      title={`${task.id} (${task.backend}) · ${task.title} · ${meta.label}`}
+                                    >
+                                      <span className="flex items-center gap-1.5 min-w-0">
+                                        {meta.icon}
+                                        <span className="font-mono text-[11px] font-semibold">
+                                          {task.id}
+                                        </span>
+                                        <span className="truncate">{task.title}</span>
+                                      </span>
+                                      <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                                        {task.backend}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
                         );
-                      })
+                      })}
+                              {(hiddenSessCount > 0 ||
+                                sessLimit > INITIAL_SESSIONS_PER_PROJECT) && (
+                                <div className="flex items-center gap-2 px-2 pt-0.5 pb-1">
+                                  {hiddenSessCount > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSessionLimits((prev) => ({
+                                          ...prev,
+                                          [proj.path]:
+                                            (prev[proj.path] ?? INITIAL_SESSIONS_PER_PROJECT) +
+                                            LOAD_MORE_STEP,
+                                        }))
+                                      }
+                                      className="text-xs text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                                    >
+                                      再显示 {Math.min(hiddenSessCount, LOAD_MORE_STEP)} 项（共剩余{" "}
+                                      {hiddenSessCount} 项）
+                                    </button>
+                                  )}
+                                  {sessLimit > INITIAL_SESSIONS_PER_PROJECT && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSessionLimits((prev) => ({
+                                          ...prev,
+                                          [proj.path]: INITIAL_SESSIONS_PER_PROJECT,
+                                        }))
+                                      }
+                                      className="ml-auto text-xs text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                                    >
+                                      收起
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {(hiddenProjCount > 0 || projectLimit > INITIAL_PROJECTS) && (
+                  <div className="flex items-center gap-2 px-2 pt-1 pb-1">
+                    {hiddenProjCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setProjectLimit((n) => n + LOAD_MORE_STEP)}
+                        className="text-xs text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                      >
+                        再显示 {Math.min(hiddenProjCount, LOAD_MORE_STEP)} 个项目（剩余{" "}
+                        {hiddenProjCount} 个）
+                      </button>
+                    )}
+                    {projectLimit > INITIAL_PROJECTS && (
+                      <button
+                        type="button"
+                        onClick={() => setProjectLimit(INITIAL_PROJECTS)}
+                        className="ml-auto text-xs text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                      >
+                        收起
+                      </button>
                     )}
                   </div>
                 )}
-              </div>
+              </>
             );
-          })
+          })()
         ) : effectiveRecent.length === 0 ? (
           <div className="px-2 py-6 text-center text-sm text-[var(--text-muted)]">
             暂无最近对话
           </div>
         ) : (
-          effectiveRecent.map((item) => {
+          (() => {
+            const visibleRecent = effectiveRecent.slice(0, recentLimit);
+            const hiddenRecentCount = Math.max(0, effectiveRecent.length - visibleRecent.length);
+            return (
+              <>
+                {visibleRecent.map((item) => {
             const active =
               !automationsOpen &&
               item.workspace === workspace &&
@@ -694,7 +849,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </div>
               </button>
             );
-          })
+          })}
+                {(hiddenRecentCount > 0 || recentLimit > INITIAL_RECENT_THREADS) && (
+                  <div className="flex items-center gap-2 px-2.5 pt-1 pb-1">
+                    {hiddenRecentCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setRecentLimit((n) => n + LOAD_MORE_STEP)}
+                        className="text-xs text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                      >
+                        再显示 {Math.min(hiddenRecentCount, LOAD_MORE_STEP)} 项（共剩余{" "}
+                        {hiddenRecentCount} 项）
+                      </button>
+                    )}
+                    {recentLimit > INITIAL_RECENT_THREADS && (
+                      <button
+                        type="button"
+                        onClick={() => setRecentLimit(INITIAL_RECENT_THREADS)}
+                        className="ml-auto text-xs text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                      >
+                        收起
+                      </button>
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          })()
         )}
       </div>
 

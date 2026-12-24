@@ -272,7 +272,80 @@ export type ServerNotification =
   | { type: "status_message"; message: string; session_id?: string; workspace?: string }
   | { type: "session_rebuilt"; events: SessionEvent[]; session_id?: string; workspace?: string }
   | { type: "model_switched"; model_id: string; session_id?: string; workspace?: string }
-  | { type: "automations_updated" };
+  | { type: "automations_updated" }
+  | { type: "runs_updated"; workspace?: string }
+  | {
+      type: "worker_output";
+      workspace?: string;
+      run_id: string;
+      task_id: string;
+      line: string;
+    }
+  | {
+      type: "worker_alert";
+      workspace?: string;
+      run_id: string;
+      task_id: string;
+      status: string;
+      title: string;
+      message: string;
+    }
+  | {
+      type: "browser_open";
+      tab_id: string;
+      url: string;
+      width?: number;
+      height?: number;
+      label?: string;
+    }
+  | {
+      type: "browser_frame";
+      tab_id: string;
+      data: string;
+      width: number;
+      height: number;
+    };
+
+export type WorkerBackend = "gcode" | "codex" | "agy";
+export type TaskStatus =
+  | "pending"
+  | "running"
+  | "waiting_input"
+  | "ready"
+  | "merged"
+  | "failed"
+  | "cancelled";
+
+export interface RunTaskDto {
+  id: string;
+  title: string;
+  prompt: string;
+  backend: WorkerBackend;
+  deps: string[];
+  use_worktree: boolean;
+  status: TaskStatus;
+  branch?: string | null;
+  worktree_path?: string | null;
+  base_commit?: string | null;
+  worker_session_id?: string | null;
+  summary?: string | null;
+  escalation?: string | null;
+  last_error?: string | null;
+  changed_files: string[];
+  started_at_ms?: number | null;
+  finished_at_ms?: number | null;
+  turns: number;
+}
+
+export interface RunRecordDto {
+  run_id: string;
+  workspace: string;
+  coordinator_session_id: string;
+  goal: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  tasks: RunTaskDto[];
+}
 
 export type ThemeId =
   | "obsidian"

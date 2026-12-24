@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+mod browser_driver;
 
 use tauri::{
     LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl, webview::WebviewBuilder,
@@ -105,6 +107,7 @@ async fn send_desktop_notification(title: String, body: String) {
 async fn show_embedded_web(
     app: tauri::AppHandle,
     state: tauri::State<'_, EmbeddedWebState>,
+    driver: tauri::State<'_, Arc<browser_driver::WebView2BrowserDriver>>,
     tab_id: String,
     url: String,
     x: f64,
@@ -158,12 +161,14 @@ async fn show_embedded_web(
             let _ = wv.hide();
         }
     }
+    driver.notify_pane_bounds(&tab_id, x.max(0.0), y.max(0.0), w, h);
     Ok(())
 }
 
 #[tauri::command]
 async fn resize_embedded_web(
     app: tauri::AppHandle,
+    driver: tauri::State<'_, Arc<browser_driver::WebView2BrowserDriver>>,
     tab_id: String,
     x: f64,
     y: f64,
@@ -171,14 +176,17 @@ async fn resize_embedded_web(
     height: f64,
 ) -> Result<(), String> {
     let label = web_label(&tab_id);
+    let w = width.max(100.0);
+    let h = height.max(100.0);
     if let Some(wv) = app.get_webview(&label) {
         let bounds = Rect {
             position: LogicalPosition::new(x.max(0.0), y.max(0.0)).into(),
-            size: LogicalSize::new(width.max(100.0), height.max(100.0)).into(),
+            size: LogicalSize::new(w, h).into(),
         };
         wv.set_bounds(bounds)
             .map_err(|e| format!("调整 WebView 尺寸失败: {e}"))?;
     }
+    driver.notify_pane_bounds(&tab_id, x.max(0.0), y.max(0.0), w, h);
     Ok(())
 }
 
@@ -596,6 +604,14 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let drv = Arc::new(browser_driver::WebView2BrowserDriver::new(
+                app.handle().clone(),
+            ));
+            app.manage(drv.clone());
+            gcode_server::browser::register_browser_driver(drv);
+            Ok(())
+        })
         .manage(connection)
         .manage(EmbeddedWebState(Mutex::new(HashSet::new())))
         .invoke_handler(tauri::generate_handler![

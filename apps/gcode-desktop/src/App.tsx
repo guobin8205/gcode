@@ -2,6 +2,8 @@ import React, { lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   abortTurn,
   actOnMemoryInbox,
+  cancelRunTask,
+  cleanupRunWorktrees,
   closeAllEmbeddedWeb,
   closeEmbeddedWeb,
   compactContext,
@@ -15,12 +17,17 @@ import {
   exportSessionMarkdown,
   fetchAppState,
   fetchAutomations,
+  fetchBrowserFrame,
   fetchGitChanges,
   fetchMemoryInbox,
   fetchQuotas,
+  fetchRuns,
+  fetchRunTaskDiff,
+  fetchRunTaskLog,
   forkTurn,
   type GitChangesResp,
   type MemoryInboxItemDto,
+  mergeRunTask,
   type PickedElementDto,
   openSession,
   pickWorkspaceFolder,
@@ -34,6 +41,7 @@ import {
   sendDesktopNotification,
   sendPrompt,
   setWorkspaceTrust,
+  steerRunTask,
   submitApproval,
   submitQuestion,
   switchModel,
@@ -48,6 +56,7 @@ import {
 import { TitleMenuBar } from "./components/TitleMenuBar";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
+import { OrchestrationStatusStrip, WorkerDetailView } from "./components/OrchestrationPanel";
 import { MessageList } from "./components/MessageList";
 import { Composer } from "./components/Composer";
 import type { MediaPreviewItem, MediaPreviewTab } from "./components/MediaPreviewPanel";
@@ -59,6 +68,8 @@ import type {
   AppStateSnapshot,
   AutomationTaskDto,
   QuotaItemDto,
+  RunRecordDto,
+  RunTaskDto,
   ServerNotification,
   UiPreferences,
 } from "./types";
@@ -150,6 +161,11 @@ export default function App() {
   const [previewBySession, setPreviewBySession] = useState<
     Record<string, { tabs: MediaPreviewTab[]; activeId: string | null }>
   >({});
+  const [agentBrowserFrame, setAgentBrowserFrame] = useState<{
+    data: string;
+    width: number;
+    height: number;
+  } | null>(null);
   const [mediaPreviewWidth, setMediaPreviewWidth] = useState<number>(loadPreviewWidth);
 
   const handleResizePreviewWidth = useCallback((next: number) => {
@@ -179,6 +195,22 @@ export default function App() {
   } | null>(null);
   const [pickedElements, setPickedElements] = useState<PickedElementDto[]>([]);
   const [automations, setAutomations] = useState<AutomationTaskDto[]>([]);
+  const [runs, setRuns] = useState<RunRecordDto[]>([]);
+  const [activeWorker, setActiveWorker] = useState<{
+    runId: string;
+    taskId: string;
+  } | null>(null);
+  const [taskLog, setTaskLog] = useState("");
+  const [taskLogLoading, setTaskLogLoading] = useState(false);
+  const [diffTaskTarget, setDiffTaskTarget] = useState<{
+    runId: string;
+    taskId: string;
+    label: string;
+  } | null>(null);
+  const selectedOrchRef = useRef<{ runId: string | null; taskId: string | null }>({
+    runId: null,
+    taskId: null,
+  });
   const [quotas, setQuotas] = useState<QuotaItemDto[]>([]);
   const [quotasLoading, setQuotasLoading] = useState(false);
   const [quotaPopoverOpen, setQuotaPopoverOpen] = useState(false);
@@ -196,6 +228,7 @@ export default function App() {
   >([]);
   const draggingRef = useRef(false);
   const currentSessionIdRef = useRef<string>("");
+  const currentPreviewKeyRef = useRef<string>("__default__");
   const snapshotRequest = useRef(0);
   const appliedSnapshot = useRef(0);
   const streamRevision = useRef(0);
@@ -337,6 +370,74 @@ export default function App() {
     }
   }, []);
 
+  const refreshRuns = useCallback(async () => {
+    try {
+      const list = await fetchRuns();
+      setRuns(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (state?.workspace) {
+      setActiveWorker(null);
+      selectedOrchRef.current = { runId: null, taskId: null };
+      setTaskLog("");
+      setDiffTaskTarget(null);
+      void refreshRuns();
+    }
+  }, [state?.workspace, refreshRuns]);
+
+  const refreshTaskLog = useCallback(async (runId: string, taskId: string) => {
+    setTaskLogLoading(true);
+    try {
+      const log = await fetchRunTaskLog(runId, taskId);
+      setTaskLog(log);
+    } catch {
+      // ignore
+    } finally {
+      setTaskLogLoading(false);
+    }
+  }, []);
+
+  const handleSelectOrchTask = useCallback(
+    (runId: string, taskId: string) => {
+      setAutomationsOpen(false);
+      setActiveWorker({ runId, taskId });
+      selectedOrchRef.current = { runId, taskId };
+      void refreshTaskLog(runId, taskId);
+    },
+    [refreshTaskLog]
+  );
+
+  const handleBackToCoordinator = useCallback(() => {
+    setActiveWorker(null);
+    selectedOrchRef.current = { runId: null, taskId: null };
+  }, []);
+
+  const handleOpenTaskDiff = useCallback(
+    async (runId: string, task: RunTaskDto) => {
+      setInboxOpen(false);
+      setChangesOpen(true);
+      setDiffTaskTarget({
+        runId,
+        taskId: task.id,
+        label: `Worker ${task.id} (${task.backend})`,
+      });
+      setChangesLoading(true);
+      try {
+        const res = await fetchRunTaskDiff(runId, task.id);
+        setGitChanges(res);
+      } catch (e) {
+        showToast(`加载 Worker Diff 失败：${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        setChangesLoading(false);
+      }
+    },
+    [showToast]
+  );
+
   const prevAutomationStatusRef = useRef<Map<string, string | null>>(new Map());
 
   const refreshAutomations = useCallback(async () => {
@@ -453,6 +554,7 @@ export default function App() {
       setStreamingReasoning("");
     };
     void refreshState();
+    void refreshRuns();
     const quotaTimer = window.setInterval(() => {
       void refreshQuotas(false);
     }, 120_000);
@@ -461,6 +563,62 @@ export default function App() {
         if (notif.type === "automations_updated") {
           void refreshAutomations();
           void refreshState();
+          return;
+        }
+        if (notif.type === "runs_updated") {
+          void refreshRuns();
+          return;
+        }
+        if (notif.type === "worker_output") {
+          const cur = selectedOrchRef.current;
+          if (cur.runId === notif.run_id && cur.taskId === notif.task_id) {
+            setTaskLog((prev) => (prev ? `${prev}\n${notif.line}` : notif.line));
+          }
+          return;
+        }
+        if (notif.type === "worker_alert") {
+          showToast(`${notif.title}: ${notif.message.slice(0, 80)}`);
+          void sendDesktopNotification(
+            `gcode · ${notif.title}`,
+            notif.message.slice(0, 120)
+          );
+          void refreshRuns();
+          return;
+        }
+        if (notif.type === "browser_open") {
+          setChangesOpen(false);
+          setInboxOpen(false);
+          const pkey = currentPreviewKeyRef.current;
+          setPreviewBySession((prev) => {
+            const cur = prev[pkey] ?? { tabs: [], activeId: null };
+            const existing = cur.tabs.find((t) => t.id === notif.tab_id);
+            const nextTab: MediaPreviewTab = {
+              id: notif.tab_id,
+              kind: "web",
+              src: notif.url,
+              label: notif.label || "H5 预览调试",
+            };
+            const tabs = existing
+              ? cur.tabs.map((t) => (t.id === notif.tab_id ? nextTab : t))
+              : [...cur.tabs, nextTab];
+            return {
+              ...prev,
+              [pkey]: { tabs, activeId: notif.tab_id },
+            };
+          });
+          void fetchBrowserFrame().then((f) => {
+            if (f.data && f.width && f.height) {
+              setAgentBrowserFrame({ data: f.data, width: f.width, height: f.height });
+            }
+          });
+          return;
+        }
+        if (notif.type === "browser_frame") {
+          setAgentBrowserFrame({
+            data: notif.data,
+            width: notif.width,
+            height: notif.height,
+          });
           return;
         }
         const notifSid = "session_id" in notif ? notif.session_id : undefined;
@@ -640,6 +798,7 @@ export default function App() {
   }, [clearStreamBatch, refreshSnapshot, refreshState, refreshAutomations, refreshQuotas, showToast]);
 
   const currentPreviewKey = state?.current_session_id || "__default__";
+  currentPreviewKeyRef.current = currentPreviewKey;
   const currentPreviewState = previewBySession[currentPreviewKey] ?? {
     tabs: [],
     activeId: null,
@@ -914,21 +1073,28 @@ export default function App() {
             }
             automationsOpen={automationsOpen}
             automations={automations}
+            runs={runs}
+            activeWorker={activeWorker}
+            onSelectWorker={handleSelectOrchTask}
             onOpenAutomations={() => {
+              setActiveWorker(null);
               setAutomationsOpen(true);
               void refreshAutomations();
             }}
             onNewSession={(ws) => {
+              setActiveWorker(null);
               setAutomationsOpen(false);
               setPendingMessages([]);
               void createNewSession(ws).then(refreshState);
             }}
             onOpenSession={(ws, sid) => {
+              setActiveWorker(null);
               setAutomationsOpen(false);
               setPendingMessages([]);
               void openSession(ws, sid).then(refreshState);
             }}
             onSwitchWorkspace={(path) => {
+              setActiveWorker(null);
               setAutomationsOpen(false);
               setPendingMessages([]);
               void switchWorkspace(path).then(refreshState);
@@ -1069,6 +1235,7 @@ export default function App() {
               const next = !v;
               if (next) {
                 setInboxOpen(false);
+                setDiffTaskTarget(null);
                 void refreshGitChanges();
               }
               return next;
@@ -1084,87 +1251,163 @@ export default function App() {
           sessionTitle={currentSessionTitle}
         />
 
-        <MessageList
-          events={state.events}
-          streamingText={streamingText}
-          streamingReasoning={streamingReasoning}
-          activeTool={activeTool}
-          isRunning={state.is_running}
-          prefs={prefs}
-          workspace={state.workspace}
-          workspaceName={state.workspace_name}
-          pendingMessages={pendingMessages}
-          isNoProject={Boolean(state.is_no_project)}
-          projects={state.projects || []}
-          onSwitchWorkspace={(path) => {
-            void switchWorkspace(path).then(refreshState);
-          }}
-          onSwitchToNoProject={() => {
-            void switchToNoProject().then(refreshState);
-          }}
-          onCreateProject={(parentDir, name) => {
-            void createProject(parentDir, name).then(refreshState);
-          }}
-          onPickWorkspaceFolder={() => {
-            void pickWorkspaceFolder().then((picked) => {
-              if (picked) void switchWorkspace(picked).then(refreshState);
-            });
-          }}
-          onForkTurn={(turnId) => {
-            void forkTurn(turnId);
-          }}
-          onOpenMediaPreview={(item) => {
-            openPreviewTab(item);
-          }}
-        />
+        {(() => {
+          const activeRun = activeWorker
+            ? runs.find((r) => r.run_id === activeWorker.runId) || null
+            : null;
+          const activeTask =
+            activeRun && activeWorker
+              ? activeRun.tasks.find((t) => t.id === activeWorker.taskId) || null
+              : null;
 
-        <Composer
-          isRunning={state.is_running}
-          queuedCount={state.queued_count}
-          pendingApproval={state.pending_approval}
-          pendingQuestion={state.pending_question}
-          contentWidth={prefs.contentWidth}
-          sendOnEnter={prefs.sendOnEnter}
-          modelId={state.model_id}
-          currentProfile={state.current_profile}
-          profileItems={
-            state.profile_items && state.profile_items.length > 0
-              ? state.profile_items
-              : state.available_profiles.map((name) => ({ name, model_id: "" }))
+          if (activeRun && activeTask) {
+            return (
+              <WorkerDetailView
+                run={activeRun}
+                task={activeTask}
+                log={taskLog}
+                logLoading={taskLogLoading}
+                onBackToCoordinator={handleBackToCoordinator}
+                onSelectTask={handleSelectOrchTask}
+                onRefreshLog={(runId, taskId) => void refreshTaskLog(runId, taskId)}
+                onSteerTask={async (runId, taskId, message) => {
+                  try {
+                    await steerRunTask(runId, taskId, message);
+                    showToast(`已向 Worker ${taskId} 发送指令`);
+                    void refreshRuns();
+                  } catch (e) {
+                    showToast(`发送失败：${e instanceof Error ? e.message : String(e)}`);
+                  }
+                }}
+                onCancelTask={async (runId, taskId) => {
+                  try {
+                    await cancelRunTask(runId, taskId);
+                    showToast(`已中止 Worker ${taskId}`);
+                    void refreshRuns();
+                  } catch (e) {
+                    showToast(`中止失败：${e instanceof Error ? e.message : String(e)}`);
+                  }
+                }}
+                onMergeTask={async (runId, taskId) => {
+                  try {
+                    const res = await mergeRunTask(runId, taskId);
+                    showToast(res.message || `已合并 Worker ${taskId} 分支`);
+                    void refreshRuns();
+                    void refreshGitChanges();
+                  } catch (e) {
+                    showToast(`合并失败：${e instanceof Error ? e.message : String(e)}`);
+                  }
+                }}
+                onOpenTaskDiff={(runId, task) => void handleOpenTaskDiff(runId, task)}
+                onCleanupRun={async (runId) => {
+                  try {
+                    const res = await cleanupRunWorktrees(runId);
+                    showToast(`已清理 ${res.cleaned} 个临时 worktree`);
+                    void refreshRuns();
+                  } catch (e) {
+                    showToast(`清理失败：${e instanceof Error ? e.message : String(e)}`);
+                  }
+                }}
+              />
+            );
           }
-          permissionMode={state.permission_mode}
-          reasoningEffort={state.reasoning_effort || "auto"}
-          skills={state.skills || []}
-          externalDraft={composerDraft}
-          pickedElements={pickedElements}
-          onRemovePickedElement={(idx) =>
-            setPickedElements((prev) => prev.filter((_, i) => i !== idx))
-          }
-          onClearPickedElements={() => setPickedElements([])}
-          onSwitchModel={(p, m) => {
-            void switchModel(p, m).then(refreshState);
-          }}
-          onSwitchMode={(m) => {
-            void switchPermissionMode(m).then(refreshState);
-          }}
-          onSwitchReasoning={(effort) => {
-            void switchReasoningEffort(effort).then(refreshState);
-          }}
-          onSend={(p, interrupt, images) => {
-            void handleSend(p, interrupt, images);
-          }}
-          onAbort={() => {
-            void abortTurn();
-          }}
-          onApprove={(callId, decision) => {
-            setState((prev) => (prev ? { ...prev, pending_approval: null } : prev));
-            void submitApproval(callId, decision);
-          }}
-          onAnswerQuestion={(callId, choice) => {
-            setState((prev) => (prev ? { ...prev, pending_question: null } : prev));
-            void submitQuestion(callId, choice);
-          }}
-        />
+
+          const currentSessionRuns = runs.filter(
+            (r) => r.coordinator_session_id === state.current_session_id
+          );
+          return (
+            <>
+              {currentSessionRuns.length > 0 && (
+                <OrchestrationStatusStrip
+                  runs={currentSessionRuns}
+                  onOpenWorker={handleSelectOrchTask}
+                />
+              )}
+
+              <MessageList
+                events={state.events}
+                streamingText={streamingText}
+                streamingReasoning={streamingReasoning}
+                activeTool={activeTool}
+                isRunning={state.is_running}
+                prefs={prefs}
+                workspace={state.workspace}
+                workspaceName={state.workspace_name}
+                pendingMessages={pendingMessages}
+                isNoProject={Boolean(state.is_no_project)}
+                projects={state.projects || []}
+                onSwitchWorkspace={(path) => {
+                  void switchWorkspace(path).then(refreshState);
+                }}
+                onSwitchToNoProject={() => {
+                  void switchToNoProject().then(refreshState);
+                }}
+                onCreateProject={(parentDir, name) => {
+                  void createProject(parentDir, name).then(refreshState);
+                }}
+                onPickWorkspaceFolder={() => {
+                  void pickWorkspaceFolder().then((picked) => {
+                    if (picked) void switchWorkspace(picked).then(refreshState);
+                  });
+                }}
+                onForkTurn={(turnId) => {
+                  void forkTurn(turnId);
+                }}
+                onOpenMediaPreview={(item) => {
+                  openPreviewTab(item);
+                }}
+              />
+
+              <Composer
+                isRunning={state.is_running}
+                queuedCount={state.queued_count}
+                pendingApproval={state.pending_approval}
+                pendingQuestion={state.pending_question}
+                contentWidth={prefs.contentWidth}
+                sendOnEnter={prefs.sendOnEnter}
+                modelId={state.model_id}
+                currentProfile={state.current_profile}
+                profileItems={
+                  state.profile_items && state.profile_items.length > 0
+                    ? state.profile_items
+                    : state.available_profiles.map((name) => ({ name, model_id: "" }))
+                }
+                permissionMode={state.permission_mode}
+                reasoningEffort={state.reasoning_effort || "auto"}
+                skills={state.skills || []}
+                externalDraft={composerDraft}
+                pickedElements={pickedElements}
+                onRemovePickedElement={(idx) =>
+                  setPickedElements((prev) => prev.filter((_, i) => i !== idx))
+                }
+                onClearPickedElements={() => setPickedElements([])}
+                onSwitchModel={(p, m) => {
+                  void switchModel(p, m).then(refreshState);
+                }}
+                onSwitchMode={(m) => {
+                  void switchPermissionMode(m).then(refreshState);
+                }}
+                onSwitchReasoning={(effort) => {
+                  void switchReasoningEffort(effort).then(refreshState);
+                }}
+                onSend={(p, interrupt, images) => {
+                  void handleSend(p, interrupt, images);
+                }}
+                onAbort={() => {
+                  void abortTurn();
+                }}
+                onApprove={(callId, decision) => {
+                  setState((prev) => (prev ? { ...prev, pending_approval: null } : prev));
+                  void submitApproval(callId, decision);
+                }}
+                onAnswerQuestion={(callId, choice) => {
+                  setState((prev) => (prev ? { ...prev, pending_question: null } : prev));
+                  void submitQuestion(callId, choice);
+                }}
+              />
+            </>
+          );
+        })()}
       </div>
       )}
 
@@ -1187,6 +1430,7 @@ export default function App() {
             tabs={currentPreviewState.tabs}
             activeTabId={activePreviewTab.id}
             width={mediaPreviewWidth}
+            agentBrowserFrame={agentBrowserFrame}
             suspended={settingsOpen || automationsOpen || quotaPopoverOpen || quickOpen}
             onSelectTab={selectPreviewTab}
             onCloseTab={closePreviewTab}
@@ -1210,11 +1454,43 @@ export default function App() {
           <ChangesPanel
             changes={gitChanges}
             loading={changesLoading}
-            onRefresh={() => void refreshGitChanges()}
-            onClose={() => setChangesOpen(false)}
+            targetLabel={diffTaskTarget?.label || null}
+            onResetTarget={
+              diffTaskTarget
+                ? () => {
+                    setDiffTaskTarget(null);
+                    void refreshGitChanges();
+                  }
+                : undefined
+            }
+            onRefresh={() => {
+              if (diffTaskTarget) {
+                setChangesLoading(true);
+                void fetchRunTaskDiff(diffTaskTarget.runId, diffTaskTarget.taskId)
+                  .then(setGitChanges)
+                  .finally(() => setChangesLoading(false));
+              } else {
+                void refreshGitChanges();
+              }
+            }}
+            onClose={() => {
+              setDiffTaskTarget(null);
+              setChangesOpen(false);
+            }}
             onSendFeedback={(feedback) => {
-              void handleSend(feedback, false);
-              showToast("已将 Diff 批注发送给当前会话");
+              if (diffTaskTarget) {
+                void steerRunTask(diffTaskTarget.runId, diffTaskTarget.taskId, feedback)
+                  .then(() => {
+                    showToast(`已将 Diff 批注直接打回给 ${diffTaskTarget.label}`);
+                    void refreshRuns();
+                  })
+                  .catch((e) => {
+                    showToast(`打回失败：${e instanceof Error ? e.message : String(e)}`);
+                  });
+              } else {
+                void handleSend(feedback, false);
+                showToast("已将 Diff 批注发送给当前会话");
+              }
             }}
           />
         </PanelBoundary>

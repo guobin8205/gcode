@@ -1,6 +1,8 @@
 pub use gcode_core::init_diagnostics;
 pub use gcode_tools::automation as automations;
+pub mod browser;
 pub mod feishu;
+pub mod orchestration;
 pub mod quota;
 pub mod web_preview;
 
@@ -294,6 +296,7 @@ struct ServerState {
     automation_lease: Option<std::fs::File>,
     quota_cache: Arc<quota::QuotaCache>,
     feishu: Arc<feishu::FeishuBridge>,
+    orchestrator: Arc<orchestration::OrchestratorManager>,
 }
 
 fn broadcast_session_notif(
@@ -418,6 +421,12 @@ async fn spawn_session_actor(
         runtime.max_steps_per_turn = 128;
     }
     runtime.reasoning_effort = state.global_effort.clone();
+    orchestration::register_orchestration_tools(
+        &mut runtime.tools,
+        state.orchestrator.clone(),
+        session_id.clone(),
+    );
+    browser::register_browser_tool(&mut runtime.tools, state.broadcast_tx.clone());
 
     let events = runtime.store.active_events();
     let last_usage = extract_last_usage(&events);
@@ -1159,7 +1168,12 @@ pub async fn start_server(
         automation_lease,
         quota_cache: Arc::new(quota::QuotaCache::new()),
         feishu: feishu::FeishuBridge::new(),
+        orchestrator: Arc::new(orchestration::OrchestratorManager::new(
+            broadcast_tx.clone(),
+        )),
     });
+    state.orchestrator.bind_server(&state);
+    browser::bind_browser_broadcast(broadcast_tx.clone());
 
     let (initial_actor, initial_sid) = spawn_session_actor(
         state.clone(),
@@ -2668,6 +2682,199 @@ fn hidden_git_cmd() -> std::process::Command {
     cmd
 }
 
+#[derive(Deserialize)]
+struct WorkerSteerReq {
+    message: String,
+}
+
+async fn get_runs(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let ws = state.active_view.read().await.workspace.clone();
+    let runs = state.orchestrator.list_runs(&ws);
+    Json(serde_json::json!({ "runs": runs }))
+}
+
+async fn get_run_task_log(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path((run_id, task_id)): axum::extract::Path<(String, String)>,
+) -> impl IntoResponse {
+    let ws = state.active_view.read().await.workspace.clone();
+    match state.orchestrator.read_task_log(&ws, &run_id, &task_id) {
+        Ok(log) => (StatusCode::OK, Json(serde_json::json!({ "log": log }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn get_run_task_diff(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path((run_id, task_id)): axum::extract::Path<(String, String)>,
+) -> impl IntoResponse {
+    let ws = state.active_view.read().await.workspace.clone();
+    let orch = state.orchestrator.clone();
+    match tokio::task::spawn_blocking(move || orch.get_task_diff(&ws, &run_id, &task_id)).await {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or_default())),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn post_run_task_steer(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path((run_id, task_id)): axum::extract::Path<(String, String)>,
+    Json(req): Json<WorkerSteerReq>,
+) -> impl IntoResponse {
+    let msg = req.message.trim().to_string();
+    if msg.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "消息不能为空" })),
+        );
+    }
+    let ws = state.active_view.read().await.workspace.clone();
+    // 若该 Worker 正在运行，用户主动插话改向时自动先中止当前轮再无缝续跑
+    if state
+        .orchestrator
+        .cancel_worker(&ws, &run_id, &task_id)
+        .unwrap_or(false)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    match state
+        .orchestrator
+        .launch_worker(ws, run_id, task_id, Some(msg), None)
+        .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn post_run_task_cancel(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path((run_id, task_id)): axum::extract::Path<(String, String)>,
+) -> impl IntoResponse {
+    let ws = state.active_view.read().await.workspace.clone();
+    match state.orchestrator.cancel_worker(&ws, &run_id, &task_id) {
+        Ok(stopped) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "stopped": stopped }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn post_run_task_merge(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path((run_id, task_id)): axum::extract::Path<(String, String)>,
+) -> impl IntoResponse {
+    let ws = state.active_view.read().await.workspace.clone();
+    let orch = state.orchestrator.clone();
+    match tokio::task::spawn_blocking(move || orch.merge_task(&ws, &run_id, &task_id)).await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn post_run_cleanup(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path(run_id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let ws = state.active_view.read().await.workspace.clone();
+    let orch = state.orchestrator.clone();
+    match tokio::task::spawn_blocking(move || orch.cleanup_run(&ws, &run_id)).await {
+        Ok(Ok(cleaned)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "cleaned": cleaned })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct BrowserInputReq {
+    action: String,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+async fn get_browser_frame() -> impl IntoResponse {
+    match browser::latest_browser_frame() {
+        Some(f) => (StatusCode::OK, Json(serde_json::to_value(f).unwrap_or_default())),
+        None => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "data": null })),
+        ),
+    }
+}
+
+async fn post_browser_input(Json(req): Json<BrowserInputReq>) -> impl IntoResponse {
+    let Some(driver) = browser::current_driver() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "WebView2 驱动未就绪" })),
+        );
+    };
+    let res = match req.action.as_str() {
+        "click" => {
+            let (Some(x), Some(y)) = (req.x, req.y) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "缺少 x/y 坐标" })),
+                );
+            };
+            driver.click(x, y, "left", 1).await
+        }
+        "key" => {
+            let Some(k) = req.key.as_deref() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "缺少 key" })),
+                );
+            };
+            driver.key(k, 60).await
+        }
+        "reload" => driver.eval("location.reload()").await,
+        "close" => driver.close().await.map(|()| serde_json::json!({ "ok": true })),
+        other => Err(anyhow::anyhow!("不支持的操作: {other}")),
+    };
+    match res {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
 async fn get_git_changes(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     let ws = state.active_view.read().await.workspace.clone();
     let resp = tokio::task::spawn_blocking(move || {
@@ -2906,16 +3113,30 @@ fn is_builtin_core_tool(name: &str) -> bool {
             | "session_search"
             | "spawn_agent"
             | "ask_user"
+            | "run_create"
+            | "run_add_tasks"
+            | "run_status"
+            | "worker_spawn"
+            | "worker_send"
+            | "worker_cancel"
+            | "run_merge"
+            | "browser"
     )
 }
 
 fn collect_skill_items(workspace_root: &Path, disabled_skills: &[String]) -> Vec<SkillItemDto> {
+    let ws_agent = workspace_root.join(".agent").join("skills");
+    let ws_agents = workspace_root.join(".agents").join("skills");
     let ws_gcode = workspace_root.join(".gcode").join("skills");
     let ws_claude = workspace_root.join(".claude").join("skills");
     gcode_tools::discover_skills(workspace_root)
         .into_iter()
         .map(|s| {
-            let source = if s.path.starts_with(&ws_gcode) {
+            let source = if s.path.starts_with(&ws_agent) {
+                "项目 .agent"
+            } else if s.path.starts_with(&ws_agents) {
+                "项目 .agents"
+            } else if s.path.starts_with(&ws_gcode) {
                 "项目 .gcode"
             } else if s.path.starts_with(&ws_claude) {
                 "项目 .claude"
