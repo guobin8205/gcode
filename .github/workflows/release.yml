@@ -57,7 +57,7 @@ jobs:
 
           # 3. 命令行 CLI 压缩包
           New-Item -ItemType Directory -Force staging_cli | Out-Null
-          Copy-Item "target/release/gcode.exe" "staging_cli/gcode.exe"
+          Copy-Item "target/release/gcode-cli.exe" "staging_cli/gcode.exe"
           Copy-Item "README.md" "staging_cli/README.md"
           Compress-Archive -Path "staging_cli/*" -DestinationPath "release_dist/gcode-cli-windows-x64.zip" -Force
 
@@ -78,7 +78,7 @@ jobs:
       - name: Package Linux CLI
         run: |
           mkdir -p release_dist staging_cli
-          cp target/release/gcode staging_cli/gcode
+          cp target/release/gcode-cli staging_cli/gcode
           cp README.md staging_cli/README.md
           tar -czf release_dist/gcode-cli-linux-x64.tar.gz -C staging_cli .
       - uses: actions/upload-artifact@v4

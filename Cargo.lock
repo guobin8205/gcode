@@ -759,12 +759,17 @@ dependencies = [
  "async-trait",
  "chrono",
  "clap",
+ "futures",
  "gcode-core",
  "gcode-models",
  "gcode-protocol",
+ "gcode-server",
  "gcode-tools",
  "gcode-tui",
+ "reqwest",
+ "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
 ]
 

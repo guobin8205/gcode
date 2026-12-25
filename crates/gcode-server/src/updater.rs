@@ -159,6 +159,15 @@ pub async fn check_for_updates() -> UpdateCheckDto {
         };
     }
 
+    if resp.status() == reqwest::StatusCode::FORBIDDEN
+        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        // 公司共享公网 IP 常触发 GitHub API 匿名限流（60次/小时），自动回退到免限流的 releases/latest 重定向探测
+        if let Some(fallback) = check_via_latest_redirect(&client).await {
+            return fallback;
+        }
+    }
+
     if !resp.status().is_success() {
         return UpdateCheckDto {
             error: Some(format!("GitHub API 返回 HTTP {}", resp.status().as_u16())),
@@ -205,6 +214,48 @@ pub async fn check_for_updates() -> UpdateCheckDto {
         can_self_update,
         error: None,
     }
+}
+
+async fn check_via_latest_redirect(client: &reqwest::Client) -> Option<UpdateCheckDto> {
+    let latest_url = format!("{RELEASES_PAGE_URL}/latest");
+    let resp = client.get(&latest_url).send().await.ok()?;
+    let final_url = resp.url().as_str().to_string();
+    let tag = final_url
+        .split("/releases/tag/")
+        .nth(1)?
+        .split(['?', '#'])
+        .next()?
+        .to_string();
+    if tag.trim().is_empty() {
+        return None;
+    }
+    let latest_clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(CURRENT_VERSION, &latest_clean);
+    let download_url = if cfg!(windows) {
+        Some(format!(
+            "{RELEASES_PAGE_URL}/download/{tag}/gcode-desktop-windows-x64.exe"
+        ))
+    } else {
+        None
+    };
+    Some(UpdateCheckDto {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: Some(latest_clean),
+        has_update,
+        release_url: final_url,
+        release_name: Some(format!("gcode {tag}")),
+        release_notes: None,
+        published_at: None,
+        download_url,
+        asset_name: if cfg!(windows) {
+            Some("gcode-desktop-windows-x64.exe".to_string())
+        } else {
+            None
+        },
+        asset_size: None,
+        can_self_update: cfg!(windows) && has_update,
+        error: None,
+    })
 }
 
 /// 下载新版 `gcode-desktop.exe` 并通过独立 PowerShell 脚本原子替换、自动重启客户端。

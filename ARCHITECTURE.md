@@ -34,7 +34,7 @@ gcode/
     └── gcode-cli/              # 7. `gcode-cli` 二进制入口（参数解析、配置加载、启动 TUI/Headless）
 ```
 
-**依赖隔离原则：** `gcode-protocol` 不引入任何重型运行时依赖；`gcode-core` 绝不依赖 `gcode-tui`，确保内核 100% 无头化（Headless），`gcode-server` 复用同一运行时，Tauri 客户端在进程中启动该服务。
+**依赖隔离与能力统一原则：** `gcode-protocol` 不引入任何重型运行时依赖；`gcode-core` 绝不依赖 `gcode-tui`，确保内核 100% 无头化（Headless）。**`gcode-server` 是唯一能力中枢**（承载多 Agent 编排、`agy`/`codex` 主控、定时任务、外援额度、飞书长连接、在线升级与会话服务），`gcode-desktop`（Tauri 桌面壳）与 `gcode-cli`（无头/终端壳：`gcode -p`、`gcode serve`、`gcode quota/update/runs`）均直接内嵌 `gcode-server`，新能力统一沉淀在 `gcode-server` 中实现，严禁仅在桌面端分叉能力。
 
 独立服务从 `GCODE_SERVER_TOKEN` 获取访问令牌，要求至少 32 个随机十六进制字符。浏览器开发模式通过 `VITE_GCODE_SERVER_TOKEN` 使用同一个令牌。
 
