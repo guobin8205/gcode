@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Desktop & CLI
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/gcode-desktop/package-lock.json
+
+      - name: Build desktop frontend
+        working-directory: apps/gcode-desktop
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Build Windows Release binaries
+        run: |
+          rustup show
+          cargo build --release --manifest-path apps/gcode-desktop/src-tauri/Cargo.toml --locked
+          cargo build --release -p gcode-cli --locked
+
+      - name: Package Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release_dist | Out-Null
+
+          # 1. 单文件桌面端（专供应用内一键热升级直接下载替换）
+          Copy-Item "apps/gcode-desktop/src-tauri/target/release/gcode-desktop.exe" "release_dist/gcode-desktop-windows-x64.exe"
+
+          # 2. 桌面端便携压缩包（含公开 skills 模板与 README）
+          New-Item -ItemType Directory -Force staging_desktop | Out-Null
+          Copy-Item "apps/gcode-desktop/src-tauri/target/release/gcode-desktop.exe" "staging_desktop/gcode-desktop.exe"
+          Copy-Item "README.md" "staging_desktop/README.md"
+          Copy-Item -Recurse "examples" "staging_desktop/examples"
+          Compress-Archive -Path "staging_desktop/*" -DestinationPath "release_dist/gcode-desktop-windows-x64.zip" -Force
+
+          # 3. 命令行 CLI 压缩包
+          New-Item -ItemType Directory -Force staging_cli | Out-Null
+          Copy-Item "target/release/gcode.exe" "staging_cli/gcode.exe"
+          Copy-Item "README.md" "staging_cli/README.md"
+          Compress-Archive -Path "staging_cli/*" -DestinationPath "release_dist/gcode-cli-windows-x64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release_dist/*
+
+  build-linux-cli:
+    name: Build Linux CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Linux CLI binary
+        run: |
+          rustup show
+          cargo build --release -p gcode-cli --locked
+      - name: Package Linux CLI
+        run: |
+          mkdir -p release_dist staging_cli
+          cp target/release/gcode staging_cli/gcode
+          cp README.md staging_cli/README.md
+          tar -czf release_dist/gcode-cli-linux-x64.tar.gz -C staging_cli .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: release_dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux-cli]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all_artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: all_artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: gcode ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: all_artifacts/*

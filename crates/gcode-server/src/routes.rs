@@ -9,7 +9,10 @@ pub(super) fn router(state: Arc<ServerState>, access_token: String) -> Router {
         )
         .route("/api/state", get(get_state))
         .route("/api/quota", get(get_quota))
-        .route("/api/feishu", get(get_feishu_status).post(post_feishu_config))
+        .route(
+            "/api/feishu",
+            get(get_feishu_status).post(post_feishu_config),
+        )
         .route("/api/feishu/test", post(post_feishu_test))
         .route("/api/prompt", post(post_prompt))
         .route("/api/abort", post(post_abort))
@@ -95,6 +98,8 @@ pub(super) fn router(state: Arc<ServerState>, access_token: String) -> Router {
         )
         .route("/api/browser/frame", get(get_browser_frame))
         .route("/api/browser/input", post(post_browser_input))
+        .route("/api/update/check", get(get_update_check))
+        .route("/api/update/apply", post(post_update_apply))
         .route("/ws", get(ws_handler))
         .layer(axum::middleware::from_fn_with_state(
             access_token,

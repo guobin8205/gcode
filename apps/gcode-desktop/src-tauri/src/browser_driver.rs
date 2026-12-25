@@ -6,7 +6,10 @@ use gcode_server::browser::{
     anyhow, async_trait, decode_base64, publish_browser_frame,
 };
 use serde_json::{Value, json};
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl, webview::WebviewBuilder};
+use tauri::{
+    AppHandle, LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl,
+    webview::WebviewBuilder,
+};
 
 use crate::web_label;
 
@@ -182,10 +185,9 @@ impl WebView2BrowserDriver {
         use windows::core::HSTRING;
 
         let label = self.target_label();
-        let wv = self
-            .app
-            .get_webview(&label)
-            .ok_or_else(|| anyhow!("内嵌浏览器尚未打开，请先调用 browser(action=\"open\", url=...)"))?;
+        let wv = self.app.get_webview(&label).ok_or_else(|| {
+            anyhow!("内嵌浏览器尚未打开，请先调用 browser(action=\"open\", url=...)")
+        })?;
 
         let method_owned = method.to_string();
         let params_json = params.to_string();
@@ -226,7 +228,9 @@ impl WebView2BrowserDriver {
                 let m = HSTRING::from(method_owned.as_str());
                 let p = HSTRING::from(params_json.as_str());
                 if let Err(e) = core.CallDevToolsProtocolMethod(&m, &p, &handler) {
-                    send_err(format!("CallDevToolsProtocolMethod({method_owned}) 失败: {e}"));
+                    send_err(format!(
+                        "CallDevToolsProtocolMethod({method_owned}) 失败: {e}"
+                    ));
                 }
             }
         })
@@ -278,213 +282,243 @@ impl WebView2BrowserDriver {
             };
 
             // 0. Page.screencastFrame（将 1:1 离屏画面实时推送到前端预览框，同时 ACK 保持推流）
-            if let Ok(recv) = core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Page.screencastFrame")) {
+            if let Ok(recv) =
+                core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Page.screencastFrame"))
+            {
                 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
                 let core_for_ack = core.clone();
                 let vp_for_cb = vp_arc.clone();
                 let last_ms = last_frame_arc.clone();
-                let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        let mut ptr = PWSTR::null();
-                        if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
-                            if let Ok(raw) = ptr.to_string()
-                                && let Ok(v) = serde_json::from_str::<Value>(&raw)
-                            {
-                                if let Some(sid) = v.get("sessionId").and_then(|x| x.as_i64()) {
-                                    let ack_params = json!({ "sessionId": sid }).to_string();
-                                    let noop = CallDevToolsProtocolMethodCompletedHandler::create(
-                                        Box::new(|_, _| Ok(())),
-                                    );
-                                    let _ = core_for_ack.CallDevToolsProtocolMethod(
-                                        &HSTRING::from("Page.screencastFrameAck"),
-                                        &HSTRING::from(ack_params.as_str()),
-                                        &noop,
-                                    );
-                                }
-                                let now = gcode_server::automations::now_ms();
-                                let should_emit = {
-                                    let mut guard = last_ms.lock().unwrap();
-                                    if now.saturating_sub(*guard) >= 50 {
-                                        *guard = now;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if should_emit
-                                    && let Some(data) = v.get("data").and_then(|x| x.as_str())
-                                    && !data.is_empty()
+                let handler =
+                    DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let mut ptr = PWSTR::null();
+                            if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
+                                if let Ok(raw) = ptr.to_string()
+                                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
                                 {
-                                    let (w, h, _) = *vp_for_cb.lock().unwrap();
-                                    publish_browser_frame(data.to_string(), w, h);
+                                    if let Some(sid) = v.get("sessionId").and_then(|x| x.as_i64()) {
+                                        let ack_params = json!({ "sessionId": sid }).to_string();
+                                        let noop =
+                                            CallDevToolsProtocolMethodCompletedHandler::create(
+                                                Box::new(|_, _| Ok(())),
+                                            );
+                                        let _ = core_for_ack.CallDevToolsProtocolMethod(
+                                            &HSTRING::from("Page.screencastFrameAck"),
+                                            &HSTRING::from(ack_params.as_str()),
+                                            &noop,
+                                        );
+                                    }
+                                    let now = gcode_server::automations::now_ms();
+                                    let should_emit = {
+                                        let mut guard = last_ms.lock().unwrap();
+                                        if now.saturating_sub(*guard) >= 50 {
+                                            *guard = now;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if should_emit
+                                        && let Some(data) = v.get("data").and_then(|x| x.as_str())
+                                        && !data.is_empty()
+                                    {
+                                        let (w, h, _) = *vp_for_cb.lock().unwrap();
+                                        publish_browser_frame(data.to_string(), w, h);
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(())
-                }));
+                        Ok(())
+                    }));
                 let mut token = 0i64;
                 let _ = recv.add_DevToolsProtocolEventReceived(&handler, &mut token);
             }
 
             // 1. Runtime.consoleAPICalled
-            if let Ok(recv) = core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Runtime.consoleAPICalled")) {
+            if let Ok(recv) =
+                core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Runtime.consoleAPICalled"))
+            {
                 let store = logs_arc.clone();
-                let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        let mut ptr = PWSTR::null();
-                        if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
-                            if let Ok(raw) = ptr.to_string()
-                                && let Ok(v) = serde_json::from_str::<Value>(&raw)
-                            {
-                                let level = v.get("type").and_then(|x| x.as_str()).unwrap_or("log").to_string();
-                                let text = v
-                                    .get("args")
-                                    .and_then(|x| x.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .map(|item| {
-                                                item.get("value")
-                                                    .map(|val| match val {
-                                                        Value::String(s) => s.clone(),
-                                                        other => other.to_string(),
-                                                    })
-                                                    .or_else(|| {
-                                                        item.get("description")
-                                                            .and_then(|d| d.as_str())
-                                                            .map(str::to_string)
-                                                    })
-                                                    .unwrap_or_default()
-                                            })
-                                            .collect::<Vec<_>>()
-                                            .join(" ")
-                                    })
-                                    .unwrap_or_default();
-                                if !text.trim().is_empty() {
-                                    store.lock().unwrap().push_console(level, text);
+                let handler =
+                    DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let mut ptr = PWSTR::null();
+                            if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
+                                if let Ok(raw) = ptr.to_string()
+                                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                                {
+                                    let level = v
+                                        .get("type")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("log")
+                                        .to_string();
+                                    let text = v
+                                        .get("args")
+                                        .and_then(|x| x.as_array())
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .map(|item| {
+                                                    item.get("value")
+                                                        .map(|val| match val {
+                                                            Value::String(s) => s.clone(),
+                                                            other => other.to_string(),
+                                                        })
+                                                        .or_else(|| {
+                                                            item.get("description")
+                                                                .and_then(|d| d.as_str())
+                                                                .map(str::to_string)
+                                                        })
+                                                        .unwrap_or_default()
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(" ")
+                                        })
+                                        .unwrap_or_default();
+                                    if !text.trim().is_empty() {
+                                        store.lock().unwrap().push_console(level, text);
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(())
-                }));
+                        Ok(())
+                    }));
                 let mut token = 0i64;
                 let _ = recv.add_DevToolsProtocolEventReceived(&handler, &mut token);
             }
 
             // 2. Runtime.exceptionThrown
-            if let Ok(recv) = core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Runtime.exceptionThrown")) {
+            if let Ok(recv) =
+                core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Runtime.exceptionThrown"))
+            {
                 let store = logs_arc.clone();
-                let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        let mut ptr = PWSTR::null();
-                        if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
-                            if let Ok(raw) = ptr.to_string()
-                                && let Ok(v) = serde_json::from_str::<Value>(&raw)
-                            {
-                                let detail = v
-                                    .pointer("/exceptionDetails/exception/description")
-                                    .and_then(|x| x.as_str())
-                                    .or_else(|| v.pointer("/exceptionDetails/text").and_then(|x| x.as_str()))
-                                    .unwrap_or("Uncaught JS exception");
-                                store.lock().unwrap().push_exception(detail.to_string());
+                let handler =
+                    DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let mut ptr = PWSTR::null();
+                            if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
+                                if let Ok(raw) = ptr.to_string()
+                                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                                {
+                                    let detail = v
+                                        .pointer("/exceptionDetails/exception/description")
+                                        .and_then(|x| x.as_str())
+                                        .or_else(|| {
+                                            v.pointer("/exceptionDetails/text")
+                                                .and_then(|x| x.as_str())
+                                        })
+                                        .unwrap_or("Uncaught JS exception");
+                                    store.lock().unwrap().push_exception(detail.to_string());
+                                }
                             }
                         }
-                    }
-                    Ok(())
-                }));
+                        Ok(())
+                    }));
                 let mut token = 0i64;
                 let _ = recv.add_DevToolsProtocolEventReceived(&handler, &mut token);
             }
 
             // 3. Network.requestWillBeSent (记录 requestId -> url 供 loadingFailed 查询)
-            if let Ok(recv) = core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Network.requestWillBeSent")) {
+            if let Ok(recv) =
+                core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Network.requestWillBeSent"))
+            {
                 let store = logs_arc.clone();
-                let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        let mut ptr = PWSTR::null();
-                        if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
-                            if let Ok(raw) = ptr.to_string()
-                                && let Ok(v) = serde_json::from_str::<Value>(&raw)
-                                && let (Some(rid), Some(url)) = (
-                                    v.get("requestId").and_then(|x| x.as_str()),
-                                    v.pointer("/request/url").and_then(|x| x.as_str()),
-                                )
-                            {
-                                let mut s = store.lock().unwrap();
-                                if s.request_urls.len() > 500 {
-                                    s.request_urls.clear();
+                let handler =
+                    DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let mut ptr = PWSTR::null();
+                            if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
+                                if let Ok(raw) = ptr.to_string()
+                                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                                    && let (Some(rid), Some(url)) = (
+                                        v.get("requestId").and_then(|x| x.as_str()),
+                                        v.pointer("/request/url").and_then(|x| x.as_str()),
+                                    )
+                                {
+                                    let mut s = store.lock().unwrap();
+                                    if s.request_urls.len() > 500 {
+                                        s.request_urls.clear();
+                                    }
+                                    s.request_urls.insert(rid.to_string(), url.to_string());
                                 }
-                                s.request_urls.insert(rid.to_string(), url.to_string());
                             }
                         }
-                    }
-                    Ok(())
-                }));
+                        Ok(())
+                    }));
                 let mut token = 0i64;
                 let _ = recv.add_DevToolsProtocolEventReceived(&handler, &mut token);
             }
 
             // 4. Network.responseReceived (记录 HTTP >= 400)
-            if let Ok(recv) = core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Network.responseReceived")) {
+            if let Ok(recv) =
+                core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Network.responseReceived"))
+            {
                 let store = logs_arc.clone();
-                let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        let mut ptr = PWSTR::null();
-                        if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
-                            if let Ok(raw) = ptr.to_string()
-                                && let Ok(v) = serde_json::from_str::<Value>(&raw)
-                            {
-                                let status = v.pointer("/response/status").and_then(|x| x.as_i64()).unwrap_or(200);
-                                if status >= 400 {
-                                    let url = v
-                                        .pointer("/response/url")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let st_text = v
-                                        .pointer("/response/statusText")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("");
-                                    store.lock().unwrap().push_network_issue(
-                                        url,
-                                        Some(status),
-                                        format!("HTTP {status} {st_text}").trim().to_string(),
-                                    );
+                let handler =
+                    DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let mut ptr = PWSTR::null();
+                            if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
+                                if let Ok(raw) = ptr.to_string()
+                                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                                {
+                                    let status = v
+                                        .pointer("/response/status")
+                                        .and_then(|x| x.as_i64())
+                                        .unwrap_or(200);
+                                    if status >= 400 {
+                                        let url = v
+                                            .pointer("/response/url")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let st_text = v
+                                            .pointer("/response/statusText")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("");
+                                        store.lock().unwrap().push_network_issue(
+                                            url,
+                                            Some(status),
+                                            format!("HTTP {status} {st_text}").trim().to_string(),
+                                        );
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(())
-                }));
+                        Ok(())
+                    }));
                 let mut token = 0i64;
                 let _ = recv.add_DevToolsProtocolEventReceived(&handler, &mut token);
             }
 
             // 5. Network.loadingFailed
-            if let Ok(recv) = core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Network.loadingFailed")) {
+            if let Ok(recv) =
+                core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Network.loadingFailed"))
+            {
                 let store = logs_arc.clone();
-                let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        let mut ptr = PWSTR::null();
-                        if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
-                            if let Ok(raw) = ptr.to_string()
-                                && let Ok(v) = serde_json::from_str::<Value>(&raw)
-                            {
-                                let rid = v.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
-                                let err = v
-                                    .get("errorText")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("loadingFailed")
-                                    .to_string();
-                                let mut s = store.lock().unwrap();
-                                let url = s.request_urls.get(rid).cloned().unwrap_or_default();
-                                s.push_network_issue(url, None, err);
+                let handler =
+                    DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let mut ptr = PWSTR::null();
+                            if args.ParameterObjectAsJson(&mut ptr).is_ok() && !ptr.is_null() {
+                                if let Ok(raw) = ptr.to_string()
+                                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                                {
+                                    let rid =
+                                        v.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+                                    let err = v
+                                        .get("errorText")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("loadingFailed")
+                                        .to_string();
+                                    let mut s = store.lock().unwrap();
+                                    let url = s.request_urls.get(rid).cloned().unwrap_or_default();
+                                    s.push_network_issue(url, None, err);
+                                }
                             }
                         }
-                    }
-                    Ok(())
-                }));
+                        Ok(())
+                    }));
                 let mut token = 0i64;
                 let _ = recv.add_DevToolsProtocolEventReceived(&handler, &mut token);
             }
@@ -517,7 +551,9 @@ impl BrowserDriver for WebView2BrowserDriver {
         self.apply_device_metrics(width, height, dpr).await?;
 
         if existed_before {
-            let _ = self.call_cdp("Page.navigate", json!({ "url": url }), 10).await?;
+            let _ = self
+                .call_cdp("Page.navigate", json!({ "url": url }), 10)
+                .await?;
         }
 
         // 给页面首屏渲染留出短暂稳定时间

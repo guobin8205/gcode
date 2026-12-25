@@ -488,7 +488,13 @@ async fn set_embedded_web_picker(
             return true;
         })()"#;
 
-        let _ = execute_webview_script(&app, &tab_id, if enabled { ENABLE_JS } else { DISABLE_JS }, 3).await?;
+        let _ = execute_webview_script(
+            &app,
+            &tab_id,
+            if enabled { ENABLE_JS } else { DISABLE_JS },
+            3,
+        )
+        .await?;
         Ok(())
     }
     #[cfg(not(windows))]

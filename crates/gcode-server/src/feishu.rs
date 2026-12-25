@@ -141,19 +141,19 @@ pub mod pbbp2 {
         pub fn encode_to_vec(&self) -> Vec<u8> {
             let mut out = Vec::new();
             if self.seq_id != 0 {
-                write_varint((1 << 3) | 0, &mut out);
+                write_varint(1 << 3, &mut out);
                 write_varint(self.seq_id, &mut out);
             }
             if self.log_id != 0 {
-                write_varint((2 << 3) | 0, &mut out);
+                write_varint(2 << 3, &mut out);
                 write_varint(self.log_id, &mut out);
             }
             if self.service != 0 {
-                write_varint((3 << 3) | 0, &mut out);
+                write_varint(3 << 3, &mut out);
                 write_varint(self.service as i64 as u64, &mut out);
             }
             if self.method != 0 {
-                write_varint((4 << 3) | 0, &mut out);
+                write_varint(4 << 3, &mut out);
                 write_varint(self.method as i64 as u64, &mut out);
             }
             for h in &self.headers {
@@ -457,7 +457,10 @@ impl FeishuBridge {
                 cfg.notify_chat_id.trim()
             ))
         } else {
-            Ok("凭据校验成功（未填写推送 chat_id，启用后在飞书给机器人发第一条消息会自动记住）".to_string())
+            Ok(
+                "凭据校验成功（未填写推送 chat_id，启用后在飞书给机器人发第一条消息会自动记住）"
+                    .to_string(),
+            )
         }
     }
 
@@ -470,7 +473,11 @@ impl FeishuBridge {
         let Ok(token) = self.get_tenant_access_token(&cfg).await else {
             return;
         };
-        let status_label = if ok { "✅ 执行完成" } else { "❌ 执行失败" };
+        let status_label = if ok {
+            "✅ 执行完成"
+        } else {
+            "❌ 执行失败"
+        };
         let preview: String = detail.chars().take(1800).collect();
         let msg = format!("[gcode 定时任务] {task_name} · {status_label}\n\n{preview}");
         let _ = self
@@ -513,12 +520,17 @@ impl FeishuBridge {
                 break;
             }
             if cfg.app_id.is_empty() || cfg.app_secret.is_empty() {
-                self.set_status(false, "缺少 App ID / App Secret", Some("请先填写飞书应用凭据".into()))
-                    .await;
+                self.set_status(
+                    false,
+                    "缺少 App ID / App Secret",
+                    Some("请先填写飞书应用凭据".into()),
+                )
+                .await;
                 break;
             }
 
-            self.set_status(false, "正在获取飞书长连接地址…", None).await;
+            self.set_status(false, "正在获取飞书长连接地址…", None)
+                .await;
             let ep = match self.fetch_ws_endpoint(&cfg).await {
                 Ok(e) => e,
                 Err(err) => {
@@ -537,7 +549,8 @@ impl FeishuBridge {
                 }
             };
 
-            self.set_status(false, "正在建立 WebSocket 长连接…", None).await;
+            self.set_status(false, "正在建立 WebSocket 长连接…", None)
+                .await;
             let tls_connector = build_ws_tls_connector();
             let conn = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -567,11 +580,13 @@ impl FeishuBridge {
             };
 
             backoff_secs = 2;
-            self.set_status(true, "已连接（飞书长连接在线）", None).await;
+            self.set_status(true, "已连接（飞书长连接在线）", None)
+                .await;
             broadcast_global_status(&state.broadcast_tx, "飞书双向管道已连接".to_string());
 
             let (mut write, mut read) = ws_stream.split();
-            let mut ping_interval = tokio::time::interval(Duration::from_secs(ep.ping_interval_secs));
+            let mut ping_interval =
+                tokio::time::interval(Duration::from_secs(ep.ping_interval_secs));
             ping_interval.tick().await;
             let mut ping_seq: u64 = 1;
 
@@ -610,12 +625,14 @@ impl FeishuBridge {
                         };
                         match msg {
                             WsMessage::Binary(bin) => {
-                                if let Ok(frame) = pbbp2::Frame::decode(bin.as_ref()) {
-                                    if let Some(ack) = self.handle_pbbp2_frame(&state, frame).await {
-                                        if write.send(WsMessage::Binary(ack.encode_to_vec().into())).await.is_err() {
-                                            break;
-                                        }
-                                    }
+                                if let Ok(frame) = pbbp2::Frame::decode(bin.as_ref())
+                                    && let Some(ack) = self.handle_pbbp2_frame(&state, frame).await
+                                    && write
+                                        .send(WsMessage::Binary(ack.encode_to_vec().into()))
+                                        .await
+                                        .is_err()
+                                {
+                                    break;
                                 }
                             }
                             WsMessage::Ping(data) => {
@@ -657,14 +674,15 @@ impl FeishuBridge {
         // 立刻构造 200 ACK，避免飞书 3 秒超时重投
         let ack = build_ack_frame(&frame, 200);
 
-        if msg_type == "event" && !frame.payload.is_empty() {
-            if let Ok(text) = String::from_utf8(frame.payload.clone()) {
-                let bridge = Arc::clone(self);
-                let st = Arc::clone(state);
-                tokio::spawn(async move {
-                    bridge.handle_event_json(st, &text).await;
-                });
-            }
+        if msg_type == "event"
+            && !frame.payload.is_empty()
+            && let Ok(text) = String::from_utf8(frame.payload.clone())
+        {
+            let bridge = Arc::clone(self);
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                bridge.handle_event_json(st, &text).await;
+            });
         }
         Some(ack)
     }
@@ -685,7 +703,10 @@ impl FeishuBridge {
         // 3. 白名单校验
         let cfg = self.config.read().await.clone();
         if !cfg.allowed_open_ids.is_empty()
-            && !cfg.allowed_open_ids.iter().any(|id| id == &inbound.sender_open_id)
+            && !cfg
+                .allowed_open_ids
+                .iter()
+                .any(|id| id == &inbound.sender_open_id)
         {
             return;
         }
@@ -712,7 +733,9 @@ impl FeishuBridge {
         // 5. 内置飞书快捷命令
         if text == "/help" {
             let help = "gcode 飞书管道可用命令：\n• 直接发消息：向当前绑定的 gcode 会话下发任务\n• /new：开启新会话\n• /ws <目录路径>：切换绑定工作区\n• /status：查看当前工作区与会话状态";
-            let _ = self.send_text_message(&cfg, &token, &inbound.chat_id, help).await;
+            let _ = self
+                .send_text_message(&cfg, &token, &inbound.chat_id, help)
+                .await;
             return;
         }
 
@@ -774,7 +797,9 @@ impl FeishuBridge {
         }
 
         if text == "/status" {
-            let binding = self.get_or_init_binding(&inbound.chat_id, &cfg, &state).await;
+            let binding = self
+                .get_or_init_binding(&inbound.chat_id, &cfg, &state)
+                .await;
             let _ = self
                 .send_text_message(
                     &cfg,
@@ -792,20 +817,23 @@ impl FeishuBridge {
         }
 
         // 6. 普通任务：路由到对应 SessionActor 执行并回传最终回复
-        let binding = self.get_or_init_binding(&inbound.chat_id, &cfg, &state).await;
+        let binding = self
+            .get_or_init_binding(&inbound.chat_id, &cfg, &state)
+            .await;
         if !is_no_project_path(&binding.workspace) {
             register_known_workspace(&binding.workspace);
         }
 
         // 写会话标题，方便桌面端侧边栏识别
         let mut meta = load_session_meta(&binding.workspace);
-        meta.entry(binding.session_id.clone()).or_insert_with(|| SessionMetaEntry {
-            title: Some(format!(
-                "[飞书] {}",
-                text.chars().take(24).collect::<String>()
-            )),
-            pinned: false,
-        });
+        meta.entry(binding.session_id.clone())
+            .or_insert_with(|| SessionMetaEntry {
+                title: Some(format!(
+                    "[飞书] {}",
+                    text.chars().take(24).collect::<String>()
+                )),
+                pinned: false,
+            });
         save_session_meta(&binding.workspace, &meta);
 
         let mode = automation_permission(&binding.workspace, gcode_core::is_project_trusted)
@@ -924,7 +952,10 @@ impl FeishuBridge {
                 return Ok(cached.token.clone());
             }
         }
-        let url = format!("{}/open-apis/auth/v3/tenant_access_token/internal", cfg.api_base());
+        let url = format!(
+            "{}/open-apis/auth/v3/tenant_access_token/internal",
+            cfg.api_base()
+        );
         let resp = self
             .client
             .post(&url)
@@ -1181,13 +1212,13 @@ fn parse_feishu_text_message(raw_json: &str) -> Option<InboundFeishuMessage> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let chat_id = message
-        .get("chat_id")
-        .and_then(Value::as_str)?
-        .to_string();
+    let chat_id = message.get("chat_id").and_then(Value::as_str)?.to_string();
     let content_raw = message.get("content").and_then(Value::as_str)?;
     let content_json: Value = serde_json::from_str(content_raw).ok()?;
-    let mut text = content_json.get("text").and_then(Value::as_str)?.to_string();
+    let mut text = content_json
+        .get("text")
+        .and_then(Value::as_str)?
+        .to_string();
 
     // 去除群聊里飞书自动插入的 `@_user_1` 占位符
     if let Some(mentions) = message.get("mentions").and_then(Value::as_array) {

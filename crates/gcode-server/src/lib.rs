@@ -4,6 +4,7 @@ pub mod browser;
 pub mod feishu;
 pub mod orchestration;
 pub mod quota;
+pub mod updater;
 pub mod web_preview;
 
 use std::collections::{HashMap, VecDeque};
@@ -711,8 +712,8 @@ async fn spawn_session_actor(
                             images: Vec::new(),
                         },
                     ) {
-                        let _ = worker_notif_tx
-                            .send(ServerNotification::EventAppended { event: ev });
+                        let _ =
+                            worker_notif_tx.send(ServerNotification::EventAppended { event: ev });
                     }
                     let res = worker_state
                         .orchestrator
@@ -1171,7 +1172,11 @@ async fn trigger_automation_run(
                         );
                         bg_state
                             .feishu
-                            .notify_automation_finished(&bg_task.name, false, "任务执行通道异常中断")
+                            .notify_automation_finished(
+                                &bg_task.name,
+                                false,
+                                "任务执行通道异常中断",
+                            )
                             .await;
                     }
                 }
@@ -1353,7 +1358,8 @@ async fn get_state(
                     || live.pending_approval.is_some()
                     || live.pending_question.is_some())
             {
-                let (pending_kind, pending_summary) = if let Some(ref appr) = live.pending_approval {
+                let (pending_kind, pending_summary) = if let Some(ref appr) = live.pending_approval
+                {
                     (
                         Some("approval".to_string()),
                         Some(format!("权限确认 · {}", appr.tool_name)),
@@ -1769,7 +1775,10 @@ async fn post_prompt(
         state
             .orchestrator
             .clear_coordinator_binding(&actor.workspace, &sid);
-        broadcast_global_status(&state.broadcast_tx, "已退出外置主控模式，恢复当前会话模型".into());
+        broadcast_global_status(
+            &state.broadcast_tx,
+            "已退出外置主控模式，恢复当前会话模型".into(),
+        );
         return (StatusCode::OK, Json(serde_json::json!({ "ok": true })));
     }
 
@@ -1781,9 +1790,7 @@ async fn post_prompt(
     if let Some(rest) = trimmed
         .strip_prefix("/orchestrate:codex")
         .map(str::trim)
-        .filter(|_| {
-            trimmed == "/orchestrate:codex" || trimmed.starts_with("/orchestrate:codex ")
-        })
+        .filter(|_| trimmed == "/orchestrate:codex" || trimmed.starts_with("/orchestrate:codex "))
     {
         external_backend = Some(orchestration::WorkerBackend::Codex);
         effective_prompt = if rest.is_empty() {
@@ -1820,7 +1827,10 @@ async fn post_prompt(
             }
             _ => {}
         }
-    } else if let Some(binding) = state.orchestrator.get_coordinator_binding(&actor.workspace, &sid) {
+    } else if let Some(binding) = state
+        .orchestrator
+        .get_coordinator_binding(&actor.workspace, &sid)
+    {
         external_backend = Some(binding.backend);
     }
 
@@ -2910,7 +2920,10 @@ async fn post_orchestration_config(
     Json(cfg): Json<orchestration::OrchestrationConfig>,
 ) -> impl IntoResponse {
     match state.orchestrator.save_config(cfg) {
-        Ok(saved) => (StatusCode::OK, Json(serde_json::to_value(saved).unwrap_or_default())),
+        Ok(saved) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(saved).unwrap_or_default()),
+        ),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -2935,7 +2948,10 @@ async fn post_create_run(
         .orchestrator
         .create_run(&av.workspace, &av.session_id, req.goal, req.tasks)
     {
-        Ok(run) => (StatusCode::OK, Json(serde_json::to_value(run).unwrap_or_default())),
+        Ok(run) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(run).unwrap_or_default()),
+        ),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -2950,7 +2966,10 @@ async fn post_add_run_tasks(
 ) -> impl IntoResponse {
     let ws = state.active_view.read().await.workspace.clone();
     match state.orchestrator.add_tasks(&ws, &run_id, req.tasks) {
-        Ok(run) => (StatusCode::OK, Json(serde_json::to_value(run).unwrap_or_default())),
+        Ok(run) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(run).unwrap_or_default()),
+        ),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -3003,7 +3022,10 @@ async fn get_run_task_diff(
     let ws = state.active_view.read().await.workspace.clone();
     let orch = state.orchestrator.clone();
     match tokio::task::spawn_blocking(move || orch.get_task_diff(&ws, &run_id, &task_id)).await {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or_default())),
+        Ok(Ok(resp)) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(resp).unwrap_or_default()),
+        ),
         Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -3055,7 +3077,10 @@ async fn post_run_task_cancel(
 ) -> impl IntoResponse {
     let ws = state.active_view.read().await.workspace.clone();
     match state.orchestrator.cancel_worker(&ws, &run_id, &task_id) {
-        Ok(stopped) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "stopped": stopped }))),
+        Ok(stopped) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "stopped": stopped })),
+        ),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -3117,11 +3142,11 @@ struct BrowserInputReq {
 
 async fn get_browser_frame() -> impl IntoResponse {
     match browser::latest_browser_frame() {
-        Some(f) => (StatusCode::OK, Json(serde_json::to_value(f).unwrap_or_default())),
-        None => (
+        Some(f) => (
             StatusCode::OK,
-            Json(serde_json::json!({ "data": null })),
+            Json(serde_json::to_value(f).unwrap_or_default()),
         ),
+        None => (StatusCode::OK, Json(serde_json::json!({ "data": null }))),
     }
 }
 
@@ -3152,10 +3177,33 @@ async fn post_browser_input(Json(req): Json<BrowserInputReq>) -> impl IntoRespon
             driver.key(k, 60).await
         }
         "reload" => driver.eval("location.reload()").await,
-        "close" => driver.close().await.map(|()| serde_json::json!({ "ok": true })),
+        "close" => driver
+            .close()
+            .await
+            .map(|()| serde_json::json!({ "ok": true })),
         other => Err(anyhow::anyhow!("不支持的操作: {other}")),
     };
     match res {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn get_update_check() -> impl IntoResponse {
+    Json(updater::check_for_updates().await)
+}
+
+#[derive(Deserialize, Default)]
+struct ApplyUpdateReq {
+    #[serde(default)]
+    download_url: Option<String>,
+}
+
+async fn post_update_apply(Json(req): Json<ApplyUpdateReq>) -> impl IntoResponse {
+    match updater::download_and_apply_update(req.download_url).await {
         Ok(v) => (StatusCode::OK, Json(v)),
         Err(e) => (
             StatusCode::BAD_REQUEST,

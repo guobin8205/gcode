@@ -3,6 +3,7 @@ import {
   abortTurn,
   actOnMemoryInbox,
   cancelRunTask,
+  checkAppUpdate,
   cleanupRunWorktrees,
   closeAllEmbeddedWeb,
   closeEmbeddedWeb,
@@ -215,6 +216,7 @@ export default function App() {
   const [quotas, setQuotas] = useState<QuotaItemDto[]>([]);
   const [quotasLoading, setQuotasLoading] = useState(false);
   const [quotaPopoverOpen, setQuotaPopoverOpen] = useState(false);
+  const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<UiPreferences>(loadPrefs);
   const [toast, setToast] = useState<string | null>(null);
   const [trustUpdating, setTrustUpdating] = useState(false);
@@ -244,6 +246,20 @@ export default function App() {
   useEffect(() => {
     if (settingsOpen) setSettingsVisited(true);
   }, [settingsOpen]);
+
+  // 启动 8 秒后后台静默检查一次 GitHub Releases 更新（失败静默不打扰）
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void checkAppUpdate()
+        .then((res) => {
+          if (res.has_update && res.latest_version) {
+            setAvailableUpdateVersion(res.latest_version);
+          }
+        })
+        .catch(() => {});
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -1549,6 +1565,7 @@ export default function App() {
         isRunning={state.is_running}
         inboxCount={state.inbox_count || 0}
         reflectDueCount={state.reflect_due_count || 0}
+        availableUpdateVersion={availableUpdateVersion}
         onRefreshQuotas={(force) => void refreshQuotas(Boolean(force))}
         onQuotaOpenChange={setQuotaPopoverOpen}
         onToggleChanges={() => {

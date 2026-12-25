@@ -608,6 +608,34 @@ export const saveOrchestrationConfig = (cfg: OrchestrationConfigDto) =>
 export const exitCoordinatorMode = () =>
   postJson<{ ok: boolean }>("/api/orchestration/coordinator/exit");
 
+export interface UpdateCheckDto {
+  current_version: string;
+  latest_version?: string | null;
+  has_update: boolean;
+  release_url: string;
+  release_name?: string | null;
+  release_notes?: string | null;
+  published_at?: string | null;
+  download_url?: string | null;
+  asset_name?: string | null;
+  asset_size?: number | null;
+  can_self_update: boolean;
+  error?: string | null;
+}
+
+export async function checkAppUpdate(): Promise<UpdateCheckDto> {
+  const base = await getApiBaseUrl();
+  const res = await fetch(`${base}/api/update/check`, { headers: authHeaders() });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export const applyAppUpdate = (download_url?: string | null) =>
+  postJson<{ ok: boolean; restarting?: boolean; message?: string }>(
+    "/api/update/apply",
+    download_url ? { download_url } : {}
+  );
+
 export interface BrowserFrameDto {
   data: string | null;
   width?: number;

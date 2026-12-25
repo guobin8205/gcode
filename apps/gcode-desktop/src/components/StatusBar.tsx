@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Gauge, GitBranch, Inbox, RefreshCw, Sparkles } from "lucide-react";
+import { ArrowUpCircle, Gauge, GitBranch, Inbox, RefreshCw, Sparkles } from "lucide-react";
 import type { QuotaItemDto, TokenUsage } from "../types";
 
 interface StatusBarProps {
@@ -16,6 +16,7 @@ interface StatusBarProps {
   isRunning: boolean;
   inboxCount: number;
   reflectDueCount: number;
+  availableUpdateVersion?: string | null;
   onRefreshQuotas: (force?: boolean) => void;
   onQuotaOpenChange?: (open: boolean) => void;
   onToggleChanges: () => void;
@@ -57,6 +58,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   isRunning,
   inboxCount,
   reflectDueCount,
+  availableUpdateVersion,
   onRefreshQuotas,
   onQuotaOpenChange,
   onToggleChanges,
@@ -325,6 +327,17 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             {formatTokens(lastUsage.prompt_tokens)} / {formatTokens(contextWindow)}
           </span>
         </button>
+
+        {availableUpdateVersion && (
+          <button
+            onClick={onOpenAppearance}
+            title={`发现新版本 v${availableUpdateVersion}，点击前往一键升级`}
+            className="flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300 transition hover:bg-emerald-500/25"
+          >
+            <ArrowUpCircle className="h-3 w-3" />
+            <span>v{availableUpdateVersion}</span>
+          </button>
+        )}
 
         <button
           onClick={onOpenAppearance}

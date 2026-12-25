@@ -119,12 +119,10 @@ impl QuotaCache {
         }
 
         // 并发采集本机外援 CLI 额度：Antigravity (agy usage --json) 与 Codex (~/.codex/sessions)
-        tasks.push(tokio::spawn(async move {
-            fetch_antigravity_quota(now).await
-        }));
-        tasks.push(tokio::spawn(async move {
-            fetch_codex_quota(now).await
-        }));
+        tasks.push(tokio::spawn(
+            async move { fetch_antigravity_quota(now).await },
+        ));
+        tasks.push(tokio::spawn(async move { fetch_codex_quota(now).await }));
 
         let mut items = Vec::new();
         for handle in tasks {
@@ -379,7 +377,10 @@ fn worst_level(limits: &[QuotaLimitDto]) -> &'static str {
 
 fn resolve_agy_executable() -> Option<PathBuf> {
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let candidate = PathBuf::from(local_app).join("agy").join("bin").join("agy.exe");
+        let candidate = PathBuf::from(local_app)
+            .join("agy")
+            .join("bin")
+            .join("agy.exe");
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -446,7 +447,13 @@ fn parse_antigravity_usage_json(raw: &str, now: u64) -> Option<QuotaItemDto> {
         let mut ordered: Vec<&Value> = buckets.iter().collect();
         ordered.sort_by_key(|b| {
             let w = b.get("window").and_then(Value::as_str).unwrap_or("");
-            if w == "5h" { 0 } else if w == "weekly" { 1 } else { 2 }
+            if w == "5h" {
+                0
+            } else if w == "weekly" {
+                1
+            } else {
+                2
+            }
         });
 
         for b in ordered {
@@ -596,7 +603,10 @@ fn parse_codex_rate_limits_line(line: &str, now: u64) -> Option<QuotaItemDto> {
             continue;
         };
         let remaining = (100.0 - used).clamp(0.0, 100.0).round() as u32;
-        let win_mins = win.get("window_minutes").and_then(Value::as_u64).unwrap_or(0);
+        let win_mins = win
+            .get("window_minutes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let label = match win_mins {
             240..=360 => "5h".to_string(),
             9000..=11000 => "周".to_string(),
@@ -604,10 +614,13 @@ fn parse_codex_rate_limits_line(line: &str, now: u64) -> Option<QuotaItemDto> {
             m if m >= 60 => format!("{}h", m / 60),
             _ => default_label.to_string(),
         };
-        let next_reset_ms = win
-            .get("resets_at")
-            .and_then(Value::as_u64)
-            .map(|sec| if sec > 10_000_000_000 { sec } else { sec * 1000 });
+        let next_reset_ms = win.get("resets_at").and_then(Value::as_u64).map(|sec| {
+            if sec > 10_000_000_000 {
+                sec
+            } else {
+                sec * 1000
+            }
+        });
         let reset_text = next_reset_ms.and_then(|ms| format_reset_countdown(ms, now));
         limits.push(QuotaLimitDto {
             label,
@@ -684,7 +697,8 @@ mod tests {
     #[test]
     fn parses_codex_rate_limits_line() {
         let line = r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":14.0,"window_minutes":300,"resets_at":1798009500},"secondary":{"used_percent":2.0,"window_minutes":10080,"resets_at":1798528025},"plan_type":"plus"}}}"#;
-        let item = parse_codex_rate_limits_line(line, 1_798_000_000_000).expect("parsed codex quota");
+        let item =
+            parse_codex_rate_limits_line(line, 1_798_000_000_000).expect("parsed codex quota");
         assert_eq!(item.provider_kind, "codex");
         assert_eq!(item.profile, "Codex (Plus)");
         assert_eq!(item.limits.len(), 2);

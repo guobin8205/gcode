@@ -292,7 +292,9 @@ impl AgentRuntime {
             .await;
             if let Err(error) = checkpoint {
                 let _ = tx.send(ServerNotification::StatusMessage {
-                    message: format!("无法记录本轮回滚基线（本轮对话已完成，仅跳过回滚点）：{error:#}"),
+                    message: format!(
+                        "无法记录本轮回滚基线（本轮对话已完成，仅跳过回滚点）：{error:#}"
+                    ),
                 });
             }
         }

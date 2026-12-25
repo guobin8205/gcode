@@ -415,8 +415,9 @@ impl OrchestratorManager {
         for task in &mut run.tasks {
             if task.status == TaskStatus::Running && !self.is_task_live(&run.run_id, &task.id) {
                 task.status = TaskStatus::Failed;
-                task.last_error =
-                    Some("Worker 进程未在运行（服务重启或异常退出），可调用 worker_send 恢复".into());
+                task.last_error = Some(
+                    "Worker 进程未在运行（服务重启或异常退出），可调用 worker_send 恢复".into(),
+                );
                 task.finished_at_ms = Some(automations::now_ms());
                 recovered = true;
             }
@@ -596,7 +597,13 @@ impl OrchestratorManager {
         Ok(run)
     }
 
-    fn update_task<F>(&self, workspace: &Path, run_id: &str, task_id: &str, f: F) -> Result<RunRecord>
+    fn update_task<F>(
+        &self,
+        workspace: &Path,
+        run_id: &str,
+        task_id: &str,
+        f: F,
+    ) -> Result<RunRecord>
     where
         F: FnOnce(&mut TaskRecord),
     {
@@ -655,7 +662,10 @@ impl OrchestratorManager {
         while start < len && !raw.is_char_boundary(start) {
             start += 1;
         }
-        Ok(format!("...[日志已截断，显示末尾 60KB]...\n{}", &raw[start..]))
+        Ok(format!(
+            "...[日志已截断，显示末尾 60KB]...\n{}",
+            &raw[start..]
+        ))
     }
 
     fn broadcast_runs_updated(&self, workspace: &Path) {
@@ -734,7 +744,9 @@ impl OrchestratorManager {
         }
 
         if self.is_task_live(&run_id, &task_id) {
-            return Err(anyhow!("子任务 {task_id} 正在运行中，请先等待或调用 worker_cancel"));
+            return Err(anyhow!(
+                "子任务 {task_id} 正在运行中，请先等待或调用 worker_cancel"
+            ));
         }
 
         let max_conc = self.get_config().max_concurrent_workers.max(1);
@@ -758,12 +770,15 @@ impl OrchestratorManager {
                     task.base_commit.clone(),
                 )
             } else {
-                let (wt_path, branch, base) =
-                    create_task_worktree(&workspace, &run_id, &task_id)?;
+                let (wt_path, branch, base) = create_task_worktree(&workspace, &run_id, &task_id)?;
                 (wt_path, Some(branch), Some(base))
             }
         } else {
-            (workspace.clone(), task.branch.clone(), task.base_commit.clone())
+            (
+                workspace.clone(),
+                task.branch.clone(),
+                task.base_commit.clone(),
+            )
         };
 
         let cancel = CancellationToken::new();
@@ -823,7 +838,12 @@ impl OrchestratorManager {
             ),
         );
         if let Some(msg) = &followup_message {
-            self.append_log(&workspace, &run_id, &task_id, &format!(">>> 追发指令: {msg}"));
+            self.append_log(
+                &workspace,
+                &run_id,
+                &task_id,
+                &format!(">>> 追发指令: {msg}"),
+            );
         }
 
         // 检查对应后端的额度提示（非阻塞读取缓存）
@@ -948,7 +968,8 @@ impl OrchestratorManager {
                     });
 
                     let esc_policy = mgr.get_config().escalation_policy;
-                    let has_ext_coord = mgr.get_coordinator_binding(&bg_ws, &bg_coord_sid).is_some();
+                    let has_ext_coord =
+                        mgr.get_coordinator_binding(&bg_ws, &bg_coord_sid).is_some();
 
                     if let Some(esc) = &needs_input {
                         mgr.append_log(
@@ -1174,12 +1195,7 @@ impl OrchestratorManager {
         })
     }
 
-    pub fn merge_task(
-        &self,
-        workspace: &Path,
-        run_id: &str,
-        task_id: &str,
-    ) -> Result<Value> {
+    pub fn merge_task(&self, workspace: &Path, run_id: &str, task_id: &str) -> Result<Value> {
         let run = self.load_run(workspace, run_id)?;
         let task = run
             .tasks
@@ -1338,7 +1354,10 @@ impl OrchestratorManager {
         };
         let item = items.iter().find(|i| i.provider_kind == target_kind)?;
         if item.level == "danger" || item.level == "warn" {
-            Some(format!("注意：{} 当前额度状态 {} ({})", item.profile, item.level, item.label))
+            Some(format!(
+                "注意：{} 当前额度状态 {} ({})",
+                item.profile, item.level, item.label
+            ))
         } else {
             None
         }
@@ -1474,6 +1493,7 @@ impl OrchestratorManager {
     }
 
     /// 由 `agy` 或 `codex` 直接作为主控运行一个主会话 Turn，流式推送到主聊天框并支持调用 `gcode-orch.ps1` 指挥子 Worker。
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_coordinator_cli_turn(
         &self,
         workspace: &Path,
@@ -1619,8 +1639,14 @@ impl OrchestratorManager {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("启动 agy 主控失败 ({})", exe.display()))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("无法读取 agy stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| anyhow!("无法读取 agy stderr"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("无法读取 agy stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("无法读取 agy stderr"))?;
         let mut out_lines = BufReader::new(stdout).lines();
         let mut err_lines = BufReader::new(stderr).lines();
 
@@ -1718,9 +1744,15 @@ impl OrchestratorManager {
         }
 
         let status = child.wait().await?;
-        let text = final_res.filter(|s| !s.trim().is_empty()).unwrap_or(accumulated);
+        let text = final_res
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(accumulated);
         if !status.success() && text.trim().is_empty() {
-            return Err(anyhow!("agy 主控退出码 {:?}: {}", status.code(), stderr_tail.join("\n")));
+            return Err(anyhow!(
+                "agy 主控退出码 {:?}: {}",
+                status.code(),
+                stderr_tail.join("\n")
+            ));
         }
         Ok((session_id, text))
     }
@@ -1750,7 +1782,13 @@ impl OrchestratorManager {
         }
         let codex_model = resolve_codex_default_model();
         if let Some(sid) = resume_sid {
-            cmd.args(["exec", "resume", "--json", "-c", "model_reasoning_effort=\"medium\""]);
+            cmd.args([
+                "exec",
+                "resume",
+                "--json",
+                "-c",
+                "model_reasoning_effort=\"medium\"",
+            ]);
             if let Some(m) = &codex_model {
                 cmd.args(["-m", m]);
             }
@@ -1760,7 +1798,11 @@ impl OrchestratorManager {
             if let Some(m) = &codex_model {
                 cmd.args(["-m", m]);
             }
-            cmd.args(["--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "-"]);
+            cmd.args([
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--skip-git-repo-check",
+                "-",
+            ]);
         }
 
         let mut child = cmd
@@ -1770,8 +1812,14 @@ impl OrchestratorManager {
             let _ = stdin.write_all(prompt.as_bytes()).await;
             let _ = stdin.shutdown().await;
         }
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("无法读取 codex stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| anyhow!("无法读取 codex stderr"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("无法读取 codex stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("无法读取 codex stderr"))?;
         let mut out_lines = BufReader::new(stdout).lines();
         let mut err_lines = BufReader::new(stderr).lines();
 
@@ -1894,12 +1942,7 @@ impl OrchestratorManager {
             }
             cmd.args([sid, "-"]);
         } else {
-            cmd.args([
-                "exec",
-                "--json",
-                "-c",
-                "model_reasoning_effort=\"medium\"",
-            ]);
+            cmd.args(["exec", "--json", "-c", "model_reasoning_effort=\"medium\""]);
             if let Some(m) = &codex_model {
                 cmd.args(["-m", m]);
             }
@@ -1920,8 +1963,14 @@ impl OrchestratorManager {
             let _ = stdin.shutdown().await;
         }
 
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("无法读取 codex stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| anyhow!("无法读取 codex stderr"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("无法读取 codex stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("无法读取 codex stderr"))?;
 
         let mut out_lines = BufReader::new(stdout).lines();
         let mut err_lines = BufReader::new(stderr).lines();
@@ -1945,13 +1994,12 @@ impl OrchestratorManager {
                             if let Ok(v) = serde_json::from_str::<Value>(&l) {
                                 if let Some(tid) = v.get("thread_id").and_then(|x| x.as_str())
                                     .or_else(|| v.get("session_id").and_then(|x| x.as_str()))
+                                    && session_id.as_deref() != Some(tid)
                                 {
-                                    if session_id.as_deref() != Some(tid) {
-                                        session_id = Some(tid.to_string());
-                                        let _ = self.update_task(workspace, run_id, task_id, |t| {
-                                            t.worker_session_id = Some(tid.to_string());
-                                        });
-                                    }
+                                    session_id = Some(tid.to_string());
+                                    let _ = self.update_task(workspace, run_id, task_id, |t| {
+                                        t.worker_session_id = Some(tid.to_string());
+                                    });
                                 }
                                 if let Some((log_line, maybe_final)) = parse_codex_json_event(&v) {
                                     if let Some(err_text) = log_line.strip_prefix("[error] ") {
@@ -1991,11 +2039,7 @@ impl OrchestratorManager {
             let detail = last_json_error
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| stderr_tail.join("\n"));
-            return Err(anyhow!(
-                "codex 退出码 {:?}: {}",
-                status.code(),
-                detail
-            ));
+            return Err(anyhow!("codex 退出码 {:?}: {}", status.code(), detail));
         }
 
         Ok(WorkerExecOutput {
@@ -2008,6 +2052,7 @@ impl OrchestratorManager {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_agy_worker(
         &self,
         workspace: &Path,
@@ -2046,8 +2091,14 @@ impl OrchestratorManager {
             .spawn()
             .with_context(|| format!("启动 agy CLI 失败 ({})", exe.display()))?;
 
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("无法读取 agy stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| anyhow!("无法读取 agy stderr"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("无法读取 agy stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("无法读取 agy stderr"))?;
 
         let mut out_lines = BufReader::new(stdout).lines();
         let mut err_lines = BufReader::new(stderr).lines();
@@ -2083,13 +2134,12 @@ impl OrchestratorManager {
                                     })
                                     .or_else(|| v.get("session_id").and_then(|x| x.as_str()))
                                     .filter(|s| !s.is_empty())
+                                    && session_id.as_deref() != Some(cid)
                                 {
-                                    if session_id.as_deref() != Some(cid) {
-                                        session_id = Some(cid.to_string());
-                                        let _ = self.update_task(workspace, run_id, task_id, |t| {
-                                            t.worker_session_id = Some(cid.to_string());
-                                        });
-                                    }
+                                    session_id = Some(cid.to_string());
+                                    let _ = self.update_task(workspace, run_id, task_id, |t| {
+                                        t.worker_session_id = Some(cid.to_string());
+                                    });
                                 }
                                 let (log_line, delta, final_res) = parse_agy_json_event(&v);
                                 if let Some(d) = delta {
@@ -2239,7 +2289,8 @@ impl OrchestratorManager {
                     if let Some(parent) = log_path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path)
+                    {
                         let _ = writeln!(f, "{line}");
                     }
                     let _ = bcast.send(
@@ -2325,7 +2376,9 @@ fn resolve_agy_executable() -> Result<PathBuf> {
             return Ok(p);
         }
     }
-    Err(anyhow!("未找到 agy (Antigravity) CLI，请确认已安装并在 PATH 中"))
+    Err(anyhow!(
+        "未找到 agy (Antigravity) CLI，请确认已安装并在 PATH 中"
+    ))
 }
 
 fn which_exists(bin: &str) -> bool {
@@ -2353,7 +2406,9 @@ fn create_task_worktree(
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false);
     if !is_repo {
-        return Err(anyhow!("当前工作区不是 Git 仓库，无法为任务创建独立 worktree"));
+        return Err(anyhow!(
+            "当前工作区不是 Git 仓库，无法为任务创建独立 worktree"
+        ));
     }
 
     let base_out = git_cmd()
@@ -2366,7 +2421,14 @@ fn create_task_worktree(
     }
     let base_commit = String::from_utf8_lossy(&base_out.stdout).trim().to_string();
 
-    let short_run: String = run_id.chars().rev().take(6).collect::<String>().chars().rev().collect();
+    let short_run: String = run_id
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
     let branch = format!("gcode/{short_run}/{task_id}");
     let wt_dir = gcode_protocol::workspace_state_dir(repo_root)
         .join("worktrees")
@@ -2447,7 +2509,9 @@ fn trim_escalation_body(raw: &str) -> String {
     let trimmed = raw.trim();
     // 截断到正文分隔线或下一章节标题，避免把整篇报告吞进「待决策」横幅
     let mut end = trimmed.len();
-    for sep in ["\n---", "\r\n---", " --- ", "\n## ", "\r\n## ", "\n# ", "\r\n# "] {
+    for sep in [
+        "\n---", "\r\n---", " --- ", "\n## ", "\r\n## ", "\n# ", "\r\n# ",
+    ] {
         if let Some(pos) = trimmed.find(sep)
             && pos < end
         {
@@ -2632,10 +2696,7 @@ fn parse_agy_json_event(v: &Value) -> (Option<String>, Option<String>, Option<St
             }
             "result" => {
                 if let Some(res_obj) = v.get("result").and_then(|x| x.as_object()) {
-                    let status = res_obj
-                        .get("status")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("");
+                    let status = res_obj.get("status").and_then(|x| x.as_str()).unwrap_or("");
                     if status == "ERROR" {
                         let err = res_obj
                             .get("error")
@@ -3041,8 +3102,14 @@ impl Tool for WorkerCancelTool {
             description: "中止一个正在运行中的 Worker 进程。".to_string(),
             parameters: build_object_schema(
                 vec![
-                    ("run_id", json!({ "type": "string", "description": "Run ID" })),
-                    ("task_id", json!({ "type": "string", "description": "子任务 ID" })),
+                    (
+                        "run_id",
+                        json!({ "type": "string", "description": "Run ID" }),
+                    ),
+                    (
+                        "task_id",
+                        json!({ "type": "string", "description": "子任务 ID" }),
+                    ),
                 ],
                 vec!["run_id", "task_id"],
             ),
@@ -3060,7 +3127,10 @@ impl Tool for WorkerCancelTool {
                 images: Vec::new(),
             };
         };
-        match self.manager.cancel_worker(&ctx.workspace_root, run_id, task_id) {
+        match self
+            .manager
+            .cancel_worker(&ctx.workspace_root, run_id, task_id)
+        {
             Ok(stopped) => ToolOutput {
                 content: if stopped {
                     format!("已中止 Worker {task_id}")
@@ -3110,7 +3180,10 @@ impl Tool for RunMergeTool {
                 images: Vec::new(),
             };
         };
-        match self.manager.merge_task(&ctx.workspace_root, run_id, task_id) {
+        match self
+            .manager
+            .merge_task(&ctx.workspace_root, run_id, task_id)
+        {
             Ok(v) => ToolOutput {
                 content: serde_json::to_string_pretty(&v).unwrap_or_default(),
                 is_error: false,

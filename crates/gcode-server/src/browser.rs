@@ -218,7 +218,11 @@ impl Tool for BrowserTool {
 
         match parsed.action.as_str() {
             "open" => {
-                let Some(url) = parsed.url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                let Some(url) = parsed
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 else {
                     return ToolOutput {
                         content: "browser(open) 缺少 url 参数".into(),
@@ -376,7 +380,10 @@ impl Tool for BrowserTool {
                 }
             }
             "eval" => {
-                let Some(expr) = parsed.expression.as_deref().filter(|s| !s.trim().is_empty())
+                let Some(expr) = parsed
+                    .expression
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
                 else {
                     return ToolOutput {
                         content: "browser(eval) 缺少 expression 参数".into(),

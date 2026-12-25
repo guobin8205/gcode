@@ -16,15 +16,21 @@ import {
   Send,
   RefreshCw,
   Layers,
+  Download,
+  ExternalLink,
 } from "lucide-react";
 import {
+  applyAppUpdate,
+  checkAppUpdate,
   fetchFeishuStatus,
   fetchOrchestrationConfig,
+  openExternalUrl,
   saveFeishuConfig,
   saveOrchestrationConfig,
   testFeishuConnection,
   type FeishuStatusDto,
   type SaveProfilePayload,
+  type UpdateCheckDto,
 } from "../api";
 import type {
   AppStateSnapshot,
@@ -143,6 +149,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   });
   const [orchSaving, setOrchSaving] = useState(false);
   const [orchNotice, setOrchNotice] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateApplying, setUpdateApplying] = useState(false);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
   const [fsEnabled, setFsEnabled] = useState(false);
   const [fsDomain, setFsDomain] = useState<"feishu" | "lark">("feishu");
   const [fsAppId, setFsAppId] = useState("");
@@ -203,6 +213,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setOrchNotice(`保存失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setOrchSaving(false);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setUpdateChecking(true);
+    setUpdateMessage(null);
+    try {
+      const info = await checkAppUpdate();
+      setUpdateInfo(info);
+      if (info.error) {
+        setUpdateMessage(info.error);
+      } else if (info.has_update) {
+        setUpdateMessage(`发现新版本 v${info.latest_version}`);
+      } else {
+        setUpdateMessage(`当前已是最新版本 (v${info.current_version})`);
+      }
+    } catch (e) {
+      setUpdateMessage(`检查更新失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    setUpdateApplying(true);
+    setUpdateMessage("正在下载新版本并校验，请稍候…");
+    try {
+      const res = await applyAppUpdate(updateInfo?.download_url);
+      setUpdateMessage(res.message || "更新完成，正在自动重启 gcode…");
+    } catch (e) {
+      setUpdateMessage(`升级失败：${e instanceof Error ? e.message : String(e)}`);
+      setUpdateApplying(false);
     }
   };
 
@@ -711,6 +753,86 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="h-4 w-4 accent-neutral-200"
                   />
                 </label>
+
+                {/* 版本与在线升级 */}
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">
+                        版本与在线升级
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        当前版本：v{updateInfo?.current_version || "0.1.0"}
+                        {updateInfo?.latest_version && (
+                          <span className="ml-2">
+                            · 最新版本：v{updateInfo.latest_version}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={updateChecking || updateApplying}
+                        onClick={() => void handleCheckUpdate()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${updateChecking ? "animate-spin" : ""}`}
+                        />
+                        <span>检查更新</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openExternalUrl(
+                            updateInfo?.release_url ||
+                              "https://github.com/guobin8205/gcode/releases"
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>Releases</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {updateMessage && (
+                    <div className="text-xs text-[var(--text-secondary)]">
+                      {updateMessage}
+                    </div>
+                  )}
+
+                  {updateInfo?.has_update && (
+                    <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
+                      {updateInfo.release_notes && (
+                        <pre className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded-lg bg-[var(--bg-primary)]/70 p-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                          {updateInfo.release_notes.slice(0, 800)}
+                        </pre>
+                      )}
+                      {updateInfo.can_self_update ? (
+                        <button
+                          type="button"
+                          disabled={updateApplying}
+                          onClick={() => void handleApplyUpdate()}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>
+                            {updateApplying
+                              ? "正在下载并升级…"
+                              : `一键升级到 v${updateInfo.latest_version} 并重启`}
+                          </span>
+                        </button>
+                      ) : (
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          请点击上方 Releases 按钮下载最新安装包。
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 

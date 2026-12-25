@@ -10,7 +10,6 @@ pub mod sse;
 
 pub use adapter::{ModelFamily, ModelProfile};
 pub use anthropic::AnthropicProvider;
-pub use gemini::GeminiProvider;
 pub use config::{
     ApiProtocol, ConfigError, GcodeConfig, ModelRolesConfig, ProviderConfig, TomlProfile,
     build_provider, delete_global_profile, global_config_path, infer_model_family,
@@ -18,6 +17,7 @@ pub use config::{
     load_gcode_config, load_global_gcode_config, load_provider_settings, resolve_profile,
     resolve_provider_model, resolve_role_profile, save_global_gcode_config, upsert_global_profile,
 };
+pub use gemini::GeminiProvider;
 pub use openai::OpenAiCompatibleProvider;
 pub use provider::{ModelError, ModelProvider, ModelRequest, ReasoningEffort, StreamChunk};
 pub use responses::OpenAiResponsesProvider;
